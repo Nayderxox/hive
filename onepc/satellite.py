@@ -7,6 +7,7 @@ import platform
 import re
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -36,18 +37,28 @@ from .security import (
 )
 
 
-def list_macos_audio_inputs() -> list[str]:
+_AUDIO_CACHE_TTL = 30.0
+_audio_cache_ts: float = 0.0
+_audio_cache_val: list[str] = []
+
+
+def list_macos_audio_inputs(force: bool = False) -> list[str]:
+    global _audio_cache_ts, _audio_cache_val
     if platform.system() != "Darwin":
         return []
+    now = time.monotonic()
+    if not force and _audio_cache_ts > 0.0 and (now - _audio_cache_ts) < _AUDIO_CACHE_TTL:
+        return list(_audio_cache_val)
     try:
         proc = subprocess.run(
             ["system_profiler", "SPAudioDataType"],
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=2.5,
         )
         if proc.returncode != 0:
-            return []
+            _audio_cache_ts = now
+            return list(_audio_cache_val)
         devices: list[str] = []
         current_name: str | None = None
         for line in proc.stdout.splitlines():
@@ -57,9 +68,12 @@ def list_macos_audio_inputs() -> list[str]:
             elif current_name and stripped.startswith("Input Channels:"):
                 devices.append(current_name)
                 current_name = None
-        return devices
+        _audio_cache_val = devices
+        _audio_cache_ts = now
+        return list(devices)
     except (OSError, subprocess.SubprocessError):
-        return []
+        _audio_cache_ts = now
+        return list(_audio_cache_val)
 
 
 def read_macos_battery() -> dict[str, Any]:
