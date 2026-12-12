@@ -1,0 +1,27 @@
+# Local extracted binaries & downloaded installers (never commit)
+bin/
+installers/
+*.exe
+*.msi
+*.dmg
+*.zip
+*.tar.gz
+
+# Python bytecode & virtualenvs
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Runtime secrets, configs, and logs (never commit)
+.onepc/
+config.json
+*.conf
+*.log
+*.pem
+*.key
+
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini
