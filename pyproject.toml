@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "onepc"
+version = "0.2.0"
+description = "Zero-dependency Windows-primary + macOS unified PC orchestrator over LAN."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+keywords = ["kvm", "deskflow", "usbip", "moonlight", "apollo", "macos", "windows", "lan"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: End Users/Desktop",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: System :: Networking",
+]
+dependencies = []
+
+[project.scripts]
+onepc = "onepc.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["onepc*"]
+
+[tool.setuptools.package-data]
+onepc = ["web/*.html", "web/*.css", "web/*.js"]

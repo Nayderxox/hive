@@ -41,8 +41,9 @@ class OnePCConfig:
     dashboard_port: int = DEFAULT_DASHBOARD_PORT
     bench_port: int = DEFAULT_BENCH_PORT
 
-    # Optional manual peer IP override (recommended when UDP broadcast is filtered)
+    # Optional manual peer IP override (LAN/Tailscale only)
     peer_ip: str = ""
+    enable_udp_discovery: bool = True  # Encrypted UDP beacons; can disable if peer_ip is static
 
     # Mic & USB peripheral module
     mic_backend: str = "longcable"  # "longcable" (USB/IP native) or "micbridge" (UDP PCM)
@@ -62,13 +63,13 @@ class OnePCConfig:
     moonlight_audio_on_mac: bool = False  # False keeps sound on Windows PC (default primary)
 
     # KVM module (Deskflow: Windows server -> macOS client)
-    mac_screen_edge: str = "left"  # edge of Windows desktop where MacBook sits
-    deskflow_crypto: bool = False  # Direct LAN TLS toggle (ignored when SSH tunnel is active)
+    mac_screen_edge: str = "left"  # edge of Windows desktop where Mac sits
+    deskflow_crypto: bool = True  # Enforced if SSH tunnel is disabled (fail-closed)
     deskflow_ssh_tunnel: bool = True  # Reverse SSH tunnel: encrypts KVM & binds Deskflow to 127.0.0.1 only
-    mac_ssh_user: str = ""  # Set your macOS username locally in ~/.onepc/config.json (never hardcoded)
+    mac_ssh_user: str = ""  # Set locally in ~/.onepc/config.json (never hardcoded in repo)
 
     # Built-in internal bridges
-    clipboard_auto_sync: bool = False
+    clipboard_auto_sync: bool = False  # Off by default so copied passwords aren't mirrored unintentionally
 
     def save(self, path: Path | None = None) -> Path:
         validate_pair_token(self.pair_token)

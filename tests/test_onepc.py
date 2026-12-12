@@ -1,9 +1,12 @@
-"""Automated functional + security regression suite for OnePC (zero personal data)."""
+"""Automated functional + adversarial red-team security regression suite for OnePC."""
 
 from __future__ import annotations
 
 import base64
 import json
+import os
+import socket
+import struct
 import tempfile
 import time
 import unittest
@@ -23,19 +26,26 @@ from onepc.drivers import (
 )
 from onepc.host import OnePCHost
 from onepc.protocol import (
+    DIR_DISC,
+    DIR_REQ,
+    DIR_RES,
+    FRAME_MAGIC,
     BenchServer,
     ReplayCache,
     RpcServer,
     open_message,
+    recv_exact,
     rpc_call,
     run_lan_benchmark,
     seal_message,
+    verify_header,
 )
 from onepc.satellite import OnePCSatellite
 from onepc.security import (
     safe_inbox_path,
     validate_busid,
     validate_cli_label,
+    validate_ip_address,
     validate_node_name,
     validate_pair_token,
     validate_ssh_user,
@@ -95,32 +105,84 @@ class OnePCTests(unittest.TestCase):
         cli = generate_deskflow_client_settings("MAC-BOOK", "127.0.0.1", tls_enabled=False)
         self.assertIn("remoteHost=127.0.0.1", cli)
 
-    def test_wire_encryption_tamper_and_replay_protection(self) -> None:
+    def test_wire_encryption_replay_reflection_and_header_mac_dos(self) -> None:
+        sender_a = os.urandom(8)
         secret_msg = {"method": "clipboard_set", "params": {"text": "SUPER_SECRET_2FA_994411"}}
-        sealed = seal_message(secret_msg, TEST_TOKEN)
-        # Confidentiality: plaintext must not appear on the wire
+        sealed = seal_message(secret_msg, TEST_TOKEN, direction=DIR_REQ, sender_id=sender_a)
+
+        # 1. Confidentiality: plaintext must not appear on the wire
         self.assertNotIn(b"SUPER_SECRET_2FA_994411", sealed)
 
+        # 2. Normal decryption with fresh cache succeeds
         cache = ReplayCache()
-        opened = open_message(sealed, TEST_TOKEN, replay_cache=cache)
+        opened = open_message(sealed, TEST_TOKEN, expected_direction=DIR_REQ, replay_cache=cache)
         self.assertEqual(opened, secret_msg)
 
-        # Replay rejection: identical frame rejected immediately
+        # 3. Replay rejection: identical frame rejected immediately
         with self.assertRaises(PermissionError):
-            open_message(sealed, TEST_TOKEN, replay_cache=cache)
+            open_message(sealed, TEST_TOKEN, expected_direction=DIR_REQ, replay_cache=cache)
 
-        # Tamper rejection: flipping 1 bit of ciphertext fails MAC before decryption
+        # 4. Reflection rejection: own sender_id OR wrong direction rejected
+        with self.assertRaises(PermissionError):
+            open_message(
+                sealed,
+                TEST_TOKEN,
+                expected_direction=DIR_REQ,
+                reject_sender_id=sender_a,
+                replay_cache=ReplayCache(),
+            )
+        with self.assertRaises(PermissionError):
+            open_message(
+                sealed,
+                TEST_TOKEN,
+                expected_direction=DIR_RES,
+                replay_cache=ReplayCache(),
+            )
+
+        # 5. Tamper rejection: flipping 1 bit of ciphertext fails body MAC before decryption
         tampered = bytearray(sealed)
         tampered[-1] ^= 0x01
         with self.assertRaises(PermissionError):
-            open_message(bytes(tampered), TEST_TOKEN, replay_cache=ReplayCache())
+            open_message(bytes(tampered), TEST_TOKEN, expected_direction=DIR_REQ, replay_cache=ReplayCache())
 
-        # Stale timestamp rejection (>30s old)
-        stale = seal_message(secret_msg, TEST_TOKEN, ts=time.time() - 120.0)
+        # 6. Stale timestamp rejection (>30s old)
+        stale = seal_message(secret_msg, TEST_TOKEN, direction=DIR_REQ, ts=time.time() - 120.0)
         with self.assertRaises(PermissionError):
-            open_message(stale, TEST_TOKEN, replay_cache=ReplayCache())
+            open_message(stale, TEST_TOKEN, expected_direction=DIR_REQ, replay_cache=ReplayCache())
 
-    def test_input_injection_validators(self) -> None:
+        # 7. Anti-RAM-amplification: forged 24 MiB header rejected at 73 bytes BEFORE body allocation
+        forged_hdr = struct.pack("!4sB8sd16sI", FRAME_MAGIC, DIR_REQ, os.urandom(8), time.time(), os.urandom(16), 24_000_000) + (b"\x00" * 32)
+        with self.assertRaises(PermissionError):
+            verify_header(forged_hdr, TEST_TOKEN, expected_direction=DIR_REQ, replay_cache=ReplayCache())
+
+        # 8. Encrypted discovery beacon hides hostname on shared Wi-Fi
+        beacon = seal_message({"magic": "ONEPC_V2", "node_name": "PRIVATE-LAPTOP"}, TEST_TOKEN, direction=DIR_DISC, key_scope=b"disc")
+        self.assertNotIn(b"PRIVATE-LAPTOP", beacon)
+        self.assertEqual(
+            open_message(beacon, TEST_TOKEN, expected_direction=DIR_DISC, replay_cache=ReplayCache(), key_scope=b"disc")["node_name"],
+            "PRIVATE-LAPTOP",
+        )
+
+    def test_slowloris_total_deadline_enforced(self) -> None:
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_sock.bind(("127.0.0.1", 0))
+        srv_sock.listen(1)
+        port = srv_sock.getsockname()[1]
+        cli = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+        conn, _ = srv_sock.accept()
+        try:
+            # Send 1 byte only; recv_exact for 10 bytes must hit total deadline cleanly
+            cli.sendall(b"A")
+            t0 = time.monotonic()
+            with self.assertRaises((TimeoutError, socket.timeout)):
+                recv_exact(conn, 10, deadline=t0 + 0.25)
+            self.assertLess(time.monotonic() - t0, 1.5)
+        finally:
+            conn.close()
+            cli.close()
+            srv_sock.close()
+
+    def test_input_injection_lan_ip_and_fail_closed_kvm(self) -> None:
         with self.assertRaises(ValueError):
             validate_pair_token("short")
         with self.assertRaises(ValueError):
@@ -134,14 +196,34 @@ class OnePCTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_cli_label("-badflag", "app_name")
 
+        # Public internet IPs rejected when lan_only=True; RFC1918 & Tailscale CGNAT allowed
+        with self.assertRaises(ValueError):
+            validate_ip_address("8.8.8.8", lan_only=True)
+        self.assertEqual(validate_ip_address("10.0.0.5", lan_only=True), "10.0.0.5")
+        self.assertEqual(validate_ip_address("100.100.1.2", lan_only=True), "100.100.1.2")
+
+        # Fail-closed KVM: empty mac_ssh_user must refuse rather than downgrade to plaintext 0.0.0.0
         with tempfile.TemporaryDirectory() as tmp:
+            cfg = OnePCConfig(
+                role="host",
+                pair_token=TEST_TOKEN,
+                peer_ip="10.0.0.9",
+                deskflow_ssh_tunnel=True,
+                mac_ssh_user="",
+            )
+            host = OnePCHost(cfg, Path(tmp) / "host.json")
+            with self.assertRaises(RuntimeError) as ctx:
+                host._start_kvm_raw()
+            self.assertTrue("Fail-closed" in str(ctx.exception) or "Deskflow not found" in str(ctx.exception))
+
+            # Path traversal & duplicate overwrite protection
             inbox = Path(tmp) / "inbox"
             p1 = safe_inbox_path(inbox, "../../etc/passwd")
             self.assertEqual(p1.parent, inbox.resolve())
             self.assertEqual(p1.name, "passwd")
             p1.write_bytes(b"a")
             p2 = safe_inbox_path(inbox, "passwd")
-            self.assertNotEqual(p1, p2)  # Never silently overwrites existing file
+            self.assertNotEqual(p1, p2)
 
     def test_authenticated_rpc_and_bench_reject_wrong_token(self) -> None:
         srv = RpcServer("127.0.0.1", 0, TEST_TOKEN, lambda m, p, ip: {"echo": m, "p": p})
@@ -165,7 +247,7 @@ class OnePCTests(unittest.TestCase):
             bench.stop()
             srv.stop()
 
-    def test_dashboard_csrf_dns_rebinding_and_end_to_end(self) -> None:
+    def test_dashboard_strict_csp_csrf_dns_rebinding_and_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             host_cfg = OnePCConfig(
                 role="host",
@@ -207,12 +289,20 @@ class OnePCTests(unittest.TestCase):
             dash = DashboardServer(host, 0)
             dash_port = dash.start()
             try:
-                # 1. Missing CSRF header must be rejected (403)
+                # 1. Verify strict CSP (NO unsafe-inline!) and static asset delivery
+                with urllib.request.urlopen(f"http://127.0.0.1:{dash_port}/", timeout=5) as resp:
+                    csp = resp.headers.get("Content-Security-Policy") or ""
+                    self.assertIn("script-src 'self'", csp)
+                    self.assertNotIn("unsafe-inline", csp)
+                with urllib.request.urlopen(f"http://127.0.0.1:{dash_port}/app.js", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+
+                # 2. Missing CSRF header must be rejected (403)
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
                     urllib.request.urlopen(f"http://127.0.0.1:{dash_port}/api/status", timeout=5)
                 self.assertEqual(ctx.exception.code, 403)
 
-                # 2. DNS rebinding (bad Host header) must be rejected (403)
+                # 3. DNS rebinding (bad Host header) must be rejected (403)
                 bad_host_req = urllib.request.Request(
                     f"http://127.0.0.1:{dash_port}/",
                     headers={"Host": "attacker.example:47822"},
@@ -221,7 +311,18 @@ class OnePCTests(unittest.TestCase):
                     urllib.request.urlopen(bad_host_req, timeout=5)
                 self.assertEqual(ctx2.exception.code, 403)
 
-                # 3. Cross-origin POST must be rejected even with CSRF token (403)
+                # 4. Non-JSON Content-Type POST rejected (415)
+                bad_ct_req = urllib.request.Request(
+                    f"http://127.0.0.1:{dash_port}/api/mode",
+                    data=b"mode=standalone",
+                    headers={"Content-Type": "text/plain", "X-OnePC-CSRF": dash.csrf_token},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_ct:
+                    urllib.request.urlopen(bad_ct_req, timeout=5)
+                self.assertEqual(ctx_ct.exception.code, 415)
+
+                # 5. Cross-origin POST rejected even with valid CSRF token (403)
                 xorigin_req = urllib.request.Request(
                     f"http://127.0.0.1:{dash_port}/api/mode",
                     data=b'{"mode":"standalone"}',
@@ -236,7 +337,7 @@ class OnePCTests(unittest.TestCase):
                     urllib.request.urlopen(xorigin_req, timeout=5)
                 self.assertEqual(ctx3.exception.code, 403)
 
-                # 4. Authorized request succeeds and NEVER exposes full pair_token
+                # 6. Authorized request succeeds, never leaks pair_token or unused audio device list
                 ok_req = urllib.request.Request(
                     f"http://127.0.0.1:{dash_port}/api/status",
                     headers={"X-OnePC-CSRF": dash.csrf_token},
@@ -245,10 +346,11 @@ class OnePCTests(unittest.TestCase):
                     raw_status = resp.read().decode("utf-8")
                     status = json.loads(raw_status)
                 self.assertNotIn(TEST_TOKEN, raw_status)
+                self.assertNotIn("audio_devices", status["host"])
                 self.assertTrue(status["peer"]["online"])
                 self.assertEqual(status["peer"]["node_name"], "MacSatellite")
 
-                # 5. Encrypted LAN file drop via dashboard API works
+                # 7. Encrypted LAN file drop via dashboard API works
                 drop_body = json.dumps(
                     {
                         "filename": "onepc-security-test.txt",

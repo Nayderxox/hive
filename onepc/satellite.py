@@ -1,4 +1,4 @@
-"""macOS satellite daemon for OnePC (hardened)."""
+"""macOS satellite daemon for OnePC (hardened & SSRF-locked)."""
 
 from __future__ import annotations
 
@@ -26,7 +26,9 @@ from .protocol import (
     rpc_call,
 )
 from .security import (
+    MAX_FILE_B64_CHARS,
     MAX_FILE_BYTES,
+    open_bounded_log,
     safe_inbox_path,
     sanitize_node_name,
     validate_cli_label,
@@ -56,7 +58,7 @@ def list_macos_audio_inputs() -> list[str]:
                 devices.append(current_name)
                 current_name = None
         return devices
-    except Exception:  # noqa: BLE001
+    except (OSError, subprocess.SubprocessError):
         return []
 
 
@@ -74,7 +76,7 @@ def read_macos_battery() -> dict[str, Any]:
             "percent": int(pct_match.group(1)) if pct_match else None,
             "ac_power": charging,
         }
-    except Exception:  # noqa: BLE001
+    except (OSError, subprocess.SubprocessError):
         return {}
 
 
@@ -92,7 +94,7 @@ def write_macos_clipboard(text: str) -> None:
 
 
 class OnePCSatellite:
-    """Runs on macOS; authenticates with Windows host and handles hardware toggles safely."""
+    """Runs on macOS; authenticates with Windows host and restricts target IPs to peer/loopback."""
 
     def __init__(self, config: OnePCConfig) -> None:
         self.config = config
@@ -121,21 +123,22 @@ class OnePCSatellite:
         self._rpc = RpcServer("0.0.0.0", self.config.rpc_port, self.config.pair_token, self._handle_rpc)
         self._rpc.start()
 
-        self._beacon = DiscoveryBeacon(
-            port=self.config.discovery_port,
-            role="satellite",
-            node_name=self.config.node_name,
-            token=self.config.pair_token,
-            rpc_port=self.config.rpc_port,
-            bench_port=self.config.bench_port,
-            on_peer=self._on_host_discovered,
-        )
-        self._beacon.start()
+        if self.config.enable_udp_discovery:
+            self._beacon = DiscoveryBeacon(
+                port=self.config.discovery_port,
+                role="satellite",
+                node_name=self.config.node_name,
+                token=self.config.pair_token,
+                rpc_port=self.config.rpc_port,
+                bench_port=self.config.bench_port,
+                on_peer=self._on_host_discovered,
+            )
+            self._beacon.start()
 
         threading.Thread(target=self._heartbeat_loop, daemon=True, name="onepc-sat-hb").start()
         print(
             f"[OnePC Satellite] Online on {get_primary_lan_ip()} "
-            f"(Encrypted RPC:{self.config.rpc_port}, Auth Bench:{self.config.bench_port})"
+            f"(ONEPC_V2 Encrypted RPC:{self.config.rpc_port}, Auth Bench:{self.config.bench_port})"
         )
 
     def stop(self) -> None:
@@ -162,9 +165,7 @@ class OnePCSatellite:
         setattr(self, attr, None)
 
     def _open_child_log(self, name: str) -> Any:
-        log_dir = Path.home() / ".onepc" / "logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        return open(log_dir / f"{name}.log", "ab")
+        return open_bounded_log(Path.home() / ".onepc" / "logs", name)
 
     def _set_awake(self, enabled: bool) -> dict[str, Any]:
         if not enabled:
@@ -185,7 +186,7 @@ class OnePCSatellite:
         if msg.get("role") != "host":
             return
         try:
-            safe_ip = validate_ip_address(source_ip)
+            safe_ip = validate_ip_address(source_ip, lan_only=True)
         except ValueError:
             return
         with self._lock:
@@ -194,7 +195,7 @@ class OnePCSatellite:
             self.host_name = sanitize_node_name(str(msg.get("node_name") or "Windows-Host"), fallback="Windows-Host")
             self.host_rpc_port = int(msg.get("rpc_port") or self.config.rpc_port)
         if changed:
-            print(f"[OnePC Satellite] Authenticated Windows host '{self.host_name}' at {safe_ip}")
+            print(f"[OnePC Satellite] Authenticated Windows host '{self.host_name}' connected")
             self._send_hello()
 
     def _send_hello(self) -> None:
@@ -202,7 +203,8 @@ class OnePCSatellite:
         if not target:
             return
         try:
-            safe_target = validate_ip_address(target)
+            safe_target = validate_ip_address(target, lan_only=True)
+            sender_id = self._rpc.instance_id if self._rpc else None
             rpc_call(
                 safe_target,
                 self.host_rpc_port,
@@ -215,13 +217,14 @@ class OnePCSatellite:
                     "info": self.get_status(),
                 },
                 timeout=3.0,
+                sender_id=sender_id,
             )
             self._last_hello_err = ""
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, RuntimeError, ValueError, PermissionError, TimeoutError) as exc:
             err = str(exc)
             if err != self._last_hello_err:
                 self._last_hello_err = err
-                print(f"[OnePC Satellite] Hello to {target}:{self.host_rpc_port} failed: {err}")
+                print(f"[OnePC Satellite] Hello to host failed: {err}")
 
     def _heartbeat_loop(self) -> None:
         while not self._stop.is_set():
@@ -233,7 +236,6 @@ class OnePCSatellite:
         return {
             "node_name": self.config.node_name,
             "os": platform.system(),
-            "ip": get_primary_lan_ip(),
             "battery": read_macos_battery(),
             "tools": {
                 "longcable": bool(find_longcable_mac()),
@@ -251,6 +253,8 @@ class OnePCSatellite:
         }
 
     def _handle_rpc(self, method: str, params: dict[str, Any], peer_ip: str) -> dict[str, Any]:
+        safe_peer_ip = validate_ip_address(peer_ip, lan_only=True)
+
         if method == "status":
             return self.get_status()
 
@@ -268,7 +272,10 @@ class OnePCSatellite:
             return {"ok": True, "chars": len(text)}
 
         if method == "file_receive":
-            raw = base64.b64decode(str(params.get("content_b64") or ""), validate=True)
+            b64 = str(params.get("content_b64") or "")
+            if len(b64) > MAX_FILE_B64_CHARS:
+                raise ValueError(f"File exceeds {MAX_FILE_BYTES // (1024 * 1024)} MiB limit")
+            raw = base64.b64decode(b64, validate=True)
             if len(raw) > MAX_FILE_BYTES:
                 raise ValueError(f"File exceeds {MAX_FILE_BYTES // (1024 * 1024)} MiB limit")
             inbox = Path.home() / "Downloads" / "OnePC-Inbox"
@@ -293,14 +300,14 @@ class OnePCSatellite:
                 if not exe:
                     raise RuntimeError("micbridge binary not found on macOS.")
                 self._kill_proc("_micbridge_proc")
-                host_ip = validate_ip_address(str(params.get("host_ip") or peer_ip))
-                cmd = [exe, "send", "--host", host_ip]
+                # SSRF-locked: stream strictly to the authenticated calling host IP
+                cmd = [exe, "send", "--host", safe_peer_ip]
                 dev = validate_cli_label(str(params.get("device") or ""), "device", allow_empty=True)
                 if dev:
                     cmd += ["--device", dev]
                 with self._open_child_log("micbridge-sat") as log_fp:
                     self._micbridge_proc = subprocess.Popen(cmd, stdout=log_fp, stderr=subprocess.STDOUT)
-                return {"backend": "micbridge", "started": True, "target": host_ip}
+                return {"backend": "micbridge", "started": True}
             raise ValueError(f"Unsupported mic backend: {backend}")
 
         if method == "mic_stop":
@@ -312,7 +319,7 @@ class OnePCSatellite:
             if not exe:
                 raise RuntimeError("Moonlight.app not installed on macOS (brew install --cask moonlight).")
             self._kill_proc("_moonlight_proc")
-            host_ip = validate_ip_address(str(params.get("host_ip") or peer_ip))
+            # SSRF-locked: connect Moonlight strictly to the authenticated calling host IP
             app_name = validate_cli_label(str(params.get("app_name") or "Desktop"), "app_name")
             fps = str(max(15, min(int(params.get("fps") or 60), 240)))
             bitrate = str(max(1000, min(int(params.get("bitrate_kbps") or 25000), 150000)))
@@ -332,10 +339,10 @@ class OnePCSatellite:
             ]
             if not audio_on_mac:
                 cmd.append("--no-mute-host")
-            cmd += [host_ip, app_name]
+            cmd += [safe_peer_ip, app_name]
             with self._open_child_log("moonlight") as log_fp:
                 self._moonlight_proc = subprocess.Popen(cmd, stdout=log_fp, stderr=subprocess.STDOUT)
-            return {"started": True, "host_ip": host_ip, "app": app_name}
+            return {"started": True, "app": app_name}
 
         if method == "screen_stop":
             self._kill_proc("_moonlight_proc")
@@ -346,15 +353,20 @@ class OnePCSatellite:
             if not exe:
                 raise RuntimeError("Deskflow.app not installed on macOS.")
             self._kill_proc("_deskflow_proc")
-            host_ip = validate_ip_address(str(params.get("host_ip") or peer_ip))
+            # SSRF-locked: allow ONLY loopback SSH tunnel (127.0.0.1) or authenticated calling host IP
+            use_loopback = bool(params.get("use_loopback", True))
+            target_server = "127.0.0.1" if use_loopback else safe_peer_ip
+            crypto = bool(params.get("crypto", not use_loopback))
+            if not use_loopback and not crypto:
+                raise ValueError("Fail-closed: refusing plaintext KVM outside loopback SSH tunnel")
+
             mac_name = sanitize_node_name(str(params.get("mac_name") or self.config.node_name), fallback="MacBook")
-            crypto = bool(params.get("crypto", False))
             settings_path = Path.home() / ".onepc" / "deskflow-client.conf"
             settings_path.parent.mkdir(parents=True, exist_ok=True)
             settings_path.write_text(
                 generate_deskflow_client_settings(
                     mac_name=mac_name,
-                    server_ip=host_ip,
+                    server_ip=target_server,
                     tls_enabled=crypto,
                 ),
                 encoding="utf-8",
@@ -363,13 +375,13 @@ class OnePCSatellite:
             cmd = (
                 [exe, "client", "--new-instance", "-s", str(settings_path)]
                 if is_core
-                else [exe, "-f", "--name", mac_name, host_ip]
+                else [exe, "-f", "--name", mac_name, target_server]
             )
             with self._open_child_log("deskflow-client") as log_fp:
                 self._deskflow_proc = subprocess.Popen(cmd, stdout=log_fp, stderr=subprocess.STDOUT)
             return {
                 "started": True,
-                "server": host_ip,
+                "transport": "loopback-ssh" if use_loopback else "tls-lan",
                 "name": mac_name,
             }
 

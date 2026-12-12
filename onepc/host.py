@@ -1,4 +1,4 @@
-"""Windows 11 primary host daemon for OnePC (hardened)."""
+"""Windows 11 primary host daemon for OnePC (hardened & fail-closed)."""
 
 from __future__ import annotations
 
@@ -20,7 +20,6 @@ from .drivers import (
     find_usbip_exe,
     generate_deskflow_conf,
     generate_deskflow_server_settings,
-    list_windows_audio_devices,
     parse_usbip_list,
     parse_usbip_ports,
     pick_mic_device,
@@ -34,7 +33,9 @@ from .protocol import (
     run_lan_benchmark,
 )
 from .security import (
+    MAX_FILE_B64_CHARS,
     MAX_FILE_BYTES,
+    open_bounded_log,
     safe_inbox_path,
     sanitize_node_name,
     validate_busid,
@@ -127,9 +128,7 @@ class OnePCHost:
                 self._logs = self._logs[-80:]
 
     def _open_child_log(self, name: str) -> Any:
-        log_dir = self.config_path.parent / "logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        return open(log_dir / f"{name}.log", "ab")
+        return open_bounded_log(self.config_path.parent / "logs", name)
 
     def start(self) -> None:
         self._bench = BenchServer("0.0.0.0", self.config.bench_port, self.config.pair_token)
@@ -138,30 +137,28 @@ class OnePCHost:
         self._rpc = RpcServer("0.0.0.0", self.config.rpc_port, self.config.pair_token, self._handle_rpc)
         self._rpc.start()
 
-        self._beacon = DiscoveryBeacon(
-            port=self.config.discovery_port,
-            role="host",
-            node_name=self.config.node_name,
-            token=self.config.pair_token,
-            rpc_port=self.config.rpc_port,
-            bench_port=self.config.bench_port,
-            on_peer=self._on_peer_discovered,
-        )
-        self._beacon.start()
+        if self.config.enable_udp_discovery:
+            self._beacon = DiscoveryBeacon(
+                port=self.config.discovery_port,
+                role="host",
+                node_name=self.config.node_name,
+                token=self.config.pair_token,
+                rpc_port=self.config.rpc_port,
+                bench_port=self.config.bench_port,
+                on_peer=self._on_peer_discovered,
+            )
+            self._beacon.start()
 
         threading.Thread(target=self._supervisor_loop, daemon=True, name="onepc-supervisor").start()
-        self.log(f"Host started on {get_primary_lan_ip()} (Encrypted RPC:{self.config.rpc_port})")
+        self.log(f"Host started (ONEPC_V2 encrypted RPC:{self.config.rpc_port})")
 
     def stop(self) -> None:
         self._stop.set()
-        try:
-            self.disconnect_mic()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            self.set_workspace_mode("standalone")
-        except Exception:  # noqa: BLE001
-            pass
+        for fn in (self.disconnect_mic, lambda: self.set_workspace_mode("standalone")):
+            try:
+                fn()
+            except (OSError, RuntimeError, ValueError):
+                pass
         if self._beacon:
             self._beacon.stop()
         if self._rpc:
@@ -173,7 +170,7 @@ class OnePCHost:
         if msg.get("role") != "satellite":
             return
         try:
-            safe_ip = validate_ip_address(source_ip)
+            safe_ip = validate_ip_address(source_ip, lan_only=True)
         except ValueError:
             return
         safe_name = sanitize_node_name(str(msg.get("node_name") or "MacBook"), fallback="MacBook")
@@ -185,12 +182,12 @@ class OnePCHost:
             self.peer.bench_port = int(msg.get("bench_port") or self.config.bench_port)
             self.peer.last_seen = time.time()
         if is_new:
-            self.log(f"Authenticated satellite '{self.peer.node_name}' at {safe_ip}")
+            self.log(f"Authenticated satellite '{self.peer.node_name}' discovered")
             self._poll_satellite_info()
 
     def _handle_rpc(self, method: str, params: dict[str, Any], peer_ip: str) -> dict[str, Any]:
         if method == "hello":
-            safe_ip = validate_ip_address(peer_ip)
+            safe_ip = validate_ip_address(peer_ip, lan_only=True)
             safe_name = sanitize_node_name(
                 str(params.get("node_name") or self.peer.node_name or "MacBook"),
                 fallback="MacBook",
@@ -203,7 +200,7 @@ class OnePCHost:
                 self.peer.last_seen = time.time()
                 if "info" in params and isinstance(params["info"], dict):
                     self.peer.satellite_info = params["info"]
-            return {"role": "host", "node_name": self.config.node_name, "ip": get_primary_lan_ip()}
+            return {"role": "host", "node_name": self.config.node_name}
         if method == "status":
             return self.get_status()
         if method == "file_receive":
@@ -214,11 +211,20 @@ class OnePCHost:
         raw = self.peer.ip or self.config.peer_ip
         if not raw:
             raise RuntimeError("macOS satellite not discovered yet. Start satellite on macOS or set Peer IP.")
-        return validate_ip_address(raw)
+        return validate_ip_address(raw, lan_only=True)
 
     def _call_satellite(self, method: str, params: dict[str, Any] | None = None, timeout: float = 8.0) -> dict[str, Any]:
         target_ip = self._target_peer_ip()
-        resp = rpc_call(target_ip, self.peer.rpc_port, self.config.pair_token, method, params or {}, timeout=timeout)
+        sender_id = self._rpc.instance_id if self._rpc else None
+        resp = rpc_call(
+            target_ip,
+            self.peer.rpc_port,
+            self.config.pair_token,
+            method,
+            params or {},
+            timeout=timeout,
+            sender_id=sender_id,
+        )
         if not resp.get("ok"):
             raise RuntimeError(resp.get("error") or "Satellite RPC failed")
         return resp.get("result") or {}
@@ -231,7 +237,7 @@ class OnePCHost:
                 if info.get("node_name"):
                     self.peer.node_name = sanitize_node_name(str(info["node_name"]), fallback="MacBook")
                 self.peer.last_seen = time.time()
-        except Exception:  # noqa: BLE001
+        except (OSError, RuntimeError, ValueError, PermissionError, TimeoutError):
             pass
 
     def _sync_awake_guard(self) -> None:
@@ -241,7 +247,7 @@ class OnePCHost:
         should_stay_awake = self._mic_active or (self._workspace_mode == "extend")
         try:
             self._call_satellite("awake_set", {"enabled": should_stay_awake}, timeout=3.0)
-        except Exception:  # noqa: BLE001
+        except (OSError, RuntimeError, ValueError, PermissionError, TimeoutError):
             pass
 
     def _supervisor_loop(self) -> None:
@@ -251,7 +257,7 @@ class OnePCHost:
                 if self.config.auto_attach_mic and self._mic_active and self.config.mic_backend == "longcable":
                     try:
                         self._ensure_longcable_mic_attached()
-                    except Exception:  # noqa: BLE001
+                    except (OSError, RuntimeError, ValueError):
                         pass
                 if self.config.clipboard_auto_sync and self.peer.online:
                     self._tick_clipboard_sync()
@@ -264,7 +270,7 @@ class OnePCHost:
         raw_ip = self.peer.ip or self.config.peer_ip
         if not usbip or not raw_ip:
             return []
-        target_ip = validate_ip_address(raw_ip)
+        target_ip = validate_ip_address(raw_ip, lan_only=True)
         list_proc = subprocess.run(
             [usbip, "list", "-r", target_ip],
             capture_output=True,
@@ -298,7 +304,7 @@ class OnePCHost:
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout).strip()
             raise RuntimeError(f"usbip attach failed: {err}")
-        self.log(f"Attached remote USB device {safe_busid} from {target_ip}")
+        self.log(f"Attached remote USB device {safe_busid}")
         return {"attached": safe_busid, "output": proc.stdout.strip()}
 
     def detach_usb_port(self, port: int) -> dict[str, Any]:
@@ -331,13 +337,13 @@ class OnePCHost:
         if backend == "longcable":
             try:
                 self._call_satellite("mic_start", {"backend": "longcable"})
-            except Exception as exc:  # noqa: BLE001
+            except (OSError, RuntimeError, ValueError, PermissionError) as exc:
                 self.log(f"Satellite mic_start notice: {exc}")
             time.sleep(0.5)
             res = self._ensure_longcable_mic_attached()
             self._mic_active = True
             self._sync_awake_guard()
-            self.log(f"Mic connect (longcable): {res}")
+            self.log(f"Mic connect (longcable): {res.get('status') or res.get('attached')}")
             return {"backend": "longcable", **res}
 
         if backend == "micbridge":
@@ -350,19 +356,17 @@ class OnePCHost:
             cmd = [exe, "recv", "--device", win_dev]
             with self._open_child_log("micbridge-host") as log_fp:
                 self._micbridge_proc = subprocess.Popen(cmd, stdout=log_fp, stderr=subprocess.STDOUT)
-            host_ip = get_primary_lan_ip()
             sat_res = self._call_satellite(
                 "mic_start",
                 {
                     "backend": "micbridge",
-                    "host_ip": host_ip,
                     "device": mac_dev,
                 },
             )
             self._mic_active = True
             self._sync_awake_guard()
             self.log(f"Mic connect (micbridge -> {win_dev})")
-            return {"backend": "micbridge", "host_ip": host_ip, "satellite": sat_res}
+            return {"backend": "micbridge", "satellite": sat_res}
 
         raise ValueError(f"Unsupported mic_backend: {backend}")
 
@@ -388,12 +392,12 @@ class OnePCHost:
                 if dev.attached_port is not None and pick_mic_device([dev], self.config.mic_match_keywords):
                     try:
                         self.detach_usb_port(dev.attached_port)
-                    except Exception:  # noqa: BLE001
+                    except (OSError, RuntimeError, ValueError):
                         pass
         try:
             if self.peer.ip or self.config.peer_ip:
                 self._call_satellite("mic_stop", timeout=3.0)
-        except Exception:  # noqa: BLE001
+        except (OSError, RuntimeError, ValueError, PermissionError, TimeoutError):
             pass
         self._sync_awake_guard()
         self.log("Mic bridge disconnected")
@@ -412,7 +416,7 @@ class OnePCHost:
             self._stop_kvm_raw()
             self._workspace_mode = "standalone"
             self._sync_awake_guard()
-            self.log("Workspace mode -> Standalone (Mic/Clipboard/USB stay active)")
+            self.log("Workspace mode -> Standalone")
             return {"mode": "standalone"}
 
         if mode == "extend":
@@ -438,7 +442,6 @@ class OnePCHost:
         res = self._call_satellite(
             "screen_start",
             {
-                "host_ip": get_primary_lan_ip(),
                 "app_name": app_name,
                 "fps": max(15, min(int(self.config.moonlight_fps), 240)),
                 "bitrate_kbps": max(1000, min(int(self.config.moonlight_bitrate_kbps), 150000)),
@@ -447,8 +450,7 @@ class OnePCHost:
             },
         )
         self.log(
-            f"Workspace mode -> Extended Windows Display via Apollo/Moonlight "
-            f"(audio on {'Mac' if self.config.moonlight_audio_on_mac else 'Windows PC'})"
+            f"Workspace mode -> Extended Display (audio on {'Mac' if self.config.moonlight_audio_on_mac else 'Windows'})"
         )
         return {"apollo": apollo, "satellite": res}
 
@@ -456,13 +458,13 @@ class OnePCHost:
         if self.peer.ip or self.config.peer_ip:
             try:
                 self._call_satellite("screen_stop", timeout=3.0)
-            except Exception:  # noqa: BLE001
+            except (OSError, RuntimeError, ValueError, PermissionError, TimeoutError):
                 pass
 
     def _start_kvm_raw(self) -> dict[str, Any]:
         exe = find_deskflow_core()
         if not exe:
-            raise RuntimeError("Deskflow not found on Windows. Install Deskflow or extract portable into bin/deskflow.")
+            raise RuntimeError("Deskflow not found on Windows. Run scripts/setup_windows.ps1 -Full.")
         self._stop_kvm_raw()
 
         target_ip = self._target_peer_ip()
@@ -470,10 +472,25 @@ class OnePCHost:
         mac_name = sanitize_node_name(str(raw_mac_name), fallback="MacBook")
         host_name = sanitize_node_name(self.config.node_name, fallback="Windows-PC")
 
-        use_ssh = bool(self.config.deskflow_ssh_tunnel and self.config.mac_ssh_user.strip())
-        # Bind strictly to loopback (127.0.0.1) when using SSH tunnel so port 24800 is never LAN-exposed!
-        bind_iface = "127.0.0.1" if use_ssh else "0.0.0.0"
-        tls_enabled = False if use_ssh else bool(self.config.deskflow_crypto)
+        # FAIL CLOSED: never silently downgrade from encrypted SSH tunnel to plaintext 0.0.0.0!
+        use_ssh = bool(self.config.deskflow_ssh_tunnel)
+        if use_ssh:
+            if not self.config.mac_ssh_user.strip():
+                raise RuntimeError(
+                    "Fail-closed: set your macOS SSH username before starting SSH-tunneled KVM "
+                    "(prevents silent downgrade to unencrypted LAN)."
+                )
+            ssh_user = validate_ssh_user(self.config.mac_ssh_user)
+            bind_iface = "127.0.0.1"
+            tls_enabled = False  # Transport is encrypted end-to-end by Ed25519/ChaCha20 SSH tunnel
+        else:
+            if not self.config.deskflow_crypto:
+                raise RuntimeError(
+                    "Fail-closed: refusing plaintext KVM on LAN. Enable deskflow_ssh_tunnel or deskflow_crypto."
+                )
+            ssh_user = ""
+            bind_iface = "0.0.0.0"
+            tls_enabled = True
 
         layout_path = self.config_path.parent / "deskflow-layout.conf"
         settings_path = self.config_path.parent / "deskflow-host-settings.conf"
@@ -504,9 +521,7 @@ class OnePCHost:
             self._deskflow_proc = subprocess.Popen(cmd, stdout=log_fp, stderr=subprocess.STDOUT)
         time.sleep(0.7)
 
-        sat_host_ip = get_primary_lan_ip()
         if use_ssh:
-            ssh_user = validate_ssh_user(self.config.mac_ssh_user)
             ssh_cmd = [
                 "ssh",
                 "-o",
@@ -528,29 +543,31 @@ class OnePCHost:
             with self._open_child_log("deskflow-tunnel") as tun_log:
                 self._kvm_tunnel_proc = subprocess.Popen(ssh_cmd, stdout=tun_log, stderr=subprocess.STDOUT)
             time.sleep(1.0)
-            if self._kvm_tunnel_proc.poll() is None:
-                sat_host_ip = "127.0.0.1"
-            else:
+            if self._kvm_tunnel_proc.poll() is not None:
                 self._stop_kvm_raw()
                 raise RuntimeError(
                     "SSH tunnel for KVM failed to start (check mac_ssh_user, SSH key auth, and known_hosts)."
                 )
+            sat_target = "127.0.0.1"
+        else:
+            sat_target = ""  # Satellite uses authenticated peer_ip directly
 
         sat_res = self._call_satellite(
             "kvm_start",
             {
-                "host_ip": sat_host_ip,
+                "use_loopback": use_ssh,
                 "mac_name": mac_name,
                 "crypto": tls_enabled,
             },
         )
         self.log(
-            f"Workspace mode -> Mouse & Keyboard KVM (Windows primary, Mac '{mac_name}' "
-            f"on {self.config.mac_screen_edge}, via {'encrypted SSH tunnel (127.0.0.1)' if use_ssh else 'LAN'})"
+            f"Workspace mode -> Mouse & Keyboard KVM ('{mac_name}' on {self.config.mac_screen_edge}, "
+            f"{'SSH tunnel 127.0.0.1' if use_ssh else 'TLS LAN'})"
         )
         return {
-            "transport": "ssh-tunnel" if use_ssh else "lan",
+            "transport": "ssh-tunnel" if use_ssh else "tls-lan",
             "bind_interface": bind_iface,
+            "sat_target": sat_target or "peer_ip",
             "satellite": sat_res,
         }
 
@@ -567,10 +584,9 @@ class OnePCHost:
         if self.peer.ip or self.config.peer_ip:
             try:
                 self._call_satellite("kvm_stop", timeout=3.0)
-            except Exception:  # noqa: BLE001
+            except (OSError, RuntimeError, ValueError, PermissionError, TimeoutError):
                 pass
 
-    # Backwards-compatible helpers
     def start_extended_screen(self) -> dict[str, Any]:
         return self.set_workspace_mode("extend")
 
@@ -615,10 +631,12 @@ class OnePCHost:
                 write_windows_clipboard(mac_now)
                 self._last_mac_clip = mac_now
                 self._last_win_clip = mac_now
-        except Exception:  # noqa: BLE001
+        except (OSError, RuntimeError, ValueError, PermissionError, TimeoutError):
             pass
 
     def send_file_to_mac(self, filename: str, content_b64: str) -> dict[str, Any]:
+        if len(content_b64) > MAX_FILE_B64_CHARS:
+            raise ValueError(f"File exceeds {MAX_FILE_BYTES // (1024 * 1024)} MiB limit")
         raw = base64.b64decode(content_b64, validate=True)
         if len(raw) > MAX_FILE_BYTES:
             raise ValueError(f"File exceeds {MAX_FILE_BYTES // (1024 * 1024)} MiB limit")
@@ -634,7 +652,10 @@ class OnePCHost:
         return res
 
     def _receive_file_from_peer(self, params: dict[str, Any]) -> dict[str, Any]:
-        raw = base64.b64decode(str(params.get("content_b64") or ""), validate=True)
+        b64 = str(params.get("content_b64") or "")
+        if len(b64) > MAX_FILE_B64_CHARS:
+            raise ValueError(f"File exceeds {MAX_FILE_BYTES // (1024 * 1024)} MiB limit")
+        raw = base64.b64decode(b64, validate=True)
         if len(raw) > MAX_FILE_BYTES:
             raise ValueError(f"File exceeds {MAX_FILE_BYTES // (1024 * 1024)} MiB limit")
         inbox = Path.home() / "Downloads" / "OnePC-Inbox"
@@ -651,7 +672,7 @@ class OnePCHost:
         with self._lock:
             self._last_benchmark = result
         self.log(
-            f"LAN Bench -> {target_ip}: {result['rtt_avg_ms']} ms avg "
+            f"LAN Bench: {result['rtt_avg_ms']} ms avg "
             f"(jitter {result['jitter_ms']} ms), {result['throughput_mbps']} Mbps"
         )
         return result
@@ -661,7 +682,7 @@ class OnePCHost:
             raise ValueError("Config patch must be a JSON object")
         with self._lock:
             if "peer_ip" in updates:
-                val = validate_ip_address(str(updates["peer_ip"]), allow_empty=True)
+                val = validate_ip_address(str(updates["peer_ip"]), allow_empty=True, lan_only=True)
                 self.config.peer_ip = val
                 if val:
                     self.peer.ip = val
@@ -700,6 +721,7 @@ class OnePCHost:
                 "deskflow_crypto",
                 "deskflow_ssh_tunnel",
                 "clipboard_auto_sync",
+                "enable_udp_discovery",
             ):
                 if bool_field in updates:
                     setattr(self.config, bool_field, bool(updates[bool_field]))
@@ -714,7 +736,7 @@ class OnePCHost:
             if self.peer.online and find_usbip_exe():
                 try:
                     usb_devices = [d.to_dict() for d in self.list_remote_usb_devices()]
-                except Exception:  # noqa: BLE001
+                except (OSError, RuntimeError, ValueError):
                     usb_devices = []
 
             return {
@@ -728,7 +750,6 @@ class OnePCHost:
                         "deskflow": bool(find_deskflow_core()),
                         "apollo": check_windows_service(["Apollo", "ApolloService", "SunshineService"]),
                     },
-                    "audio_devices": list_windows_audio_devices(),
                 },
                 "peer": {
                     "online": self.peer.online,

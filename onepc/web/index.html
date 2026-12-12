@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="onepc-csrf" content="__CSRF_TOKEN__">
+  <title>OnePC Control — Windows Primary + macOS</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <div>
+      <h1>OnePC — Windows Primary + macOS</h1>
+      <div class="kv" id="hostMeta">Loading...</div>
+    </div>
+    <div class="row">
+      <label class="pill privacy-pill" title="Hide LAN IPs, SSH user, and token hint for screen-sharing or screenshots">
+        <input type="checkbox" id="privacyMode" checked>
+        Privacy Mode
+      </label>
+      <span class="pill" id="battPill">Battery: --</span>
+      <span class="pill" id="awakePill">Awake Guard: off</span>
+      <span class="pill" id="peerPill">macOS: offline</span>
+      <button class="sec" id="btnRefresh">Refresh</button>
+    </div>
+  </div>
+  <div id="toast"></div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>1. macOS Mic &amp; USB &rarr; Device Manager <span class="pill" id="micPill">off</span></h2>
+      <div class="row">
+        <select id="micBackend" aria-label="Microphone Backend">
+          <option value="longcable">Longcable + usbip-win2 (Native USB Mic)</option>
+          <option value="micbridge">MicBridge + Virtual Audio Cable (Fallback)</option>
+        </select>
+      </div>
+      <div class="row">
+        <button id="btnMicConnect">Connect Mic</button>
+        <button class="sec" id="btnMicReconnect">Reconnect (Fix Silence)</button>
+        <button class="danger" id="btnMicDisconnect">Disconnect</button>
+      </div>
+      <label class="chk">
+        <input type="checkbox" id="keepAwake">
+        Keep Mac awake (caffeinate) while Mic or Extended Screen is active
+      </label>
+      <div class="kv" id="micTools"></div>
+      <div id="usbList"></div>
+    </div>
+
+    <div class="card">
+      <h2>2. Mouse/Keyboard &amp; Display Mode <span class="pill" id="modePill">standalone</span></h2>
+      <div class="kv">
+        <span><strong>Mouse &amp; Keyboard &rarr; Mac (KVM):</strong> Slides your Windows cursor &amp; keyboard onto macOS over an encrypted SSH tunnel (127.0.0.1-only bind).</span>
+        <span><strong>Extend Windows Screen:</strong> Streams a virtual Windows monitor onto the Mac via Apollo + Moonlight.</span>
+      </div>
+      <div class="row">
+        <button id="btnKvm">Mouse &amp; Keyboard &rarr; Mac (KVM)</button>
+        <button id="btnExtend">Extend Windows Screen</button>
+        <button id="btnStandalone" class="sec">Stop</button>
+      </div>
+      <div class="row">
+        <label class="kv">Mac physical side:
+          <select id="macEdge">
+            <option value="left">Left of Windows</option>
+            <option value="right">Right of Windows</option>
+            <option value="top">Above Windows</option>
+            <option value="bottom">Below Windows</option>
+          </select>
+        </label>
+      </div>
+      <div class="row">
+        <input id="sshUser" type="password" autocomplete="off" placeholder="macOS SSH user (for KVM tunnel)">
+        <button class="sec" id="btnSaveSsh">Save SSH User</button>
+      </div>
+      <label class="chk">
+        <input type="checkbox" id="audioOnMac">
+        Route Windows audio to Mac speakers/AirPods when screen is extended
+      </label>
+      <div class="kv" id="displayTools"></div>
+    </div>
+
+    <div class="card">
+      <h2>3. Encrypted Clipboard &amp; LAN File Drop <span class="pill" id="clipPill">ONEPC_V2</span></h2>
+      <div class="row">
+        <button class="sec" id="btnClipPush">Windows &rarr; Mac Clipboard</button>
+        <button class="sec" id="btnClipPull">Mac &rarr; Windows Clipboard</button>
+      </div>
+      <label class="chk">
+        <input type="checkbox" id="clipAuto">
+        Auto-sync text clipboard every 4s (caution: also syncs copied passwords)
+      </label>
+      <div class="row">
+        <input type="file" id="fileDrop">
+        <button id="btnSendFile">Send &rarr; Mac Inbox</button>
+      </div>
+      <div class="kv">Encrypted transfer into ~/Downloads/OnePC-Inbox (15 MiB limit).</div>
+    </div>
+
+    <div class="card">
+      <h2>4. Local LAN Link Benchmark <span class="pill" id="lanPill">idle</span></h2>
+      <div class="kv">Authenticated peer-to-peer LAN RTT, jitter &amp; throughput test (ignores ISP speed).</div>
+      <div class="row">
+        <button id="btnBench">Run LAN Benchmark</button>
+        <input id="peerIp" type="password" autocomplete="off" placeholder="macOS LAN IP (auto)">
+        <button class="sec" id="btnSetIp">Set IP</button>
+      </div>
+      <div class="kv" id="benchOut">Click Run LAN Benchmark once macOS satellite is online.</div>
+      <div class="kv" id="pairHint"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Live Log</h2>
+    <pre id="logs">Waiting...</pre>
+  </div>
+</div>
+</body>
+</html>

@@ -1,4 +1,4 @@
-"""Input validation, path safety, and constant-time security helpers for OnePC."""
+"""Input validation, private-network enforcement, and path safety helpers for OnePC."""
 
 from __future__ import annotations
 
@@ -9,12 +9,14 @@ from pathlib import Path
 
 MIN_PAIR_TOKEN_LEN = 16
 MAX_FILE_BYTES = 15 * 1024 * 1024  # 15 MiB decoded file drop cap
+MAX_FILE_B64_CHARS = 21 * 1024 * 1024  # Bounded before base64 decoding
 
 _NODE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SSH_USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$")
 _BUSID_RE = re.compile(r"^[0-9]{1,3}-[0-9]{1,3}(?:\.[0-9]{1,3}){0,6}$")
 _SAFE_LABEL_RE = re.compile(r"^[^-\x00-\x1f\x7f][^\x00-\x1f\x7f]{0,127}$")
 _SAFE_FILENAME_CHARS_RE = re.compile(r"[^A-Za-z0-9._ -]")
+_TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
 
 
 def validate_pair_token(token: str) -> str:
@@ -40,14 +42,24 @@ def validate_node_name(value: str) -> str:
     return value
 
 
-def validate_ip_address(value: str, allow_empty: bool = False) -> str:
+def validate_ip_address(value: str, allow_empty: bool = False, lan_only: bool = False) -> str:
+    """Validate IPv4/IPv6 literal. When lan_only=True, rejects public routable internet IPs."""
     text = (value or "").strip()
     if not text:
         if allow_empty:
             return ""
         raise ValueError("IP address cannot be empty")
-    ipaddress.ip_address(text)
-    return text
+    addr = ipaddress.ip_address(text)
+    if lan_only:
+        is_allowed = (
+            addr.is_private
+            or addr.is_loopback
+            or addr.is_link_local
+            or (isinstance(addr, ipaddress.IPv4Address) and addr in _TAILSCALE_CGNAT)
+        )
+        if not is_allowed or addr.is_multicast or addr.is_unspecified:
+            raise ValueError("Refusing non-LAN / public IP address (private LAN, loopback, or Tailscale only)")
+    return str(addr)
 
 
 def validate_ssh_user(value: str, allow_empty: bool = False) -> str:
@@ -130,3 +142,21 @@ def chmod_owner_only(path: Path, is_dir: bool = False) -> None:
         os.chmod(path, 0o700 if is_dir else 0o600)
     except OSError:
         pass
+
+
+def open_bounded_log(log_dir: Path, name: str, max_bytes: int = 2 * 1024 * 1024) -> object:
+    """Open a child-process log file, rotating/truncating if it exceeds max_bytes."""
+    log_dir.mkdir(parents=True, exist_ok=True)
+    chmod_owner_only(log_dir, is_dir=True)
+    path = log_dir / f"{name}.log"
+    if path.exists() and path.stat().st_size > max_bytes:
+        backup = log_dir / f"{name}.log.old"
+        try:
+            if backup.exists():
+                backup.unlink()
+            path.replace(backup)
+        except OSError:
+            pass
+    fp = open(path, "ab")
+    chmod_owner_only(path, is_dir=False)
+    return fp
