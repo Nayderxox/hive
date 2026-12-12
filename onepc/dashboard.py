@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import json
 import secrets
+import socketserver
 import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +25,12 @@ STRICT_CSP = (
 class _HardenedHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+    def server_bind(self) -> None:
+        # Skip HTTPServer's socket.getfqdn('127.0.0.1') which stalls on Windows & macOS
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "127.0.0.1"
+        self.server_port = self.server_address[1]
 
 
 class DashboardServer:
@@ -47,6 +54,9 @@ class DashboardServer:
 
         class Handler(BaseHTTPRequestHandler):
             timeout = 10
+
+            def address_string(self) -> str:
+                return str(self.client_address[0])
 
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
