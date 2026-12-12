@@ -152,7 +152,7 @@ class OnePCSatellite:
         threading.Thread(target=self._heartbeat_loop, daemon=True, name="onepc-sat-hb").start()
         print(
             f"[OnePC Satellite] Online on {get_primary_lan_ip()} "
-            f"(ONEPC_V2 Encrypted RPC:{self.config.rpc_port}, Auth Bench:{self.config.bench_port})"
+            f"(ONEPC_V3 ChaCha20-Poly1305 RPC:{self.config.rpc_port}, Auth Bench:{self.config.bench_port})"
         )
 
     def stop(self) -> None:

@@ -1,37 +1,42 @@
 # Security Architecture & Threat Model
 
-OnePC is engineered for **private LANs** while defending in depth against **untrusted / shared Wi-Fi networks** (e.g., university or cafe networks), **malicious browser tabs**, and **local process/history snooping**.
+OnePC is engineered for **private LANs** while defending in depth against **untrusted / shared Wi-Fi networks** (e.g., university or cafe networks), **malicious browser tabs**, **other local OS accounts on a shared machine**, and **shell-history / process-list secret leaks**.
 
-## Threat Model & Implemented Defences
+## Explicit Trust Boundaries
+- **In scope (defended against):**
+  - Passive eavesdroppers and active MITM/replay/reflection attackers on the local Wi-Fi or LAN.
+  - Malicious web pages open in your browser attempting CSRF, cross-origin requests, or DNS rebinding against `127.0.0.1:47822`.
+  - Other local OS user accounts on the same machine probing `http://127.0.0.1:47822` (blocked by per-boot session token authentication).
+  - Accidental exposure during screen-sharing or screenshots (server-side Privacy Mode masks LAN IPs and SSH username by default).
+- **Out of scope:**
+  - Malicious code already executing **as your own local OS user** on Windows or macOS (that code already has read access to `~/.onepc/config.json`, `~/.ssh/`, and OS input/audio APIs; OS-user privilege separation is the boundary).
 
-### 1. Wire Confidentiality, Integrity, Anti-Replay & Anti-Reflection (`ONEPC_V2`)
-All TCP RPC traffic (`47821`) — including clipboard transfers, dropped files, telemetry, and hardware control commands — uses a zero-dependency Encrypt-then-MAC protocol derived from a 256-bit `pair_token` stored in `~/.onepc/config.json` (`0600` on POSIX):
-- **Key separation:** Distinct HMAC-SHA256 subkeys derived for `rpc-enc`, `rpc-mac`, `disc-enc`, `disc-mac`, and `bench-auth`.
-- **Two-stage authenticated framing (anti-RAM-amplification DoS):**
-  1. Receiver reads only the fixed **73-byte header** (`magic || direction || sender_id || ts || nonce || body_len || header_mac`).
-  2. `header_mac` is verified in constant time (`hmac.compare_digest`), followed by direction, sender-ID, size limit, timestamp freshness (`±30s`), and seen-nonce replay checks **before allocating or reading a single byte of payload**.
-  3. Only after the header authenticates does the receiver read `body_len` bytes of ciphertext + 32-byte `body_mac` (`HMAC-SHA256(mac_key, b"BODY:" || header_core || ciphertext)`), verifying `body_mac` before decrypting via HMAC-SHA256 CTR (Bellare-Namprempre Encrypt-then-MAC).
-- **Anti-reflection:** Every frame binds a direction byte (`DIR_REQ` vs `DIR_RES`) and a random 64-bit per-process `sender_id`. Servers reject any frame matching their own `sender_id` or wrong direction.
-- **Anti-Slowloris & connection exhaustion:** Every socket read enforces a **total wall-clock deadline** (not a per-packet idle timeout) plus global and per-source-IP concurrent connection caps.
-- **Encrypted UDP Discovery (`47820`):** Discovery beacons are encrypted with `ONEPC_V2` (`key_scope=b"disc"`) so hostnames and roles are opaque on shared Wi-Fi, and rogue/spoofed LAN hosts cannot hijack `peer_ip` or `host_ip`. Broadcasts can also be disabled completely with `--no-broadcast`.
-- **Authenticated Benchmark (`47823`):** Requires a fresh HMAC-authenticated header with replay protection and bounded concurrency (`max 4`, `max 2` per IP).
+## Controls Implemented
+
+### 1. Wire Encryption, Integrity, Anti-Replay & Anti-Reflection (`ONEPC_V3`)
+All TCP RPC traffic (`47821`) and UDP discovery beacons (`47820`) use vetted standard primitives via the `cryptography` library:
+- **Key derivation:** RFC 5869 **HKDF-SHA256** from a 256-bit `pair_token` stored in `~/.onepc/config.json` (`0600` on POSIX) with distinct domain separation (`rpc-aead`, `rpc-hdr`, `disc-aead`, `disc-hdr`, `bench-auth`).
+- **Authenticated encryption:** RFC 8439 **ChaCha20-Poly1305** with fresh 96-bit CSPRNG nonces (`os.urandom(12)`) and the full 37-byte header bound as Associated Data (AAD).
+- **Two-stage authenticated framing (anti-RAM-amplification DoS):** Receiver authenticates the fixed **69-byte header** (`HMAC-SHA256`) and validates direction, sender ID, size bounds, timestamp freshness (`±30s`), and seen-nonce cache **before reading or allocating ciphertext payload bytes**.
+- **Anti-reflection:** Every frame carries a direction byte (`DIR_REQ` / `DIR_RES` / `DIR_DISC`) and an 8-byte per-process `sender_id`; servers reject frames matching their own `sender_id` or wrong direction.
+- **Anti-Slowloris & connection caps:** Total wall-clock deadlines on all socket reads (`recv_exact`) plus global and per-IP concurrent connection limits (`PerIpLimiter`).
+- **Encrypted UDP Discovery (`47820`):** Discovery beacons are ChaCha20-Poly1305 encrypted so hostnames/roles are opaque on shared Wi-Fi; broadcast can also be disabled with `--no-broadcast`.
+- **Authenticated Benchmark (`47823`):** Requires a fresh HMAC-authenticated header with replay protection and per-IP connection limits.
 
 ### 2. Local Web Dashboard Hardening (`127.0.0.1:47822`)
-- **Loopback-only bind** (`127.0.0.1`) with daemon threads and 10s socket timeouts.
-- **Strict CSP (zero `'unsafe-inline'`):** `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'` serving static assets from an explicit 3-file allowlist (`/` → `index.html`, `/styles.css`, `/app.js`).
-- **DNS rebinding protection:** Rejects any request whose `Host` header is not `127.0.0.1:<port>` or `localhost:<port>`.
-- **CSRF & cross-origin protection:** Every `/api/*` call requires a per-boot 256-bit `X-OnePC-CSRF` token, valid `Origin`/`Sec-Fetch-Site`, and `Content-Type: application/json` on `POST`.
-- **Zero DOM XSS:** All dynamic text is written via `textContent` and DOM element builders; never interpolated into `innerHTML` or inline event attributes.
-- **Streamer / Privacy Mode:** Enabled by default to mask LAN IPs, SSH username, and token hint during screen-shares or screenshots. The full `pair_token` is never exposed over HTTP.
+- **Session authentication:** Per-boot 256-bit `session_token` printed only to the launching user's terminal (`http://127.0.0.1:47822/?auth=<token>` → sets `HttpOnly; SameSite=Strict` session cookie and `302` redirects to `/`). Requests without a valid session cookie or `Authorization: Bearer` header return **`401 Unauthorized`**, preventing unauthenticated local processes from reading `/` or scraping the CSRF token.
+- **Strict CSP (zero `'unsafe-inline'`):** `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'` serving static assets from an explicit 3-file allowlist.
+- **DNS rebinding & CSRF protection:** Strict `Host` allowlist (`127.0.0.1` / `localhost`), `Origin` / `Sec-Fetch-Site` validation, `Content-Type: application/json` enforcement on `POST`, and per-boot `X-OnePC-CSRF` header verification.
+- **Zero DOM XSS:** All dynamic text is written via `textContent` / DOM builders (zero `innerHTML` with dynamic data).
+- **Server-side Privacy Mode:** `GET /api/status` redacts host IP, peer IP, SSH username, and token hint **on the server** unless `?reveal=1` is explicitly requested by an authenticated session. The raw `pair_token` is never returned over HTTP.
 
-### 3. Fail-Closed Subprocess, KVM, and Filesystem Isolation
-- **Fail-closed KVM transport:** When `deskflow_ssh_tunnel` is enabled (default), Windows `deskflow-core` binds **strictly to `127.0.0.1:24800`** (zero LAN exposure) and tunnels over SSH (`-o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -- user@ip`). If `mac_ssh_user` is missing, KVM refuses to start rather than silently downgrading to plaintext `0.0.0.0`.
-- **SSRF-locked satellite:** `kvm_start`, `screen_start`, and `micbridge` accept **only** the authenticated calling host's LAN IP (or `127.0.0.1` for SSH-tunneled KVM) — never arbitrary hostnames or public internet IPs.
-- **INI / CLI injection prevention:** All hostnames (`^[A-Za-z0-9_-]{1,64}$`), SSH usernames, private/Tailscale-only peer IPs, USB `busid`s, and CLI labels are strictly validated in `onepc/security.py`.
-- **Symlink- & traversal-safe file drop:** Files are capped at 15 MiB (enforced prior to base64 decoding), stripped of path components, auto-renamed to prevent overwrites, reject symlinks, and verify resolved destinations remain inside `~/Downloads/OnePC-Inbox`.
-- **Secret & log hygiene:** Interactive `onepc pair` uses `getpass()` (never hits shell history or `ps aux`); child process logs rotate at 2 MiB with `0600` POSIX permissions; clipboard payloads are never logged.
+### 3. Fail-Closed Subprocess, KVM, Supply-Chain & Filesystem Isolation
+- **Fail-closed KVM over OpenSSH:** When `deskflow_ssh_tunnel` is enabled (default), Windows `deskflow-core` binds strictly to `127.0.0.1:24800` and tunnels over an authenticated OpenSSH reverse forward (`-o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -- user@ip`). Missing `mac_ssh_user` fails closed rather than downgrading to plaintext `0.0.0.0`.
+- **SSRF-locked satellite:** `kvm_start`, `screen_start`, and `micbridge` accept only the authenticated calling host's LAN IP (or `127.0.0.1` for SSH-tunneled KVM) and reject public internet IPs.
+- **Pinned installer verification:** `setup_windows.ps1` pins exact versions + SHA-256 digests for `usbip-win2`, `Apollo`, and `Deskflow`, and verifies the `usbip-win2` Authenticode publisher (`CN=Cloudyne Systems (Scheibling Consulting AB)`). `setup_macos.sh` pins Deskflow `v1.27.0` SHA-256 digests and verifies `codesign --verify --deep --strict` + Apple Developer Team ID (`5QCJCX8C37`).
+- **Safe file inbox & secret hygiene:** Incoming files are capped at 15 MiB prior to base64 decoding, reject symlinks and path traversal, and auto-deduplicate instead of overwriting. Interactive `onepc pair` uses `getpass()` so tokens never hit shell history or `ps aux`; logs rotate at 2 MiB (`0600` on POSIX); clipboard text is never logged.
 
 ## Residual Operational Notes
-- **USB/IP (`Longcable`, port `3240`):** Longcable enforces its own LAN allowlist on macOS. Keep its allowlist scoped to your home LAN or Tailscale when travelling, and switch mic sharing off when not needed.
-- **Clipboard auto-sync:** Disabled by default (`clipboard_auto_sync: false`) so passwords copied from a password manager aren't automatically mirrored to the secondary machine.
-- **Reporting vulnerabilities:** Open a private security advisory or issue on GitHub rather than posting live exploit details publicly.
+- **USB/IP (`Longcable`, port `3240`):** Longcable manages its own LAN allowlist on macOS. Restrict Longcable's allowlist to your home subnet or Tailscale when travelling, and toggle microphone sharing off when unused.
+- **Clipboard auto-sync:** Disabled by default (`clipboard_auto_sync: false`) so passwords copied from a password manager aren't mirrored automatically.
+- **Reporting vulnerabilities:** Open a GitHub Security Advisory rather than posting exploit details publicly.

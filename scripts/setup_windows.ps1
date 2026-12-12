@@ -1,7 +1,6 @@
 <#
 .SYNOPSIS
-  Download and install OnePC's official open-source drivers & tools on Windows 11 (Primary Host).
-  Pulls directly from official GitHub Releases and verifies Authenticode signatures where signed.
+  Download, verify (pinned SHA-256 + Authenticode publisher), and install OnePC's open-source tools on Windows 11.
 .EXAMPLE
   .\scripts\setup_windows.ps1 -MicOnly -ConfigureFirewall
   .\scripts\setup_windows.ps1 -Full -ConfigureFirewall
@@ -23,61 +22,88 @@ if (-not $MicOnly -and -not $Full) {
     $MicOnly = $true
 }
 
+# Pinned upstream releases with verified official GitHub Release SHA-256 digests
+$Pinned = @{
+    usbip = @{
+        Name      = "USBip-0.9.8.1-x64.exe"
+        Url       = "https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.1/USBip-0.9.8.1-x64.exe"
+        Sha256    = "38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a"
+        Publisher = "CN=Cloudyne Systems (Scheibling Consulting AB)"
+    }
+    apollo = @{
+        Name   = "Apollo-0.4.6.exe"
+        Url    = "https://github.com/ClassicOldSong/Apollo/releases/download/v0.4.6/Apollo-0.4.6.exe"
+        Sha256 = "42b2aefaacb3474511517a56b96ee9f0517f30ac38b5dd2fda9fd5b478f5021a"
+    }
+    deskflow = @{
+        Name   = "deskflow-1.27.0-win-x64-portable.zip"
+        Url    = "https://github.com/deskflow/deskflow/releases/download/v1.27.0/deskflow-1.27.0-win-x64-portable.zip"
+        Sha256 = "8d19004cc3625623489d96580c1b58fd13ee78185689907fd4478595f93fab9a"
+    }
+}
+
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $dlDir = Join-Path $env:TEMP "onepc-installers"
 New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
 
-function Get-GitHubReleaseAsset([string]$Repo, [string]$Pattern) {
-    $uri = "https://api.github.com/repos/$Repo/releases/latest"
-    $rel = Invoke-RestMethod -Uri $uri -Headers @{ "User-Agent" = "OnePC-Setup" }
-    $asset = $rel.assets | Where-Object { $_.name -match $Pattern } | Select-Object -First 1
-    if (-not $asset) {
-        throw "Could not find asset matching '$Pattern' in latest release of $Repo ($($rel.tag_name))."
-    }
-    $url = [string]$asset.browser_download_url
-    if ($url -notmatch "^https://github\.com/$([regex]::Escape($Repo))/releases/download/") {
-        throw "Refusing unexpected download URL: $url"
-    }
-    $dest = Join-Path $dlDir $asset.name
+function Get-VerifiedArtifact([hashtable]$Spec) {
+    $dest = Join-Path $dlDir $Spec.Name
     if (-not (Test-Path $dest)) {
-        Write-Host "==> Downloading $($asset.name) ($($rel.tag_name))..." -ForegroundColor Cyan
-        Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing
+        Write-Host "==> Downloading $($Spec.Name)..." -ForegroundColor Cyan
+        Invoke-WebRequest -Uri $Spec.Url -OutFile $dest -UseBasicParsing
     } else {
-        Write-Host "==> Cached: $dest" -ForegroundColor DarkGray
+        Write-Host "==> Using cached $($Spec.Name)..." -ForegroundColor DarkGray
+    }
+
+    $actual = (Get-FileHash -Path $dest -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $Spec.Sha256.ToLowerInvariant()) {
+        Remove-Item -Force $dest -ErrorAction SilentlyContinue
+        throw "SHA-256 mismatch for $($Spec.Name)! Expected $($Spec.Sha256), got $actual."
+    }
+    Write-Host "    SHA-256 verified: $($actual.Substring(0,16))..." -ForegroundColor Green
+
+    if ($Spec.ContainsKey("Publisher")) {
+        $sig = Get-AuthenticodeSignature -FilePath $dest
+        if ($sig.Status -ne "Valid") {
+            throw "Authenticode signature invalid for $($Spec.Name) (Status=$($sig.Status))."
+        }
+        $subj = [string]$sig.SignerCertificate.Subject
+        if ($subj -notlike "*$($Spec.Publisher)*") {
+            throw "Unexpected Authenticode publisher for $($Spec.Name): $subj"
+        }
+        Write-Host "    Authenticode publisher verified: $($Spec.Publisher)" -ForegroundColor Green
     }
     return $dest
 }
 
-# 1. Phase 1: Signed USB/IP Windows Client (WHLK-signed; no Windows Test Signing required)
-$usbipInstaller = Get-GitHubReleaseAsset -Repo "vadimgrn/usbip-win2" -Pattern "USBip-.*-x64\.exe$"
-$usbipSig = Get-AuthenticodeSignature -FilePath $usbipInstaller
-if ($usbipSig.Status -ne "Valid") {
-    throw "Refusing to execute unsigned or invalid USBip installer (Status=$($usbipSig.Status))."
-}
+# 1. Phase 1: Signed USB/IP Windows Client (WHLK-signed; no Test Signing required)
+$usbipInstaller = Get-VerifiedArtifact -Spec $Pinned.usbip
 
 $apolloInstaller = $null
 $deskflowZip = $null
 if ($Full) {
-    # 2. Phase 2: Apollo (Sunshine fork with built-in virtual display)
-    $apolloInstaller = Get-GitHubReleaseAsset -Repo "ClassicOldSong/Apollo" -Pattern "Apollo-.*\.exe$"
+    # 2. Phase 2: Apollo (Virtual Display + Stream Host)
+    $apolloInstaller = Get-VerifiedArtifact -Spec $Pinned.apollo
     # 3. Phase 2: Deskflow portable (zero-UAC extraction into ./bin/deskflow)
-    $deskflowZip = Get-GitHubReleaseAsset -Repo "deskflow/deskflow" -Pattern "deskflow-.*-win-x64-portable\.zip$"
+    $deskflowZip = Get-VerifiedArtifact -Spec $Pinned.deskflow
 }
 
 if ($DownloadOnly) {
-    Write-Host "Downloads verified in: $dlDir" -ForegroundColor Green
-    Get-ChildItem $dlDir | Select-Object Name, Length | Format-Table -AutoSize
+    Write-Host "All pinned artifacts downloaded and SHA-256 verified in: $dlDir" -ForegroundColor Green
     exit 0
 }
 
-Write-Host "==> Installing usbip-win2 (Authenticode verified, Inno Setup)..." -ForegroundColor Cyan
+Write-Host "==> Installing Python package & vetted cryptography dependency..." -ForegroundColor Cyan
+py -3 -m pip install --quiet -e $repoRoot
+
+Write-Host "==> Installing usbip-win2 (Inno Setup, verified publisher & SHA-256)..." -ForegroundColor Cyan
 Start-Process -FilePath $usbipInstaller -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait
 
 if ($Full) {
-    Write-Host "==> Installing Apollo (Virtual Display + Stream Host, NSIS)..." -ForegroundColor Cyan
+    Write-Host "==> Installing Apollo (NSIS, SHA-256 verified)..." -ForegroundColor Cyan
     Start-Process -FilePath $apolloInstaller -ArgumentList "/S" -Wait
 
-    Write-Host "==> Extracting Deskflow portable into bin\deskflow..." -ForegroundColor Cyan
+    Write-Host "==> Extracting Deskflow portable into bin\deskflow (SHA-256 verified)..." -ForegroundColor Cyan
     $deskflowDir = Join-Path $repoRoot "bin\deskflow"
     New-Item -ItemType Directory -Force -Path $deskflowDir | Out-Null
     Expand-Archive -Path $deskflowZip -DestinationPath $deskflowDir -Force
@@ -107,4 +133,5 @@ if ($RegisterStartup) {
 
 Write-Host ""
 Write-Host "Windows setup complete. Start OnePC host with:" -ForegroundColor Green
+Write-Host "  py -3 onepc.py pair --role host" -ForegroundColor Yellow
 Write-Host "  py -3 onepc.py host" -ForegroundColor Yellow

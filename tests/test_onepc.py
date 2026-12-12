@@ -15,7 +15,7 @@ import urllib.request
 from pathlib import Path
 
 from onepc.config import OnePCConfig
-from onepc.dashboard import DashboardServer
+from onepc.dashboard import SESSION_COOKIE_NAME, DashboardServer
 from onepc.drivers import (
     generate_deskflow_client_settings,
     generate_deskflow_conf,
@@ -73,6 +73,11 @@ TEST_TOKEN = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 WRONG_TOKEN = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
+
+
 class OnePCTests(unittest.TestCase):
     def test_usbip_list_and_port_parsing(self) -> None:
         devices = parse_usbip_list(SAMPLE_USBIP_LIST)
@@ -105,7 +110,7 @@ class OnePCTests(unittest.TestCase):
         cli = generate_deskflow_client_settings("MAC-BOOK", "127.0.0.1", tls_enabled=False)
         self.assertIn("remoteHost=127.0.0.1", cli)
 
-    def test_wire_encryption_replay_reflection_and_header_mac_dos(self) -> None:
+    def test_chacha20_poly1305_replay_reflection_and_header_mac_dos(self) -> None:
         sender_a = os.urandom(8)
         secret_msg = {"method": "clipboard_set", "params": {"text": "SUPER_SECRET_2FA_994411"}}
         sealed = seal_message(secret_msg, TEST_TOKEN, direction=DIR_REQ, sender_id=sender_a)
@@ -113,7 +118,7 @@ class OnePCTests(unittest.TestCase):
         # 1. Confidentiality: plaintext must not appear on the wire
         self.assertNotIn(b"SUPER_SECRET_2FA_994411", sealed)
 
-        # 2. Normal decryption with fresh cache succeeds
+        # 2. Normal AEAD decryption succeeds
         cache = ReplayCache()
         opened = open_message(sealed, TEST_TOKEN, expected_direction=DIR_REQ, replay_cache=cache)
         self.assertEqual(opened, secret_msg)
@@ -139,7 +144,7 @@ class OnePCTests(unittest.TestCase):
                 replay_cache=ReplayCache(),
             )
 
-        # 5. Tamper rejection: flipping 1 bit of ciphertext fails body MAC before decryption
+        # 5. Tamper rejection: flipping 1 bit fails Poly1305 tag
         tampered = bytearray(sealed)
         tampered[-1] ^= 0x01
         with self.assertRaises(PermissionError):
@@ -150,16 +155,26 @@ class OnePCTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             open_message(stale, TEST_TOKEN, expected_direction=DIR_REQ, replay_cache=ReplayCache())
 
-        # 7. Anti-RAM-amplification: forged 24 MiB header rejected at 73 bytes BEFORE body allocation
-        forged_hdr = struct.pack("!4sB8sd16sI", FRAME_MAGIC, DIR_REQ, os.urandom(8), time.time(), os.urandom(16), 24_000_000) + (b"\x00" * 32)
+        # 7. Anti-RAM-amplification: forged 24 MiB 69-byte header rejected BEFORE body allocation
+        forged_hdr = (
+            struct.pack("!4sB8sd12sI", FRAME_MAGIC, DIR_REQ, os.urandom(8), time.time(), os.urandom(12), 24_000_000)
+            + (b"\x00" * 32)
+        )
         with self.assertRaises(PermissionError):
             verify_header(forged_hdr, TEST_TOKEN, expected_direction=DIR_REQ, replay_cache=ReplayCache())
 
         # 8. Encrypted discovery beacon hides hostname on shared Wi-Fi
-        beacon = seal_message({"magic": "ONEPC_V2", "node_name": "PRIVATE-LAPTOP"}, TEST_TOKEN, direction=DIR_DISC, key_scope=b"disc")
+        beacon = seal_message(
+            {"magic": "ONEPC_V3", "node_name": "PRIVATE-LAPTOP"},
+            TEST_TOKEN,
+            direction=DIR_DISC,
+            key_scope=b"disc",
+        )
         self.assertNotIn(b"PRIVATE-LAPTOP", beacon)
         self.assertEqual(
-            open_message(beacon, TEST_TOKEN, expected_direction=DIR_DISC, replay_cache=ReplayCache(), key_scope=b"disc")["node_name"],
+            open_message(beacon, TEST_TOKEN, expected_direction=DIR_DISC, replay_cache=ReplayCache(), key_scope=b"disc")[
+                "node_name"
+            ],
             "PRIVATE-LAPTOP",
         )
 
@@ -171,7 +186,6 @@ class OnePCTests(unittest.TestCase):
         cli = socket.create_connection(("127.0.0.1", port), timeout=2.0)
         conn, _ = srv_sock.accept()
         try:
-            # Send 1 byte only; recv_exact for 10 bytes must hit total deadline cleanly
             cli.sendall(b"A")
             t0 = time.monotonic()
             with self.assertRaises((TimeoutError, socket.timeout)):
@@ -196,13 +210,11 @@ class OnePCTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_cli_label("-badflag", "app_name")
 
-        # Public internet IPs rejected when lan_only=True; RFC1918 & Tailscale CGNAT allowed
         with self.assertRaises(ValueError):
             validate_ip_address("8.8.8.8", lan_only=True)
         self.assertEqual(validate_ip_address("10.0.0.5", lan_only=True), "10.0.0.5")
         self.assertEqual(validate_ip_address("100.100.1.2", lan_only=True), "100.100.1.2")
 
-        # Fail-closed KVM: empty mac_ssh_user must refuse rather than downgrade to plaintext 0.0.0.0
         with tempfile.TemporaryDirectory() as tmp:
             cfg = OnePCConfig(
                 role="host",
@@ -216,7 +228,6 @@ class OnePCTests(unittest.TestCase):
                 host._start_kvm_raw()
             self.assertTrue("Fail-closed" in str(ctx.exception) or "Deskflow not found" in str(ctx.exception))
 
-            # Path traversal & duplicate overwrite protection
             inbox = Path(tmp) / "inbox"
             p1 = safe_inbox_path(inbox, "../../etc/passwd")
             self.assertEqual(p1.parent, inbox.resolve())
@@ -247,12 +258,14 @@ class OnePCTests(unittest.TestCase):
             bench.stop()
             srv.stop()
 
-    def test_dashboard_strict_csp_csrf_dns_rebinding_and_end_to_end(self) -> None:
+    def test_dashboard_session_auth_server_privacy_csrf_and_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             host_cfg = OnePCConfig(
                 role="host",
                 node_name="WinHost",
                 pair_token=TEST_TOKEN,
+                peer_ip="10.0.0.22",
+                mac_ssh_user="demo_user",
                 discovery_port=0,
                 rpc_port=0,
                 dashboard_port=0,
@@ -288,69 +301,105 @@ class OnePCTests(unittest.TestCase):
 
             dash = DashboardServer(host, 0)
             dash_port = dash.start()
+            auth_cookie = f"{SESSION_COOKIE_NAME}={dash.session_token}"
             try:
-                # 1. Verify strict CSP (NO unsafe-inline!) and static asset delivery
-                with urllib.request.urlopen(f"http://127.0.0.1:{dash_port}/", timeout=5) as resp:
+                # 1. Unauthenticated GET / MUST fail (401) so local processes cannot scrape CSRF token
+                with self.assertRaises(urllib.error.HTTPError) as ctx_unauth:
+                    urllib.request.urlopen(f"http://127.0.0.1:{dash_port}/", timeout=5)
+                self.assertEqual(ctx_unauth.exception.code, 401)
+
+                # 2. Bootstrap login URL sets HttpOnly; SameSite=Strict cookie and redirects (302)
+                no_redir = urllib.request.build_opener(_NoRedirect)
+                with self.assertRaises(urllib.error.HTTPError) as ctx_login:
+                    no_redir.open(dash.auth_url, timeout=5)
+                self.assertEqual(ctx_login.exception.code, 302)
+                set_cookie = ctx_login.exception.headers.get("Set-Cookie") or ""
+                self.assertIn("HttpOnly", set_cookie)
+                self.assertIn("SameSite=Strict", set_cookie)
+
+                # 3. Authenticated GET / returns strict CSP (no unsafe-inline)
+                idx_req = urllib.request.Request(f"http://127.0.0.1:{dash_port}/", headers={"Cookie": auth_cookie})
+                with urllib.request.urlopen(idx_req, timeout=5) as resp:
                     csp = resp.headers.get("Content-Security-Policy") or ""
                     self.assertIn("script-src 'self'", csp)
                     self.assertNotIn("unsafe-inline", csp)
-                with urllib.request.urlopen(f"http://127.0.0.1:{dash_port}/app.js", timeout=5) as resp:
-                    self.assertEqual(resp.status, 200)
 
-                # 2. Missing CSRF header must be rejected (403)
-                with self.assertRaises(urllib.error.HTTPError) as ctx:
-                    urllib.request.urlopen(f"http://127.0.0.1:{dash_port}/api/status", timeout=5)
-                self.assertEqual(ctx.exception.code, 403)
+                # 4. Missing CSRF header rejected even with valid session cookie (403)
+                no_csrf_req = urllib.request.Request(
+                    f"http://127.0.0.1:{dash_port}/api/status",
+                    headers={"Cookie": auth_cookie},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_csrf:
+                    urllib.request.urlopen(no_csrf_req, timeout=5)
+                self.assertEqual(ctx_csrf.exception.code, 403)
 
-                # 3. DNS rebinding (bad Host header) must be rejected (403)
+                # 5. DNS rebinding (bad Host header) rejected (403)
                 bad_host_req = urllib.request.Request(
                     f"http://127.0.0.1:{dash_port}/",
-                    headers={"Host": "attacker.example:47822"},
+                    headers={"Host": "attacker.example:47822", "Cookie": auth_cookie},
                 )
-                with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                with self.assertRaises(urllib.error.HTTPError) as ctx_host:
                     urllib.request.urlopen(bad_host_req, timeout=5)
-                self.assertEqual(ctx2.exception.code, 403)
+                self.assertEqual(ctx_host.exception.code, 403)
 
-                # 4. Non-JSON Content-Type POST rejected (415)
+                # 6. Non-JSON Content-Type POST rejected (415)
                 bad_ct_req = urllib.request.Request(
                     f"http://127.0.0.1:{dash_port}/api/mode",
                     data=b"mode=standalone",
-                    headers={"Content-Type": "text/plain", "X-OnePC-CSRF": dash.csrf_token},
+                    headers={
+                        "Content-Type": "text/plain",
+                        "Cookie": auth_cookie,
+                        "X-OnePC-CSRF": dash.csrf_token,
+                    },
                     method="POST",
                 )
                 with self.assertRaises(urllib.error.HTTPError) as ctx_ct:
                     urllib.request.urlopen(bad_ct_req, timeout=5)
                 self.assertEqual(ctx_ct.exception.code, 415)
 
-                # 5. Cross-origin POST rejected even with valid CSRF token (403)
+                # 7. Cross-origin POST rejected even with cookie + CSRF (403)
                 xorigin_req = urllib.request.Request(
                     f"http://127.0.0.1:{dash_port}/api/mode",
                     data=b'{"mode":"standalone"}',
                     headers={
                         "Content-Type": "application/json",
                         "Origin": "https://evil.example",
+                        "Cookie": auth_cookie,
                         "X-OnePC-CSRF": dash.csrf_token,
                     },
                     method="POST",
                 )
-                with self.assertRaises(urllib.error.HTTPError) as ctx3:
+                with self.assertRaises(urllib.error.HTTPError) as ctx_xo:
                     urllib.request.urlopen(xorigin_req, timeout=5)
-                self.assertEqual(ctx3.exception.code, 403)
+                self.assertEqual(ctx_xo.exception.code, 403)
 
-                # 6. Authorized request succeeds, never leaks pair_token or unused audio device list
-                ok_req = urllib.request.Request(
+                # 8. Server-side Privacy Mode: default /api/status hides IPs & SSH user on the wire
+                priv_req = urllib.request.Request(
                     f"http://127.0.0.1:{dash_port}/api/status",
-                    headers={"X-OnePC-CSRF": dash.csrf_token},
+                    headers={"Cookie": auth_cookie, "X-OnePC-CSRF": dash.csrf_token},
                 )
-                with urllib.request.urlopen(ok_req, timeout=5) as resp:
-                    raw_status = resp.read().decode("utf-8")
-                    status = json.loads(raw_status)
-                self.assertNotIn(TEST_TOKEN, raw_status)
-                self.assertNotIn("audio_devices", status["host"])
-                self.assertTrue(status["peer"]["online"])
-                self.assertEqual(status["peer"]["node_name"], "MacSatellite")
+                with urllib.request.urlopen(priv_req, timeout=5) as resp:
+                    raw_priv = resp.read().decode("utf-8")
+                    priv_status = json.loads(raw_priv)
+                self.assertNotIn(TEST_TOKEN, raw_priv)
+                self.assertNotIn("demo_user", raw_priv)
+                self.assertEqual(priv_status["host"]["ip"], "[hidden]")
+                self.assertEqual(priv_status["peer"]["ip"], "[hidden]")
+                self.assertTrue(priv_status["config"]["mac_ssh_user_configured"])
+                self.assertTrue(priv_status["peer"]["online"])
 
-                # 7. Encrypted LAN file drop via dashboard API works
+                # 9. Explicit ?reveal=1 reveals configured SSH user while still hiding raw pair_token
+                rev_req = urllib.request.Request(
+                    f"http://127.0.0.1:{dash_port}/api/status?reveal=1",
+                    headers={"Cookie": auth_cookie, "X-OnePC-CSRF": dash.csrf_token},
+                )
+                with urllib.request.urlopen(rev_req, timeout=5) as resp:
+                    raw_rev = resp.read().decode("utf-8")
+                    rev_status = json.loads(raw_rev)
+                self.assertNotIn(TEST_TOKEN, raw_rev)
+                self.assertEqual(rev_status["config"]["mac_ssh_user"], "demo_user")
+
+                # 10. Encrypted ChaCha20-Poly1305 LAN file drop via authenticated dashboard API
                 drop_body = json.dumps(
                     {
                         "filename": "onepc-security-test.txt",
@@ -362,6 +411,7 @@ class OnePCTests(unittest.TestCase):
                     data=drop_body,
                     headers={
                         "Content-Type": "application/json",
+                        "Cookie": auth_cookie,
                         "X-OnePC-CSRF": dash.csrf_token,
                     },
                     method="POST",

@@ -1,4 +1,17 @@
-"""Hardened loopback-only web dashboard for OnePC (strict CSP, CSRF, Host/Origin checks)."""
+"""Hardened loopback-only web dashboard for OnePC.
+
+Security Controls:
+- Session authentication: per-boot 256-bit `session_token` printed only to the launching user's
+  terminal (`/?auth=<session_token>` -> sets `HttpOnly; SameSite=Strict` cookie and redirects to `/`).
+  Requests without a valid session cookie or Bearer header receive HTTP 401 (blocking other local
+  users/processes from scraping the CSRF token from `GET /`).
+- DNS rebinding protection: strict `Host` header allowlist (`127.0.0.1` / `localhost` only).
+- CSRF & cross-origin protection: per-boot `X-OnePC-CSRF`, `Origin` / `Sec-Fetch-Site`, and
+  `Content-Type: application/json` enforcement on all state-changing `POST` endpoints.
+- Strict CSP (`script-src 'self'; style-src 'self'`; zero `'unsafe-inline'`).
+- Server-side Privacy Mode: `GET /api/status` masks IPs and SSH username on the server unless
+  `?reveal=1` is explicitly requested by an authenticated session.
+"""
 
 from __future__ import annotations
 
@@ -8,14 +21,17 @@ import secrets
 import socketserver
 import threading
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from .host import OnePCHost
 
-MAX_HTTP_BODY_BYTES = 24 * 1024 * 1024  # 24 MiB cap before reading request body
+MAX_HTTP_BODY_BYTES = 24 * 1024 * 1024
 WEB_DIR = Path(__file__).resolve().parent / "web"
+SESSION_COOKIE_NAME = "onepc_session"
 STRICT_CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; "
     "connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
@@ -34,17 +50,23 @@ class _HardenedHTTPServer(ThreadingHTTPServer):
 
 
 class DashboardServer:
-    """Loopback-only HTTP server serving static assets under strict CSP and CSRF protection."""
+    """Loopback-only HTTP server with session auth, CSRF, Host/Origin allowlist, and strict CSP."""
 
     def __init__(self, host: OnePCHost, port: int) -> None:
         self.host = host
         self.port = port
+        self.session_token = secrets.token_hex(32)
         self.csrf_token = secrets.token_hex(32)
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
+    @property
+    def auth_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/?auth={self.session_token}"
+
     def start(self) -> int:
         host_ref = self.host
+        session_ref = self.session_token
         csrf_ref = self.csrf_token
         server_ref = self
 
@@ -77,9 +99,17 @@ class DashboardServer:
                 self.send_header("Cross-Origin-Resource-Policy", "same-origin")
                 self.send_header("Content-Security-Policy", STRICT_CSP)
 
-            def _send_bytes(self, content: bytes, content_type: str, status: int = HTTPStatus.OK) -> None:
+            def _send_bytes(
+                self,
+                content: bytes,
+                content_type: str,
+                status: int = HTTPStatus.OK,
+                extra_headers: list[tuple[str, str]] | None = None,
+            ) -> None:
                 self.send_response(status)
                 self._send_security_headers()
+                for k, v in extra_headers or []:
+                    self.send_header(k, v)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(content)))
                 self.end_headers()
@@ -89,7 +119,30 @@ class DashboardServer:
                 raw = json.dumps(payload).encode("utf-8")
                 self._send_bytes(raw, "application/json; charset=utf-8", status=status)
 
-            def _check_host_and_origin(self, require_csrf: bool, require_json: bool = False) -> bool:
+            def _is_session_authenticated(self) -> bool:
+                auth_hdr = (self.headers.get("Authorization") or "").strip()
+                if auth_hdr.startswith("Bearer "):
+                    if hmac.compare_digest(session_ref, auth_hdr[7:].strip()):
+                        return True
+                cookie_hdr = self.headers.get("Cookie") or ""
+                if cookie_hdr:
+                    jar: SimpleCookie[str] = SimpleCookie()
+                    try:
+                        jar.load(cookie_hdr)
+                    except Exception:  # noqa: BLE001
+                        return False
+                    morsel = jar.get(SESSION_COOKIE_NAME)
+                    if morsel and hmac.compare_digest(session_ref, morsel.value):
+                        return True
+                return False
+
+            def _check_request(
+                self,
+                *,
+                require_session: bool = True,
+                require_csrf: bool = False,
+                require_json: bool = False,
+            ) -> bool:
                 host_hdr = (self.headers.get("Host") or "").strip().lower()
                 if host_hdr not in self._allowed_hosts():
                     self._send_json({"error": "Forbidden Host header (DNS rebinding protection)"}, status=403)
@@ -103,6 +156,13 @@ class DashboardServer:
                 sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
                 if sec_fetch and sec_fetch not in {"same-origin", "none"}:
                     self._send_json({"error": "Forbidden cross-site request"}, status=403)
+                    return False
+
+                if require_session and not self._is_session_authenticated():
+                    self._send_json(
+                        {"error": "Authentication required — open the tokenized URL printed in your OnePC terminal."},
+                        status=401,
+                    )
                     return False
 
                 if require_json:
@@ -131,65 +191,88 @@ class DashboardServer:
                 return obj
 
             def do_GET(self) -> None:  # noqa: N802
-                if self.path in {"/", "/index.html"}:
-                    if not self._check_host_and_origin(require_csrf=False):
+                parsed = urlsplit(self.path)
+                route = parsed.path
+                query = parse_qs(parsed.query)
+
+                # Bootstrap login URL: /?auth=<session_token> -> HttpOnly SameSite=Strict cookie -> 302 /
+                if route in {"/", "/index.html"} and "auth" in query:
+                    if not self._check_request(require_session=False):
+                        return
+                    candidate = (query.get("auth") or [""])[0]
+                    if not hmac.compare_digest(session_ref, candidate):
+                        self._send_json({"error": "Invalid session auth token"}, status=401)
+                        return
+                    cookie = f"{SESSION_COOKIE_NAME}={session_ref}; HttpOnly; SameSite=Strict; Path=/"
+                    self.send_response(HTTPStatus.FOUND)
+                    self._send_security_headers()
+                    self.send_header("Set-Cookie", cookie)
+                    self.send_header("Location", "/")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+
+                if route in {"/", "/index.html"}:
+                    if not self._check_request(require_session=True):
                         return
                     body = index_html.replace("__CSRF_TOKEN__", csrf_ref).encode("utf-8")
                     self._send_bytes(body, "text/html; charset=utf-8")
                     return
-                if self.path == "/styles.css":
-                    if not self._check_host_and_origin(require_csrf=False):
+                if route == "/styles.css":
+                    if not self._check_request(require_session=True):
                         return
                     self._send_bytes(styles_css, "text/css; charset=utf-8")
                     return
-                if self.path == "/app.js":
-                    if not self._check_host_and_origin(require_csrf=False):
+                if route == "/app.js":
+                    if not self._check_request(require_session=True):
                         return
                     self._send_bytes(app_js, "application/javascript; charset=utf-8")
                     return
-                if self.path == "/api/status":
-                    if not self._check_host_and_origin(require_csrf=True):
+                if route == "/api/status":
+                    if not self._check_request(require_session=True, require_csrf=True):
                         return
-                    self._send_json(host_ref.get_status())
+                    reveal = (query.get("reveal") or ["0"])[0] == "1"
+                    self._send_json(host_ref.get_status(reveal_sensitive=reveal))
                     return
                 self._send_json({"error": "Not found"}, status=404)
 
             def do_POST(self) -> None:  # noqa: N802
-                if not self._check_host_and_origin(require_csrf=True, require_json=True):
+                if not self._check_request(require_session=True, require_csrf=True, require_json=True):
                     return
+                route = urlsplit(self.path).path
                 try:
                     body = self._read_json()
-                    if self.path == "/api/mic/connect":
+                    if route == "/api/mic/connect":
                         self._send_json(host_ref.connect_mic())
-                    elif self.path == "/api/mic/reconnect":
+                    elif route == "/api/mic/reconnect":
                         self._send_json(host_ref.reconnect_mic())
-                    elif self.path == "/api/mic/disconnect":
+                    elif route == "/api/mic/disconnect":
                         self._send_json(host_ref.disconnect_mic())
-                    elif self.path == "/api/usb/attach":
+                    elif route == "/api/usb/attach":
                         self._send_json(host_ref.attach_usb_device(str(body["busid"])))
-                    elif self.path == "/api/usb/detach":
+                    elif route == "/api/usb/detach":
                         self._send_json(host_ref.detach_usb_port(int(body["port"])))
-                    elif self.path == "/api/mode":
+                    elif route == "/api/mode":
                         self._send_json(host_ref.set_workspace_mode(str(body["mode"])))
-                    elif self.path == "/api/screen/start":
+                    elif route == "/api/screen/start":
                         self._send_json(host_ref.start_extended_screen())
-                    elif self.path == "/api/screen/stop":
+                    elif route == "/api/screen/stop":
                         self._send_json(host_ref.stop_extended_screen())
-                    elif self.path == "/api/kvm/start":
+                    elif route == "/api/kvm/start":
                         self._send_json(host_ref.start_kvm())
-                    elif self.path == "/api/kvm/stop":
+                    elif route == "/api/kvm/stop":
                         self._send_json(host_ref.stop_kvm())
-                    elif self.path == "/api/clipboard/push":
+                    elif route == "/api/clipboard/push":
                         self._send_json(host_ref.push_clipboard_to_mac(body.get("text")))
-                    elif self.path == "/api/clipboard/pull":
+                    elif route == "/api/clipboard/pull":
                         self._send_json(host_ref.pull_clipboard_from_mac())
-                    elif self.path == "/api/file/send":
+                    elif route == "/api/file/send":
                         self._send_json(
                             host_ref.send_file_to_mac(str(body["filename"]), str(body["content_b64"]))
                         )
-                    elif self.path == "/api/bench":
+                    elif route == "/api/bench":
                         self._send_json(host_ref.run_benchmark())
-                    elif self.path == "/api/config":
+                    elif route == "/api/config":
                         self._send_json(host_ref.update_config(body))
                     else:
                         self._send_json({"error": "Not found"}, status=404)

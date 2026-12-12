@@ -76,12 +76,13 @@ def cmd_host(args: argparse.Namespace) -> int:
     host = OnePCHost(cfg, cfg_path)
     host.start()
     dash = DashboardServer(host, cfg.dashboard_port)
-    port = dash.start()
+    dash.start()
 
-    url = f"http://127.0.0.1:{port}"
+    auth_url = dash.auth_url
     print("=" * 68)
     print(f"OnePC Windows Primary Host running on {get_primary_lan_ip()}")
-    print(f"Dashboard : {url} (loopback-only, strict CSP + CSRF + Privacy Mode)")
+    print(f"Dashboard (authenticated one-time URL — do not share):")
+    print(f"  {auth_url}")
     print(f"Config    : {cfg_path}")
     print("First-time macOS pairing (no secrets in shell history):")
     print("  python3 onepc.py pair --role satellite")
@@ -89,7 +90,7 @@ def cmd_host(args: argparse.Namespace) -> int:
     print("=" * 68)
 
     if not args.no_browser:
-        webbrowser.open(url)
+        webbrowser.open(auth_url)
 
     stop = False
 

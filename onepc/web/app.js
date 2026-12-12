@@ -81,9 +81,15 @@ async function sendFile() {
 
 function syncInputMasking() {
   const inputType = isPrivate() ? "password" : "text";
-  document.getElementById("peerIp").type = inputType;
-  document.getElementById("sshUser").type = inputType;
-  if (lastStatus) render(lastStatus);
+  const peerInput = document.getElementById("peerIp");
+  const sshInput = document.getElementById("sshUser");
+  peerInput.type = inputType;
+  sshInput.type = inputType;
+  if (isPrivate()) {
+    peerInput.value = "";
+    sshInput.value = "";
+  }
+  refresh();
 }
 
 function renderUsbList(devices) {
@@ -161,11 +167,15 @@ function render(s) {
   document.getElementById("keepAwake").checked = Boolean(s.config.keep_mac_awake);
   document.getElementById("audioOnMac").checked = Boolean(s.config.moonlight_audio_on_mac);
   document.getElementById("clipAuto").checked = Boolean(s.config.clipboard_auto_sync);
-  if (!document.getElementById("peerIp").value && s.config.peer_ip) {
-    document.getElementById("peerIp").value = s.config.peer_ip;
-  }
-  if (!document.getElementById("sshUser").value && s.config.mac_ssh_user) {
-    document.getElementById("sshUser").value = s.config.mac_ssh_user;
+  document.getElementById("peerIp").placeholder = s.config.peer_ip_configured ? "macOS LAN IP (saved)" : "macOS LAN IP (auto)";
+  document.getElementById("sshUser").placeholder = s.config.mac_ssh_user_configured ? "macOS SSH user (saved)" : "macOS SSH user (for KVM tunnel)";
+  if (!isPrivate()) {
+    if (!document.getElementById("peerIp").value && s.config.peer_ip) {
+      document.getElementById("peerIp").value = s.config.peer_ip;
+    }
+    if (!document.getElementById("sshUser").value && s.config.mac_ssh_user) {
+      document.getElementById("sshUser").value = s.config.mac_ssh_user;
+    }
   }
 
   document.getElementById("micTools").textContent =
@@ -195,7 +205,8 @@ function render(s) {
 
 async function refresh() {
   try {
-    render(await api("/api/status"));
+    const url = isPrivate() ? "/api/status" : "/api/status?reveal=1";
+    render(await api(url));
   } catch (e) {
     toast(e.message, true);
   }

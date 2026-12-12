@@ -150,7 +150,7 @@ class OnePCHost:
             self._beacon.start()
 
         threading.Thread(target=self._supervisor_loop, daemon=True, name="onepc-supervisor").start()
-        self.log(f"Host started (ONEPC_V2 encrypted RPC:{self.config.rpc_port})")
+        self.log(f"Host started (ONEPC_V3 ChaCha20-Poly1305 RPC:{self.config.rpc_port})")
 
     def stop(self) -> None:
         self._stop.set()
@@ -730,7 +730,7 @@ class OnePCHost:
         self.log(f"Config updated: {', '.join(sorted(updates.keys()))}")
         return self.get_status()
 
-    def get_status(self) -> dict[str, Any]:
+    def get_status(self, reveal_sensitive: bool = False) -> dict[str, Any]:
         with self._lock:
             usb_devices: list[dict[str, Any]] = []
             if self.peer.online and find_usbip_exe():
@@ -739,11 +739,22 @@ class OnePCHost:
                 except (OSError, RuntimeError, ValueError):
                     usb_devices = []
 
+            host_ip = get_primary_lan_ip() if reveal_sensitive else "[hidden]"
+            peer_ip_raw = self.peer.ip or self.config.peer_ip
+            peer_ip = peer_ip_raw if reveal_sensitive else ("[hidden]" if peer_ip_raw else "")
+            cfg_peer_ip = self.config.peer_ip if reveal_sensitive else ""
+            cfg_ssh_user = self.config.mac_ssh_user if reveal_sensitive else ""
+            token_hint = _mask_token(self.config.pair_token) if reveal_sensitive else "[hidden]"
+            bench = dict(self._last_benchmark) if self._last_benchmark else None
+            if bench and not reveal_sensitive:
+                bench["target_ip"] = "[hidden]"
+
             return {
+                "privacy_masked": not reveal_sensitive,
                 "host": {
                     "node_name": self.config.node_name,
-                    "ip": get_primary_lan_ip(),
-                    "pair_token_hint": _mask_token(self.config.pair_token),
+                    "ip": host_ip,
+                    "pair_token_hint": token_hint,
                     "tools": {
                         "usbip": bool(find_usbip_exe()),
                         "micbridge": bool(find_micbridge_exe()),
@@ -754,7 +765,7 @@ class OnePCHost:
                 "peer": {
                     "online": self.peer.online,
                     "node_name": self.peer.node_name or "(waiting for macOS...)",
-                    "ip": self.peer.ip or self.config.peer_ip,
+                    "ip": peer_ip,
                     "last_seen_ago_s": round(time.time() - self.peer.last_seen, 1)
                     if self.peer.last_seen
                     else None,
@@ -771,8 +782,10 @@ class OnePCHost:
                     "usb_devices": usb_devices,
                 },
                 "config": {
-                    "peer_ip": self.config.peer_ip,
-                    "mac_ssh_user": self.config.mac_ssh_user,
+                    "peer_ip": cfg_peer_ip,
+                    "peer_ip_configured": bool(self.config.peer_ip),
+                    "mac_ssh_user": cfg_ssh_user,
+                    "mac_ssh_user_configured": bool(self.config.mac_ssh_user),
                     "mic_backend": self.config.mic_backend,
                     "auto_attach_mic": self.config.auto_attach_mic,
                     "keep_mac_awake": self.config.keep_mac_awake,
@@ -784,6 +797,6 @@ class OnePCHost:
                     "deskflow_ssh_tunnel": self.config.deskflow_ssh_tunnel,
                     "clipboard_auto_sync": self.config.clipboard_auto_sync,
                 },
-                "benchmark": self._last_benchmark,
+                "benchmark": bench,
                 "logs": list(self._logs[-30:]),
             }

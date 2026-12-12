@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install OnePC underlying open-source tools on macOS (Satellite).
+# Download, verify (pinned SHA-256 + Apple codesign Team ID), and install OnePC's tools on macOS.
 # Usage:
 #   ./scripts/setup_macos.sh --mic-only
 #   ./scripts/setup_macos.sh --full
@@ -7,6 +7,14 @@
 set -euo pipefail
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DESKFLOW_VERSION="v1.27.0"
+DESKFLOW_TEAM_ID="5QCJCX8C37"
+DESKFLOW_ARM64_URL="https://github.com/deskflow/deskflow/releases/download/${DESKFLOW_VERSION}/deskflow-1.27.0-macos-arm64.dmg"
+DESKFLOW_ARM64_SHA256="dd21e79e566314394214906d3338c505d337af536fc580c022ee3fadffad0c97"
+DESKFLOW_X64_URL="https://github.com/deskflow/deskflow/releases/download/${DESKFLOW_VERSION}/deskflow-1.27.0-macos-x86_64.dmg"
+DESKFLOW_X64_SHA256="8aca3c77a1b16b9a3d6b8a380e5e38a0e6abf6d241bb32dcf3cf8b67abbff5d8"
 
 MODE="mic-only"
 for arg in "$@"; do
@@ -26,43 +34,66 @@ cleanup() {
 }
 trap cleanup EXIT
 
+verify_deskflow_signature() {
+  echo "==> Verifying Apple Developer ID signature of /Applications/Deskflow.app..."
+  codesign --verify --deep --strict /Applications/Deskflow.app
+  local team
+  team="$(codesign -dv /Applications/Deskflow.app 2>&1 | awk -F= '/^TeamIdentifier=/{print $2}')"
+  if [ "$team" != "$DESKFLOW_TEAM_ID" ]; then
+    echo "ERROR: Unexpected Deskflow TeamIdentifier '$team' (expected '$DESKFLOW_TEAM_ID')." >&2
+    exit 1
+  fi
+  echo "    Signature & TeamIdentifier ($team) verified."
+}
+
 install_deskflow_dmg() {
   if [ -d "/Applications/Deskflow.app" ]; then
     echo "==> Deskflow.app already installed."
+    verify_deskflow_signature
     return 0
   fi
-  local arch_pat="macos-arm64.dmg"
-  if [ "$(uname -m)" != "arm64" ]; then
-    arch_pat="macos-x86_64.dmg"
+  local url expected_sha
+  if [ "$(uname -m)" = "arm64" ]; then
+    url="$DESKFLOW_ARM64_URL"
+    expected_sha="$DESKFLOW_ARM64_SHA256"
+  else
+    url="$DESKFLOW_X64_URL"
+    expected_sha="$DESKFLOW_X64_SHA256"
   fi
-  echo "==> Downloading latest Deskflow ($arch_pat) from official GitHub Releases..."
-  local url
-  url="$(curl -fsSL -H 'User-Agent: OnePC-Setup' https://api.github.com/repos/deskflow/deskflow/releases/latest | python3 -c "import json,sys; data=json.load(sys.stdin); print(next(a['browser_download_url'] for a in data['assets'] if '$arch_pat' in a['name']))")"
-  case "$url" in
-    https://github.com/deskflow/deskflow/releases/download/*) ;;
-    *)
-      echo "ERROR: Refusing unexpected Deskflow download URL: $url" >&2
-      exit 1
-      ;;
-  esac
+
   local tmp_dmg="$TMP_WORK/deskflow.dmg"
   local tmp_cdr="$TMP_WORK/deskflow.cdr"
   local mnt_dir="$TMP_WORK/mnt"
+
+  echo "==> Downloading pinned Deskflow ${DESKFLOW_VERSION}..."
   curl -fsSL "$url" -o "$tmp_dmg"
+
+  local actual_sha
+  actual_sha="$(shasum -a 256 "$tmp_dmg" | awk '{print $1}')"
+  if [ "$actual_sha" != "$expected_sha" ]; then
+    echo "ERROR: Deskflow SHA-256 mismatch! Expected $expected_sha, got $actual_sha." >&2
+    exit 1
+  fi
+  echo "    SHA-256 verified: ${actual_sha:0:16}..."
+
   hdiutil convert "$tmp_dmg" -format UDTO -o "$tmp_cdr" -quiet
   mkdir -p "$mnt_dir"
   hdiutil attach "$tmp_cdr" -nobrowse -quiet -mountpoint "$mnt_dir"
   cp -R "$mnt_dir/Deskflow.app" /Applications/
   hdiutil detach "$mnt_dir" -quiet || true
+  verify_deskflow_signature
   echo "==> Installed /Applications/Deskflow.app"
 }
 
 echo "==> [OnePC macOS] Mode: $MODE"
 
+echo "==> Installing Python package & vetted cryptography dependency..."
+python3 -m pip install --user --quiet -e "$REPO_ROOT"
+
 if [ "$MODE" = "full" ] || [ "$MODE" = "no-sudo-only" ]; then
   if command -v brew >/dev/null 2>&1; then
     if [ ! -d "/Applications/Moonlight.app" ]; then
-      echo "==> Installing Moonlight (extended Windows virtual display client)..."
+      echo "==> Installing Moonlight via Homebrew (SHA-256 verified cask)..."
       brew install --cask moonlight
     else
       echo "==> Moonlight.app already installed."
@@ -77,11 +108,12 @@ if [ "$MODE" = "mic-only" ] || [ "$MODE" = "full" ]; then
   if [ -d "/Applications/Longcable.app" ]; then
     echo "==> Longcable.app already installed."
   elif command -v brew >/dev/null 2>&1; then
-    echo "==> Installing Longcable (native macOS USB/IP + Virtual Mic server; requires sudo once)..."
+    echo "==> Installing Longcable via Homebrew cask (SHA-256 verified; requires sudo once)..."
     brew install --cask sapd/longcable/longcable
   else
-    echo "==> Installing Longcable via official release script (requires sudo once)..."
-    curl -fsSL https://github.com/Sapd/longcable/releases/latest/download/install.sh | bash
+    echo "ERROR: Homebrew is required for SHA-256 verified Longcable installation." >&2
+    echo "Install Homebrew (https://brew.sh) or inspect https://github.com/Sapd/longcable/releases manually." >&2
+    exit 1
   fi
 fi
 
@@ -89,5 +121,6 @@ echo ""
 echo "macOS setup complete."
 echo "1) Open Longcable -> toggle ON 'Share the Mac's microphone' (click Allow on Microphone + Local Network)."
 echo "2) In System Settings -> Privacy & Security -> Accessibility, enable Deskflow and Terminal (for KVM)."
-echo "3) Start OnePC satellite:"
-echo "     python3 onepc.py satellite --host <WINDOWS_LAN_IP> --token <PAIR_TOKEN>"
+echo "3) Pair without exposing tokens in shell history, then start:"
+echo "     python3 onepc.py pair --role satellite"
+echo "     python3 onepc.py satellite"

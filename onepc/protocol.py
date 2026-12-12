@@ -1,16 +1,15 @@
-"""Hardened ONEPC_V2 wire protocol: Encrypt-then-MAC, anti-reflection, anti-Slowloris, encrypted discovery.
+"""Hardened ONEPC_V3 wire protocol using vetted AEAD (ChaCha20-Poly1305 + HKDF-SHA256).
 
-Security Design (zero third-party dependencies, Python 3.9+ stdlib):
-1. Subkey separation via HMAC-SHA256 KDF from `pair_token` (rpc-enc, rpc-mac, discovery-enc/mac, bench-auth).
-2. Two-stage authenticated framing (73-byte authenticated header verified BEFORE body allocation):
-   - Header core (41B): magic(4B) || dir(1B) || sender_id(8B) || ts(8B) || nonce(16B) || body_len(4B)
-   - Header MAC  (32B): HMAC-SHA256(mac_key, b"HDR:" || header_core)
-   - Body        (body_len B): HMAC-SHA256 CTR-mode ciphertext (fast 32-byte word XOR)
-   - Body MAC    (32B): HMAC-SHA256(mac_key, b"BODY:" || header_core || ciphertext)
-3. Anti-reflection: direction byte (REQ vs RES) + unique per-process 64-bit `sender_id` rejected if equal to self.
-4. Anti-replay: +/-30s UTC freshness window + bounded sliding-window seen-nonce cache.
-5. Anti-Slowloris & DoS: total wall-clock deadlines on all socket reads + per-IP & global connection caps.
-6. Privacy: UDP discovery beacons are fully encrypted (opaque ciphertext on shared Wi-Fi).
+Cryptographic & Network Controls:
+1. Key derivation: RFC 5869 HKDF-SHA256 from `pair_token` with strict domain separation
+   (`rpc-aead`, `rpc-hdr`, `disc-aead`, `disc-hdr`, `bench-auth`).
+2. Authenticated encryption: RFC 8439 ChaCha20-Poly1305 via `cryptography` with fresh 96-bit
+   CSPRNG nonces and the full 37-byte header bound as Associated Data (AAD).
+3. Anti-RAM-amplification: 69-byte header MAC (`HMAC-SHA256`) verified BEFORE reading/allocating
+   ciphertext payload bytes.
+4. Anti-reflection: direction byte (REQ / RES / DISC) + unique 64-bit per-process `sender_id`.
+5. Anti-replay: +/-30s UTC timestamp freshness + bounded sliding-window seen-nonce cache.
+6. Anti-Slowloris: total wall-clock deadlines on all socket reads + global/per-IP connection caps.
 """
 
 from __future__ import annotations
@@ -27,18 +26,25 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
 from .security import sanitize_node_name, validate_pair_token
 
-MAGIC = "ONEPC_V2"
-FRAME_MAGIC = b"OPC2"
+MAGIC = "ONEPC_V3"
+FRAME_MAGIC = b"OPC3"
+HKDF_SALT = b"onepc-v3-hkdf-salt-2026"
+
 DIR_REQ = 0x01
 DIR_RES = 0x02
 DIR_DISC = 0x03
 
-HEADER_CORE_LEN = 41  # 4 + 1 + 8 + 8 + 16 + 4
-HEADER_TOTAL_LEN = 73  # 41 + 32
-BODY_MAC_LEN = 32
-MAX_RPC_BODY_BYTES = 24 * 1024 * 1024
+HEADER_CORE_LEN = 37  # 4 (magic) + 1 (dir) + 8 (sender_id) + 8 (ts) + 12 (nonce) + 4 (ct_len)
+HEADER_TOTAL_LEN = 69  # 37 + 32 (header_mac)
+AEAD_TAG_LEN = 16
+MAX_RPC_BODY_BYTES = 24 * 1024 * 1024 + AEAD_TAG_LEN
 
 BENCH_MAGIC_PING = b"PING"
 BENCH_MAGIC_BULK = b"BULK"
@@ -50,32 +56,15 @@ _LOCAL_SENDER_ID = os.urandom(8)
 
 
 def _derive_subkey(token: str, purpose: bytes) -> bytes:
+    """Derive a 256-bit domain-separated key via RFC 5869 HKDF-SHA256."""
     validate_pair_token(token)
-    return hmac.new(token.encode("utf-8"), b"onepc-kdf-v2:" + purpose, hashlib.sha256).digest()
-
-
-def _xor_keystream(enc_key: bytes, nonce: bytes, data: bytes) -> bytes:
-    """Fast 32-byte word XOR using HMAC-SHA256 PRF in CTR mode (NIST SP 800-108 style)."""
-    total = len(data)
-    if total == 0:
-        return b""
-    out = bytearray(total)
-    mv = memoryview(data)
-    block_idx = 0
-    pos = 0
-    while pos < total:
-        ks = hmac.new(enc_key, nonce + struct.pack("!I", block_idx), hashlib.sha256).digest()
-        rem = total - pos
-        if rem >= 32:
-            x = int.from_bytes(mv[pos : pos + 32], "big") ^ int.from_bytes(ks, "big")
-            out[pos : pos + 32] = x.to_bytes(32, "big")
-            pos += 32
-        else:
-            x = int.from_bytes(mv[pos:], "big") ^ int.from_bytes(ks[:rem], "big")
-            out[pos:] = x.to_bytes(rem, "big")
-            pos = total
-        block_idx += 1
-    return bytes(out)
+    hkdf = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=HKDF_SALT,
+        info=b"onepc-v3:" + purpose,
+    )
+    return hkdf.derive(token.encode("utf-8"))
 
 
 class ReplayCache:
@@ -104,7 +93,7 @@ class ReplayCache:
 
 
 class PerIpLimiter:
-    """Caps concurrent connections per peer IP to prevent a single LAN host from exhausting slots."""
+    """Caps concurrent connections globally and per source IP."""
 
     def __init__(self, max_global: int, max_per_ip: int = 4) -> None:
         self._max_global = max_global
@@ -158,23 +147,25 @@ def seal_message(
     ts: float | None = None,
     key_scope: bytes = b"rpc",
 ) -> bytes:
-    """Encrypt and authenticate a JSON object into a two-stage ONEPC_V2 frame."""
-    enc_key = _derive_subkey(token, key_scope + b"-enc")
-    mac_key = _derive_subkey(token, key_scope + b"-mac")
+    """Encrypt and authenticate a JSON object into a two-stage ChaCha20-Poly1305 ONEPC_V3 frame."""
+    aead_key = _derive_subkey(token, key_scope + b"-aead")
+    hdr_key = _derive_subkey(token, key_scope + b"-hdr")
+
     plaintext = json.dumps(message, separators=(",", ":")).encode("utf-8")
-    if len(plaintext) > MAX_RPC_BODY_BYTES:
+    ct_len = len(plaintext) + AEAD_TAG_LEN
+    if ct_len > MAX_RPC_BODY_BYTES:
         raise ValueError("Message exceeds max frame size")
+
     sid = sender_id if sender_id is not None else _LOCAL_SENDER_ID
     if len(sid) != 8:
         raise ValueError("sender_id must be 8 bytes")
-    nonce = os.urandom(16)
-    stamp = time.time() if ts is None else ts
-    ciphertext = _xor_keystream(enc_key, nonce, plaintext)
 
-    header_core = struct.pack("!4sB8sd16sI", FRAME_MAGIC, direction, sid, stamp, nonce, len(ciphertext))
-    header_mac = hmac.new(mac_key, b"HDR:" + header_core, hashlib.sha256).digest()
-    body_mac = hmac.new(mac_key, b"BODY:" + header_core + ciphertext, hashlib.sha256).digest()
-    return header_core + header_mac + ciphertext + body_mac
+    nonce = os.urandom(12)
+    stamp = time.time() if ts is None else ts
+    header_core = struct.pack("!4sB8sd12sI", FRAME_MAGIC, direction, sid, stamp, nonce, ct_len)
+    header_mac = hmac.new(hdr_key, b"HDR:" + header_core, hashlib.sha256).digest()
+    ciphertext = ChaCha20Poly1305(aead_key).encrypt(nonce, plaintext, header_core)
+    return header_core + header_mac + ciphertext
 
 
 def verify_header(
@@ -187,17 +178,17 @@ def verify_header(
     replay_cache: ReplayCache | None = _DEFAULT_REPLAY_CACHE,
     key_scope: bytes = b"rpc",
 ) -> tuple[bytes, bytes, int]:
-    """Authenticate and validate the 73-byte header BEFORE allocating/reading body bytes."""
+    """Authenticate and validate the 69-byte header BEFORE allocating/reading ciphertext bytes."""
     if len(header_bytes) != HEADER_TOTAL_LEN:
-        raise PermissionError("Truncated ONEPC_V2 header")
+        raise PermissionError("Truncated ONEPC_V3 header")
     header_core = header_bytes[:HEADER_CORE_LEN]
     header_mac = header_bytes[HEADER_CORE_LEN:]
-    magic, direction, sender_id, stamp, nonce, body_len = struct.unpack("!4sB8sd16sI", header_core)
+    magic, direction, sender_id, stamp, nonce, ct_len = struct.unpack("!4sB8sd12sI", header_core)
     if magic != FRAME_MAGIC:
         raise PermissionError("Invalid protocol magic")
 
-    mac_key = _derive_subkey(token, key_scope + b"-mac")
-    expected_hdr_mac = hmac.new(mac_key, b"HDR:" + header_core, hashlib.sha256).digest()
+    hdr_key = _derive_subkey(token, key_scope + b"-hdr")
+    expected_hdr_mac = hmac.new(hdr_key, b"HDR:" + header_core, hashlib.sha256).digest()
     if not hmac.compare_digest(expected_hdr_mac, header_mac):
         raise PermissionError("Invalid pair token or tampered header")
 
@@ -205,12 +196,12 @@ def verify_header(
         raise PermissionError("Unexpected frame direction (reflection blocked)")
     if reject_sender_id is not None and hmac.compare_digest(sender_id, reject_sender_id):
         raise PermissionError("Reflected own-instance frame rejected")
-    if body_len > max_body_bytes:
-        raise ValueError(f"Frame body exceeds limit ({body_len} > {max_body_bytes})")
+    if ct_len < AEAD_TAG_LEN or ct_len > max_body_bytes:
+        raise ValueError(f"Invalid ciphertext length ({ct_len})")
 
     if replay_cache is not None:
         replay_cache.check_and_record(nonce, stamp)
-    return header_core, nonce, body_len
+    return header_core, nonce, ct_len
 
 
 def open_message(
@@ -222,10 +213,10 @@ def open_message(
     replay_cache: ReplayCache | None = _DEFAULT_REPLAY_CACHE,
     key_scope: bytes = b"rpc",
 ) -> dict[str, Any]:
-    """Verify header MAC, anti-reflection, freshness, nonce, and body MAC BEFORE decrypting."""
-    if len(raw) < HEADER_TOTAL_LEN + BODY_MAC_LEN:
-        raise PermissionError("Malformed or truncated ONEPC_V2 frame")
-    header_core, nonce, body_len = verify_header(
+    """Verify header MAC, anti-reflection, freshness, nonce, and ChaCha20-Poly1305 AEAD tag."""
+    if len(raw) < HEADER_TOTAL_LEN + AEAD_TAG_LEN:
+        raise PermissionError("Malformed or truncated ONEPC_V3 frame")
+    header_core, nonce, ct_len = verify_header(
         raw[:HEADER_TOTAL_LEN],
         token,
         expected_direction=expected_direction,
@@ -233,18 +224,16 @@ def open_message(
         replay_cache=replay_cache,
         key_scope=key_scope,
     )
-    if len(raw) != HEADER_TOTAL_LEN + body_len + BODY_MAC_LEN:
+    if len(raw) != HEADER_TOTAL_LEN + ct_len:
         raise PermissionError("Frame length mismatch")
 
-    ciphertext = raw[HEADER_TOTAL_LEN : HEADER_TOTAL_LEN + body_len]
-    body_mac = raw[HEADER_TOTAL_LEN + body_len :]
-    mac_key = _derive_subkey(token, key_scope + b"-mac")
-    expected_body_mac = hmac.new(mac_key, b"BODY:" + header_core + ciphertext, hashlib.sha256).digest()
-    if not hmac.compare_digest(expected_body_mac, body_mac):
-        raise PermissionError("Tampered frame payload")
+    ciphertext = raw[HEADER_TOTAL_LEN:]
+    aead_key = _derive_subkey(token, key_scope + b"-aead")
+    try:
+        plaintext = ChaCha20Poly1305(aead_key).decrypt(nonce, ciphertext, header_core)
+    except InvalidTag as exc:
+        raise PermissionError("ChaCha20-Poly1305 authentication failed (tampered payload)") from exc
 
-    enc_key = _derive_subkey(token, key_scope + b"-enc")
-    plaintext = _xor_keystream(enc_key, nonce, ciphertext)
     obj = json.loads(plaintext.decode("utf-8"))
     if not isinstance(obj, dict):
         raise ValueError("RPC frame body must be a JSON object")
@@ -288,10 +277,10 @@ def recv_frame(
     replay_cache: ReplayCache | None = _DEFAULT_REPLAY_CACHE,
     total_timeout: float = 15.0,
 ) -> dict[str, Any]:
-    """Two-stage streaming read: authenticates 73B header BEFORE reading/allocating body."""
+    """Two-stage streaming read: authenticates 69B header BEFORE reading/allocating ciphertext."""
     deadline = time.monotonic() + total_timeout
     header_bytes = recv_exact(sock, HEADER_TOTAL_LEN, deadline=deadline)
-    header_core, nonce, body_len = verify_header(
+    header_core, nonce, ct_len = verify_header(
         header_bytes,
         token,
         expected_direction=expected_direction,
@@ -299,17 +288,13 @@ def recv_frame(
         max_body_bytes=max_bytes,
         replay_cache=replay_cache,
     )
-    payload_and_mac = recv_exact(sock, body_len + BODY_MAC_LEN, deadline=deadline)
-    ciphertext = payload_and_mac[:body_len]
-    body_mac = payload_and_mac[body_len:]
+    ciphertext = recv_exact(sock, ct_len, deadline=deadline)
+    aead_key = _derive_subkey(token, b"rpc-aead")
+    try:
+        plaintext = ChaCha20Poly1305(aead_key).decrypt(nonce, ciphertext, header_core)
+    except InvalidTag as exc:
+        raise PermissionError("ChaCha20-Poly1305 authentication failed (tampered payload)") from exc
 
-    mac_key = _derive_subkey(token, b"rpc-mac")
-    expected_body_mac = hmac.new(mac_key, b"BODY:" + header_core + ciphertext, hashlib.sha256).digest()
-    if not hmac.compare_digest(expected_body_mac, body_mac):
-        raise PermissionError("Tampered frame payload")
-
-    enc_key = _derive_subkey(token, b"rpc-enc")
-    plaintext = _xor_keystream(enc_key, nonce, ciphertext)
     obj = json.loads(plaintext.decode("utf-8"))
     if not isinstance(obj, dict):
         raise ValueError("RPC frame body must be a JSON object")
@@ -339,7 +324,7 @@ def rpc_call(
 
 
 class RpcServer:
-    """Encrypted, replay- & reflection-protected, Slowloris-proof TCP JSON-RPC server."""
+    """ChaCha20-Poly1305 encrypted, replay- & reflection-protected, Slowloris-proof RPC server."""
 
     def __init__(
         self,
@@ -406,7 +391,6 @@ class RpcServer:
                         total_timeout=15.0,
                     )
                 except (PermissionError, TimeoutError, ConnectionError, OSError, ValueError):
-                    # Drop unauthenticated/slow/tampered clients silently (no error oracle)
                     return
                 try:
                     method = str(req.get("method", ""))
@@ -646,7 +630,7 @@ def run_lan_benchmark(
 
 
 class DiscoveryBeacon:
-    """Encrypted, replay- & reflection-protected UDP LAN beacon (zero plaintext hostname leak)."""
+    """ChaCha20-Poly1305 encrypted, replay- & reflection-protected UDP LAN beacon."""
 
     def __init__(
         self,
