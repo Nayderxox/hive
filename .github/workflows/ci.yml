@@ -86,6 +86,7 @@ jobs:
               $ErrorActionPreference = 'Continue'
               $errOut = (& .\hive.cmd --version 2>&1 | Out-String).Trim()
               $rc = $LASTEXITCODE
+              $global:LASTEXITCODE = 0
               $ErrorActionPreference = 'Stop'
               $PSNativeCommandUseErrorActionPreference = $true
               if ($rc -eq 0) {
