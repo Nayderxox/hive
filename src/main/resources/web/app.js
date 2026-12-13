@@ -3,6 +3,7 @@
 const CSRF = document.querySelector('meta[name="hive-csrf"]').getAttribute("content");
 let lastStatus = null;
 let pollInFlight = false;
+let pendingRefresh = false;
 let daemonStopped = false;
 let pollTimer = null;
 
@@ -54,7 +55,7 @@ async function post(url, body = {}) {
     const r = await api(url, "POST", body);
     toast("Done: " + JSON.stringify(r).slice(0, 140));
     if (!daemonStopped) {
-      await refresh();
+      await refresh(true);
     }
   } catch (e) {
     toast(e.message, true);
@@ -65,7 +66,7 @@ async function saveCfg(patch) {
   try {
     await api("/api/config", "POST", patch);
     toast("Saved settings");
-    await refresh();
+    await refresh(true);
   } catch (e) {
     toast(e.message, true);
   }
@@ -74,7 +75,7 @@ async function saveCfg(patch) {
 async function saveProtectedField(fieldKey, inputId, configuredFlag) {
   const val = document.getElementById(inputId).value.trim();
   const isConfigured = Boolean(lastStatus && lastStatus.config && lastStatus.config[configuredFlag]);
-  if (!val && isPrivate() && isConfigured) {
+  if (!val && isPrivate() && (!lastStatus || isConfigured)) {
     toast("Privacy Mode is hiding this field. Enter a new value or disable Privacy Mode to clear it.", true);
     return;
   }
@@ -86,7 +87,7 @@ async function runBench() {
     toast("Running authenticated LAN ping + 16 MB throughput test...");
     await api("/api/bench", "POST", {});
     toast("LAN benchmark complete");
-    await refresh();
+    await refresh(true);
   } catch (e) {
     toast(e.message, true);
   }
@@ -121,7 +122,7 @@ function syncInputMasking(shouldRefresh = true) {
     sshInput.value = "";
   }
   if (shouldRefresh) {
-    refresh();
+    refresh(true);
   }
 }
 
@@ -206,11 +207,13 @@ function render(s) {
   document.getElementById("peerIp").placeholder = s.config.peer_ip_configured ? "macOS LAN IP (saved)" : "macOS LAN IP (auto)";
   document.getElementById("sshUser").placeholder = s.config.mac_ssh_user_configured ? "macOS SSH user (saved)" : "macOS SSH user (for KVM tunnel)";
   if (!isPrivate()) {
-    if (!document.getElementById("peerIp").value && s.config.peer_ip) {
-      document.getElementById("peerIp").value = s.config.peer_ip;
+    const peerInput = document.getElementById("peerIp");
+    const sshInput = document.getElementById("sshUser");
+    if (document.activeElement !== peerInput && !peerInput.value && s.config.peer_ip) {
+      peerInput.value = s.config.peer_ip;
     }
-    if (!document.getElementById("sshUser").value && s.config.mac_ssh_user) {
-      document.getElementById("sshUser").value = s.config.mac_ssh_user;
+    if (document.activeElement !== sshInput && !sshInput.value && s.config.mac_ssh_user) {
+      sshInput.value = s.config.mac_ssh_user;
     }
   }
 
@@ -239,20 +242,33 @@ function render(s) {
   document.getElementById("logs").textContent = (s.logs || []).join("\n") || "No log entries yet.";
 }
 
-async function refresh() {
-  if (daemonStopped || pollInFlight) {
+async function refresh(force = false) {
+  if (daemonStopped) {
+    return;
+  }
+  if (pollInFlight) {
+    if (force) {
+      pendingRefresh = true;
+    }
     return;
   }
   pollInFlight = true;
   try {
     const url = isPrivate() ? "/api/status" : "/api/status?reveal=1";
-    render(await api(url));
+    const status = await api(url);
+    if (!daemonStopped) {
+      render(status);
+    }
   } catch (e) {
     if (!daemonStopped) {
       toast(e.message, true);
     }
   } finally {
     pollInFlight = false;
+    if (pendingRefresh && !daemonStopped) {
+      pendingRefresh = false;
+      refresh(false);
+    }
   }
 }
 
@@ -284,7 +300,7 @@ document.getElementById("btnQuitDaemon").addEventListener("click", async () => {
     scheduleNextPoll();
   }
 });
-document.getElementById("btnRefresh").addEventListener("click", refresh);
+document.getElementById("btnRefresh").addEventListener("click", () => refresh(true));
 document.getElementById("trustedAutoBoot").addEventListener("change", (e) => saveCfg({ trusted_auto_boot: e.target.checked }));
 document.getElementById("trustedAutoMic").addEventListener("change", (e) => saveCfg({ trusted_auto_connect_mic: e.target.checked }));
 document.getElementById("trustedAutoKvm").addEventListener("change", (e) => saveCfg({ trusted_auto_connect_kvm: e.target.checked }));

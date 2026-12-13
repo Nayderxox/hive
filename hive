@@ -37,6 +37,17 @@ find_java() {
   return 1
 }
 
+resolve_java_home() {
+  local java_bin="$1"
+  local home
+  home="$("$java_bin" -XshowSettings:properties -version 2>&1 | awk '/^[[:space:]]*java\.home = /{sub(/^[[:space:]]*java\.home = /, ""); print; exit}')"
+  if [ -n "$home" ] && [ -d "$home" ]; then
+    printf '%s\n' "$home"
+    return 0
+  fi
+  cd "$(dirname "$java_bin")/.." && pwd
+}
+
 JAVA_BIN="$(find_java || true)"
 if [ -z "$JAVA_BIN" ]; then
   echo "ERROR: Java 21+ runtime not found. Install OpenJDK 21 (e.g. brew install openjdk@21)." >&2
@@ -45,7 +56,7 @@ fi
 
 if [ ! -f "$JAR_PATH" ]; then
   if command -v mvn >/dev/null 2>&1; then
-    JAVA_HOME="$(cd "$(dirname "$JAVA_BIN")/.." && pwd)" mvn -f "${REPO_ROOT}/pom.xml" -q package -DskipTests
+    JAVA_HOME="$(resolve_java_home "$JAVA_BIN")" mvn -f "${REPO_ROOT}/pom.xml" -q package -DskipTests
   else
     echo "ERROR: ${JAR_PATH} not found and Maven (mvn) is not installed." >&2
     exit 1

@@ -52,14 +52,24 @@ java_major_version() {
   printf '%s\n' "$raw" | sed -E 's/^([0-9]+).*/\1/'
 }
 
+resolve_java_home() {
+  local java_bin="$1"
+  local home
+  home="$("$java_bin" -XshowSettings:properties -version 2>&1 | awk '/^[[:space:]]*java\.home = /{sub(/^[[:space:]]*java\.home = /, ""); print; exit}')"
+  if [ -n "$home" ] && [ -d "$home" ]; then
+    printf '%s\n' "$home"
+    return 0
+  fi
+  cd "$(dirname "$java_bin")/.." && pwd
+}
+
 xml_escape() {
-  local s="$1"
-  s="${s//&/&amp;}"
-  s="${s//</&lt;}"
-  s="${s//>/&gt;}"
-  s="${s//\"/&quot;}"
-  s="${s//\'/&apos;}"
-  printf '%s' "$s"
+  printf '%s' "$1" | sed \
+    -e 's/&/\&amp;/g' \
+    -e 's/</\&lt;/g' \
+    -e 's/>/\&gt;/g' \
+    -e 's/"/\&quot;/g' \
+    -e "s/'/\&apos;/g"
 }
 
 JAVA_BIN=""
@@ -86,7 +96,7 @@ fi
 if [ ! -f "$JAR_PATH" ]; then
   if command -v mvn >/dev/null 2>&1; then
     echo "==> Building ${JAR_PATH}..."
-    JAVA_HOME="$(cd "$(dirname "$JAVA_BIN")/.." && pwd)" mvn -f "${REPO_ROOT}/pom.xml" -q package -DskipTests
+    JAVA_HOME="$(resolve_java_home "$JAVA_BIN")" mvn -f "${REPO_ROOT}/pom.xml" -q package -DskipTests
   else
     echo "ERROR: ${JAR_PATH} not found and Maven (mvn) is not installed." >&2
     exit 1

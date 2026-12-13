@@ -80,6 +80,17 @@ find_java21() {
   return 1
 }
 
+resolve_java_home() {
+  local java_bin="$1"
+  local home
+  home="$("$java_bin" -XshowSettings:properties -version 2>&1 | awk '/^[[:space:]]*java\.home = /{sub(/^[[:space:]]*java\.home = /, ""); print; exit}')"
+  if [ -n "$home" ] && [ -d "$home" ]; then
+    printf '%s\n' "$home"
+    return 0
+  fi
+  cd "$(dirname "$java_bin")/.." && pwd
+}
+
 verify_deskflow_signature() {
   local bundle_path="$1"
   echo "==> Verifying Apple Developer ID signature of ${bundle_path}..."
@@ -124,6 +135,9 @@ install_deskflow_dmg() {
   echo "    SHA-256 verified: ${actual_sha:0:16}..."
 
   hdiutil convert "$tmp_dmg" -format UDTO -o "$tmp_cdr" -quiet
+  if [ ! -f "$tmp_cdr" ] && [ -f "${tmp_cdr}.cdr" ]; then
+    tmp_cdr="${tmp_cdr}.cdr"
+  fi
   mkdir -p "$mnt_dir"
   hdiutil attach "$tmp_cdr" -nobrowse -quiet -mountpoint "$mnt_dir"
 
@@ -155,7 +169,7 @@ if [ -z "$JAVA_BIN" ]; then
 fi
 
 echo "==> Building Hive JAR (Java 21, zero runtime dependencies)..."
-JAVA_HOME="$(cd "$(dirname "$JAVA_BIN")/.." && pwd)" mvn -f "${REPO_ROOT}/pom.xml" -q package -DskipTests
+JAVA_HOME="$(resolve_java_home "$JAVA_BIN")" mvn -f "${REPO_ROOT}/pom.xml" -q package -DskipTests
 
 if [ "$MODE" = "full" ] || [ "$MODE" = "no-sudo-only" ]; then
   if command -v brew >/dev/null 2>&1; then
