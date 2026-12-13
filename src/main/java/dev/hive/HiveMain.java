@@ -432,7 +432,7 @@ public final class HiveMain {
             );
         new ProcessBuilder(cmd)
             .directory(repoRoot.toFile())
-            .redirectInput(ProcessBuilder.Redirect.DISCARD)
+            .redirectInput(Launcher.nullInputRedirect())
             .redirectOutput(ProcessBuilder.Redirect.DISCARD)
             .redirectError(ProcessBuilder.Redirect.DISCARD)
             .start();
