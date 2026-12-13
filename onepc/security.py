@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 MIN_PAIR_TOKEN_LEN = 16
+MAX_CLIPBOARD_BYTES = 2 * 1024 * 1024  # 2 MiB UTF-8 clipboard sync cap
 MAX_FILE_BYTES = 15 * 1024 * 1024  # 15 MiB decoded file drop cap
 MAX_FILE_B64_CHARS = 21 * 1024 * 1024  # Bounded before base64 decoding
 

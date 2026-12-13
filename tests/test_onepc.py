@@ -10,6 +10,7 @@ import struct
 import tempfile
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -43,6 +44,7 @@ from onepc.protocol import (
 )
 from onepc.satellite import OnePCSatellite
 from onepc.security import (
+    MAX_CLIPBOARD_BYTES,
     safe_inbox_path,
     validate_busid,
     validate_cli_label,
@@ -454,6 +456,63 @@ class OnePCTests(unittest.TestCase):
         else:
             self.assertEqual(kwargs, {})
 
+
+    def test_clipboard_oversized_no_retry_flood_and_sha_dedup(self) -> None:
+        oversized = "A" * (MAX_CLIPBOARD_BYTES + 1024)
+        with tempfile.TemporaryDirectory() as tmp:
+            host_cfg = OnePCConfig(role="host", pair_token=TEST_TOKEN, peer_ip="127.0.0.1")
+            sat_cfg = OnePCConfig(role="satellite", pair_token=TEST_TOKEN)
+            host = OnePCHost(host_cfg, Path(tmp) / "host.json")
+            sat = OnePCSatellite(sat_cfg)
+
+            # 1. Host pre-check blocks oversized auto-sync BEFORE sending a single byte and does not loop
+            rpc_calls: list[tuple[str, dict[str, object]]] = []
+
+            def fake_call(method: str, params: dict[str, object] | None = None, timeout: float = 8.0) -> dict[str, object]:
+                rpc_calls.append((method, params or {}))
+                if method == "clipboard_get":
+                    return {"unchanged": True, "sha256": "abc"}
+                return {"ok": True}
+
+            with mock.patch("onepc.host.read_windows_clipboard", return_value=oversized), mock.patch.object(
+                host, "_call_satellite", side_effect=fake_call
+            ):
+                host._tick_clipboard_sync()
+                host._tick_clipboard_sync()
+                host._tick_clipboard_sync()
+
+            self.assertEqual([m for m, _ in rpc_calls if m == "clipboard_set"], [])
+            skip_logs = [line for line in host._logs if "Skipped clipboard auto-sync" in line]
+            self.assertEqual(len(skip_logs), 1)
+
+            # 2. Manual push_clipboard_to_mac fails fast locally without calling satellite
+            with mock.patch.object(host, "_call_satellite", side_effect=AssertionError("must not call RPC")):
+                with self.assertRaises(ValueError):
+                    host.push_clipboard_to_mac(oversized)
+
+            # 3. Satellite refuses to write oversized clipboard; non-strict acknowledges skip to stop old-host floods
+            with mock.patch("onepc.satellite.write_macos_clipboard") as mock_pbcopy:
+                res = sat._handle_rpc("clipboard_set", {"text": oversized}, "127.0.0.1")
+                self.assertTrue(res["skipped"])
+                self.assertFalse(res["ok"])
+                mock_pbcopy.assert_not_called()
+
+                with self.assertRaises(ValueError):
+                    sat._handle_rpc("clipboard_set", {"text": oversized, "strict": True}, "127.0.0.1")
+                mock_pbcopy.assert_not_called()
+
+            # 4. Satellite clipboard_get deduplicates unchanged payload via SHA-256 and skips >2 MiB macOS clipboards
+            with mock.patch("onepc.satellite.read_macos_clipboard", return_value="hello-mac"):
+                first = sat._handle_rpc("clipboard_get", {}, "127.0.0.1")
+                self.assertEqual(first["text"], "hello-mac")
+                second = sat._handle_rpc("clipboard_get", {"known_sha256": first["sha256"]}, "127.0.0.1")
+                self.assertTrue(second["unchanged"])
+                self.assertNotIn("text", second)
+
+            with mock.patch("onepc.satellite.read_macos_clipboard", return_value=oversized):
+                big = sat._handle_rpc("clipboard_get", {}, "127.0.0.1")
+                self.assertTrue(big["skipped"])
+                self.assertEqual(big["text"], "")
 
 if __name__ == "__main__":
     unittest.main()
