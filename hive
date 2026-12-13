@@ -2,8 +2,18 @@
 # Thin CLI launcher for Hive (Java 21+, zero runtime dependencies).
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1; pwd)"
 JAR_PATH="${REPO_ROOT}/target/hive.jar"
+
+java_major_version() {
+  local java_bin="$1"
+  local raw
+  raw="$("$java_bin" -version 2>&1 | awk -F'"' '/version/{print $2; exit}')"
+  if [ -z "$raw" ]; then
+    return 1
+  fi
+  printf '%s\n' "$raw" | sed -E 's/^([0-9]+).*/\1/'
+}
 
 find_java() {
   local candidates=(
@@ -14,12 +24,12 @@ find_java() {
     "/usr/local/opt/openjdk/bin/java"
     "$(command -v java || true)"
   )
+  local c ver
   for c in "${candidates[@]}"; do
     if [ -n "$c" ] && [ -x "$c" ] && "$c" -version >/dev/null 2>&1; then
-      local ver
-      ver="$("$c" -version 2>&1 | awk -F'"' '/version/{print $2}' | cut -d. -f1)"
-      if [ -n "$ver" ] && [ "$ver" -ge 21 ] 2>/dev/null; then
-        echo "$c"
+      ver="$(java_major_version "$c" || true)"
+      if [[ "$ver" =~ ^[0-9]+$ ]] && [ "$ver" -ge 21 ]; then
+        printf '%s\n' "$c"
         return 0
       fi
     fi
