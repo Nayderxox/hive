@@ -1,5 +1,6 @@
 package dev.hive.launcher;
 
+import dev.hive.config.HiveConfig;
 import dev.hive.drivers.Drivers;
 import dev.hive.security.Security;
 import dev.hive.util.Json;
@@ -202,11 +203,15 @@ public final class Launcher {
             args.add(configPath.toString());
         }
 
+        Path resolvedCfg = configPath != null ? configPath : HiveConfig.defaultConfigPath();
+        Path logDir = resolvedCfg.getParent().resolve("logs");
+        Path logPath = Security.prepareBoundedLog(logDir, "host-daemon", Security.MAX_LOG_BYTES);
+
         new ProcessBuilder(args)
             .directory(repoRoot.toFile())
             .redirectInput(nullInputRedirect())
-            .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .redirectOutput(ProcessBuilder.Redirect.appendTo(logPath.toFile()))
+            .redirectErrorStream(true)
             .start();
     }
 
