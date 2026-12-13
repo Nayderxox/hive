@@ -81,12 +81,12 @@ Ensure **Java 21+** (e.g. Eclipse Temurin JDK 21) and **Maven 3.9+** are install
 ```powershell
 git clone https://github.com/Nayderxox/hive.git
 cd hive
-.\scripts\setup_windows.ps1 -Full -ConfigureFirewall
+powershell -ExecutionPolicy Bypass -File .\scripts\setup_windows.ps1 -Full -ConfigureFirewall
 ```
 Then pair and install the clickable **Hive** Desktop/Start Menu app + silent login auto-start (no Admin required):
 ```powershell
 .\hive.cmd pair --role host
-.\scripts\install_windows_app.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\install_windows_app.ps1
 ```
 Click **`Hive`** on your Desktop or Start Menu — it launches as a standalone desktop app window (no browser tabs/URL bar), auto-boots the paired MacBook over SSH if needed, and auto-connects your mic/KVM once the `HIVE_V3` handshake succeeds. Closing the window leaves the background daemon running cleanly.
 

@@ -63,12 +63,12 @@ $startMenuLnk = Join-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs" "
 $startupLnk = Join-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup" "Hive-Daemon.lnk"
 
 Write-Host "==> Creating clickable Hive app shortcuts..." -ForegroundColor Cyan
-New-HiveShortcut -Path $desktopLnk -Arguments "-Djava.awt.headless=true -jar `"$jarPath`" app" -Description "Hive — Unified Windows + macOS Control App"
-New-HiveShortcut -Path $startMenuLnk -Arguments "-Djava.awt.headless=true -jar `"$jarPath`" app" -Description "Hive — Unified Windows + macOS Control App"
+New-HiveShortcut -Path $desktopLnk -Arguments "-jar `"$jarPath`" app" -Description "Hive — Unified Windows + macOS Control App"
+New-HiveShortcut -Path $startMenuLnk -Arguments "-jar `"$jarPath`" app" -Description "Hive — Unified Windows + macOS Control App"
 
 if (-not $NoAutoStart) {
     Write-Host "==> Enabling silent login auto-start daemon..." -ForegroundColor Cyan
-    New-HiveShortcut -Path $startupLnk -Arguments "-Djava.awt.headless=true -jar `"$jarPath`" host --no-browser" -Description "Hive Background Host Daemon"
+    New-HiveShortcut -Path $startupLnk -Arguments "-jar `"$jarPath`" host --no-browser" -Description "Hive Background Host Daemon"
 } elseif (Test-Path $startupLnk) {
     Remove-Item -Force $startupLnk
 }

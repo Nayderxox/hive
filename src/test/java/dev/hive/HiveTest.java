@@ -613,6 +613,19 @@ public class HiveTest {
         assertEquals("", big.get("text"));
     }
 
+    @Test
+    void testNullInputRedirectIsReadable() throws Exception {
+        ProcessBuilder.Redirect redirect = Launcher.nullInputRedirect();
+        assertEquals(ProcessBuilder.Redirect.Type.READ, redirect.type());
+        String javaBin = Path.of(System.getProperty("java.home"), "bin", Security.isWindows() ? "java.exe" : "java").toString();
+        Process proc = new ProcessBuilder(javaBin, "-version")
+            .redirectInput(redirect)
+            .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .start();
+        assertEquals(0, proc.waitFor());
+    }
+
     private static byte[] hexToBytes(String hex) {
         byte[] out = new byte[hex.length() / 2];
         for (int i = 0; i < out.length; i++) {

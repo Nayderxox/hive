@@ -4,6 +4,7 @@ import dev.hive.drivers.Drivers;
 import dev.hive.security.Security;
 import dev.hive.util.Json;
 import java.awt.Desktop;
+import java.io.File;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -171,12 +172,18 @@ public final class Launcher {
         }
     }
 
+    public static ProcessBuilder.Redirect nullInputRedirect() {
+        return ProcessBuilder.Redirect.from(new File(Security.isWindows() ? "NUL" : "/dev/null"));
+    }
+
     public static void spawnDetachedHostDaemon(Path configPath) throws IOException {
         Path repoRoot = Drivers.resolveRepoRoot();
         String javaBin = resolveJavaExe(Security.isWindows());
         List<String> args = new ArrayList<>();
         args.add(javaBin);
-        args.add("-Djava.awt.headless=true");
+        if (!Security.isWindows()) {
+            args.add("-Djava.awt.headless=true");
+        }
 
         Path codePath = currentCodeLocation();
         if (codePath != null && Files.isRegularFile(codePath) && codePath.getFileName().toString().endsWith(".jar")) {
@@ -197,7 +204,7 @@ public final class Launcher {
 
         new ProcessBuilder(args)
             .directory(repoRoot.toFile())
-            .redirectInput(ProcessBuilder.Redirect.DISCARD)
+            .redirectInput(nullInputRedirect())
             .redirectOutput(ProcessBuilder.Redirect.DISCARD)
             .redirectError(ProcessBuilder.Redirect.DISCARD)
             .start();

@@ -140,7 +140,7 @@ if ($RegisterStartup) {
         $javaw = Join-Path (Split-Path -Parent $javaCmd.Source) "javaw.exe"
     }
     $jarPath = Join-Path $repoRoot "target\hive.jar"
-    $action = New-ScheduledTaskAction -Execute $javaw -Argument "-Djava.awt.headless=true -jar `"$jarPath`" host --no-browser" -WorkingDirectory $repoRoot
+    $action = New-ScheduledTaskAction -Execute $javaw -Argument "-jar `"$jarPath`" host --no-browser" -WorkingDirectory $repoRoot
     $trigger = New-ScheduledTaskTrigger -AtLogOn
     Register-ScheduledTask -TaskName "Hive-Windows-Host" -Action $action -Trigger $trigger -Force | Out-Null
     Write-Host "Registered logon task 'Hive-Windows-Host'." -ForegroundColor Green
