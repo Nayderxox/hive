@@ -4,9 +4,15 @@ set "REPO_ROOT=%~dp0"
 set "JAR_PATH=%REPO_ROOT%target\hive.jar"
 
 set "JAVA_EXE=java"
-if defined JAVA_HOME (
-    if exist "%JAVA_HOME%\bin\java.exe" set "JAVA_EXE=%JAVA_HOME%\bin\java.exe"
+if not defined JAVA_HOME goto :check_java
+set "JAVA_HOME_CLEAN=%JAVA_HOME:"=%"
+if not defined JAVA_HOME_CLEAN goto :check_java
+if "%JAVA_HOME_CLEAN:~-1%"=="\" set "JAVA_HOME_CLEAN=%JAVA_HOME_CLEAN:~0,-1%"
+if exist "%JAVA_HOME_CLEAN%\bin\java.exe" (
+    set "JAVA_EXE=%JAVA_HOME_CLEAN%\bin\java.exe"
+    set "JAVA_HOME=%JAVA_HOME_CLEAN%"
 )
+:check_java
 
 "%JAVA_EXE%" -version >nul 2>&1
 if errorlevel 1 (
@@ -15,9 +21,12 @@ if errorlevel 1 (
 )
 
 set "JAVA_MAJOR=0"
-for /f "tokens=3" %%v in ('""%JAVA_EXE%" -version 2^>^&1 | findstr /i version"') do (
-    for /f "delims=.-_+ tokens=1" %%m in ("%%~v") do set "JAVA_MAJOR=%%m"
-    goto :got_java_version
+rem Place redirection before JAVA_EXE so cmd /c does not strip quotes around paths with spaces or parens.
+for /f "tokens=1-3" %%a in ('2^>^&1 "%JAVA_EXE%" -version') do (
+    if /i "%%~b"=="version" (
+        for /f "tokens=1 delims=.-_+" %%m in ("%%~c") do set "JAVA_MAJOR=%%m"
+        goto :got_java_version
+    )
 )
 :got_java_version
 
@@ -38,3 +47,4 @@ if not exist "%JAR_PATH%" (
 )
 
 "%JAVA_EXE%" -jar "%JAR_PATH%" %*
+exit /b %ERRORLEVEL%
