@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import hashlib
 import platform
 import subprocess
 import threading
@@ -35,6 +36,7 @@ from .protocol import (
     run_lan_benchmark,
 )
 from .security import (
+    MAX_CLIPBOARD_BYTES,
     MAX_FILE_B64_CHARS,
     MAX_FILE_BYTES,
     open_bounded_log,
@@ -159,8 +161,8 @@ class OnePCHost:
         self._workspace_mode: str = "standalone"  # "standalone" | "extend" | "kvm"
         self._mic_active = False
         self._last_benchmark: dict[str, Any] | None = None
-        self._last_win_clip: str = ""
-        self._last_mac_clip: str = ""
+        self._last_win_clip_sha: str = ""
+        self._last_mac_clip_sha: str = ""
         self._trusted_connected_once: bool = False
         self._shutdown_callback: Any = None
         self._logs: list[str] = []
@@ -724,34 +726,70 @@ class OnePCHost:
 
     def push_clipboard_to_mac(self, text: str | None = None) -> dict[str, Any]:
         payload = read_windows_clipboard() if text is None else str(text)
-        res = self._call_satellite("clipboard_set", {"text": payload})
-        self._last_win_clip = payload
-        self._last_mac_clip = payload
+        raw = payload.encode("utf-8")
+        if len(raw) > MAX_CLIPBOARD_BYTES:
+            raise ValueError(f"Clipboard payload exceeds {MAX_CLIPBOARD_BYTES // (1024 * 1024)} MiB limit")
+        digest = hashlib.sha256(raw).hexdigest() if raw else ""
+        res = self._call_satellite("clipboard_set", {"text": payload, "strict": True})
+        self._last_win_clip_sha = digest
+        self._last_mac_clip_sha = digest
         self.log(f"Pushed encrypted clipboard to macOS ({len(payload)} chars)")
         return {"pushed_chars": len(payload), "satellite": res}
 
     def pull_clipboard_from_mac(self) -> dict[str, Any]:
         res = self._call_satellite("clipboard_get")
+        if res.get("skipped"):
+            raise ValueError(str(res.get("reason") or "Clipboard payload exceeds 2 MiB limit"))
         text = str(res.get("text") or "")
+        raw = text.encode("utf-8")
+        if len(raw) > MAX_CLIPBOARD_BYTES:
+            raise ValueError(f"Clipboard payload exceeds {MAX_CLIPBOARD_BYTES // (1024 * 1024)} MiB limit")
+        digest = str(res.get("sha256") or (hashlib.sha256(raw).hexdigest() if raw else ""))
         write_windows_clipboard(text)
-        self._last_win_clip = text
-        self._last_mac_clip = text
+        self._last_win_clip_sha = digest
+        self._last_mac_clip_sha = digest
         self.log(f"Pulled encrypted clipboard from macOS ({len(text)} chars)")
         return {"pulled_chars": len(text)}
 
     def _tick_clipboard_sync(self) -> None:
         try:
             win_now = read_windows_clipboard()
-            if win_now and win_now != self._last_win_clip:
+            win_raw = win_now.encode("utf-8") if win_now else b""
+            win_sha = hashlib.sha256(win_raw).hexdigest() if win_raw else ""
+            if win_now and win_sha != self._last_win_clip_sha:
+                if len(win_raw) > MAX_CLIPBOARD_BYTES:
+                    self._last_win_clip_sha = win_sha
+                    self.log(
+                        f"Skipped clipboard auto-sync ({len(win_raw) // 1024} KiB exceeds "
+                        f"{MAX_CLIPBOARD_BYTES // (1024 * 1024)} MiB limit)"
+                    )
+                    return
                 self._call_satellite("clipboard_set", {"text": win_now}, timeout=2.0)
-                self._last_win_clip = win_now
-                self._last_mac_clip = win_now
+                self._last_win_clip_sha = win_sha
+                self._last_mac_clip_sha = win_sha
                 return
-            mac_now = str(self._call_satellite("clipboard_get", timeout=2.0).get("text") or "")
-            if mac_now and mac_now != self._last_mac_clip:
+
+            res = self._call_satellite(
+                "clipboard_get",
+                {"known_sha256": self._last_mac_clip_sha},
+                timeout=2.0,
+            )
+            if res.get("unchanged") or res.get("skipped"):
+                if res.get("sha256"):
+                    self._last_mac_clip_sha = str(res["sha256"])
+                return
+            mac_now = str(res.get("text") or "")
+            if not mac_now:
+                return
+            mac_raw = mac_now.encode("utf-8")
+            mac_sha = str(res.get("sha256") or hashlib.sha256(mac_raw).hexdigest())
+            if len(mac_raw) > MAX_CLIPBOARD_BYTES:
+                self._last_mac_clip_sha = mac_sha
+                return
+            if mac_sha != self._last_mac_clip_sha:
                 write_windows_clipboard(mac_now)
-                self._last_mac_clip = mac_now
-                self._last_win_clip = mac_now
+                self._last_mac_clip_sha = mac_sha
+                self._last_win_clip_sha = mac_sha
         except (OSError, RuntimeError, ValueError, PermissionError, TimeoutError):
             pass
 

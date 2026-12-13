@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import platform
 import re
 import subprocess
@@ -27,6 +28,7 @@ from .protocol import (
     rpc_call,
 )
 from .security import (
+    MAX_CLIPBOARD_BYTES,
     MAX_FILE_B64_CHARS,
     MAX_FILE_BYTES,
     open_bounded_log,
@@ -276,14 +278,35 @@ class OnePCSatellite:
             return self._set_awake(bool(params.get("enabled", False)))
 
         if method == "clipboard_get":
-            return {"text": read_macos_clipboard()}
+            text = read_macos_clipboard()
+            raw = text.encode("utf-8")
+            digest = hashlib.sha256(raw).hexdigest()
+            if len(raw) > MAX_CLIPBOARD_BYTES:
+                return {
+                    "text": "",
+                    "skipped": True,
+                    "sha256": digest,
+                    "reason": f"Clipboard payload exceeds {MAX_CLIPBOARD_BYTES // (1024 * 1024)} MiB limit",
+                }
+            known_sha = str(params.get("known_sha256") or "")
+            if known_sha and known_sha == digest:
+                return {"unchanged": True, "sha256": digest}
+            return {"text": text, "sha256": digest}
 
         if method == "clipboard_set":
             text = str(params.get("text") or "")
-            if len(text.encode("utf-8")) > 2 * 1024 * 1024:
-                raise ValueError("Clipboard payload exceeds 2 MiB limit")
+            raw = text.encode("utf-8")
+            if len(raw) > MAX_CLIPBOARD_BYTES:
+                if params.get("strict", False):
+                    raise ValueError(f"Clipboard payload exceeds {MAX_CLIPBOARD_BYTES // (1024 * 1024)} MiB limit")
+                return {
+                    "ok": False,
+                    "skipped": True,
+                    "chars": 0,
+                    "reason": f"Clipboard payload exceeds {MAX_CLIPBOARD_BYTES // (1024 * 1024)} MiB limit",
+                }
             write_macos_clipboard(text)
-            return {"ok": True, "chars": len(text)}
+            return {"ok": True, "chars": len(text), "sha256": hashlib.sha256(raw).hexdigest()}
 
         if method == "file_receive":
             b64 = str(params.get("content_b64") or "")
