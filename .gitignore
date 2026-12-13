@@ -7,9 +7,12 @@ installers/
 *.zip
 *.tar.gz
 
-# Python bytecode & virtualenvs
+# Python bytecode, build artifacts & virtualenvs
 __pycache__/
 *.py[cod]
+*.egg-info/
+build/
+dist/
 .venv/
 venv/
 
