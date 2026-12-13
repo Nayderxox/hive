@@ -2,6 +2,9 @@
 
 const CSRF = document.querySelector('meta[name="hive-csrf"]').getAttribute("content");
 let lastStatus = null;
+let pollInFlight = false;
+let daemonStopped = false;
+let pollTimer = null;
 
 function isPrivate() {
   return Boolean(document.getElementById("privacyMode").checked);
@@ -23,9 +26,20 @@ async function api(url, method = "GET", body = null) {
   };
   if (body !== null) opts.body = JSON.stringify(body);
   const res = await fetch(url, opts);
-  const data = await res.json();
-  if (!res.ok || data.error) throw new Error(data.error || res.statusText);
-  return data;
+  const text = await res.text();
+  let data = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
+    }
+  }
+  if (!res.ok || (data && data.error)) {
+    const msg = (data && data.error) || (text && text.slice(0, 140)) || res.statusText || ("HTTP " + res.status);
+    throw new Error(msg);
+  }
+  return data || {};
 }
 
 function toast(msg, isErr = false) {
@@ -39,7 +53,9 @@ async function post(url, body = {}) {
     toast("Working...");
     const r = await api(url, "POST", body);
     toast("Done: " + JSON.stringify(r).slice(0, 140));
-    await refresh();
+    if (!daemonStopped) {
+      await refresh();
+    }
   } catch (e) {
     toast(e.message, true);
   }
@@ -53,6 +69,16 @@ async function saveCfg(patch) {
   } catch (e) {
     toast(e.message, true);
   }
+}
+
+async function saveProtectedField(fieldKey, inputId, configuredFlag) {
+  const val = document.getElementById(inputId).value.trim();
+  const isConfigured = Boolean(lastStatus && lastStatus.config && lastStatus.config[configuredFlag]);
+  if (!val && isPrivate() && isConfigured) {
+    toast("Privacy Mode is hiding this field. Enter a new value or disable Privacy Mode to clear it.", true);
+    return;
+  }
+  await saveCfg({ [fieldKey]: val });
 }
 
 async function runBench() {
@@ -72,14 +98,19 @@ async function sendFile() {
   const file = input.files[0];
   if (file.size > 15 * 1024 * 1024) return toast("Limit is 15 MiB via web picker", true);
   const reader = new FileReader();
+  reader.onerror = () => {
+    toast("Failed to read selected file", true);
+  };
   reader.onload = async () => {
-    const b64 = String(reader.result).split(",")[1] || "";
+    const result = typeof reader.result === "string" ? reader.result : "";
+    const commaIdx = result.indexOf(",");
+    const b64 = commaIdx >= 0 ? result.slice(commaIdx + 1) : "";
     await post("/api/file/send", { filename: file.name, content_b64: b64 });
   };
   reader.readAsDataURL(file);
 }
 
-function syncInputMasking() {
+function syncInputMasking(shouldRefresh = true) {
   const inputType = isPrivate() ? "password" : "text";
   const peerInput = document.getElementById("peerIp");
   const sshInput = document.getElementById("sshUser");
@@ -89,7 +120,9 @@ function syncInputMasking() {
     peerInput.value = "";
     sshInput.value = "";
   }
-  refresh();
+  if (shouldRefresh) {
+    refresh();
+  }
 }
 
 function renderUsbList(devices) {
@@ -207,19 +240,49 @@ function render(s) {
 }
 
 async function refresh() {
+  if (daemonStopped || pollInFlight) {
+    return;
+  }
+  pollInFlight = true;
   try {
     const url = isPrivate() ? "/api/status" : "/api/status?reveal=1";
     render(await api(url));
   } catch (e) {
-    toast(e.message, true);
+    if (!daemonStopped) {
+      toast(e.message, true);
+    }
+  } finally {
+    pollInFlight = false;
   }
 }
 
-document.getElementById("privacyMode").addEventListener("change", syncInputMasking);
+function scheduleNextPoll() {
+  if (daemonStopped) {
+    return;
+  }
+  pollTimer = setTimeout(async () => {
+    await refresh();
+    scheduleNextPoll();
+  }, 4000);
+}
+
+document.getElementById("privacyMode").addEventListener("change", () => syncInputMasking(true));
 document.getElementById("btnBootPeer").addEventListener("click", () => post("/api/peer/boot"));
 document.getElementById("btnQuitDaemon").addEventListener("click", async () => {
-  await post("/api/daemon/shutdown");
-  toast("Hive daemon stopped. You can close this window.");
+  daemonStopped = true;
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  try {
+    toast("Stopping Hive daemon...");
+    await api("/api/daemon/shutdown", "POST", {});
+    toast("Hive daemon stopped. You can close this window.");
+  } catch (e) {
+    daemonStopped = false;
+    toast(e.message, true);
+    scheduleNextPoll();
+  }
 });
 document.getElementById("btnRefresh").addEventListener("click", refresh);
 document.getElementById("trustedAutoBoot").addEventListener("change", (e) => saveCfg({ trusted_auto_boot: e.target.checked }));
@@ -234,15 +297,14 @@ document.getElementById("btnKvm").addEventListener("click", () => post("/api/mod
 document.getElementById("btnExtend").addEventListener("click", () => post("/api/mode", { mode: "extend" }));
 document.getElementById("btnStandalone").addEventListener("click", () => post("/api/mode", { mode: "standalone" }));
 document.getElementById("macEdge").addEventListener("change", (e) => saveCfg({ mac_screen_edge: e.target.value }));
-document.getElementById("btnSaveSsh").addEventListener("click", () => saveCfg({ mac_ssh_user: document.getElementById("sshUser").value.trim() }));
+document.getElementById("btnSaveSsh").addEventListener("click", () => saveProtectedField("mac_ssh_user", "sshUser", "mac_ssh_user_configured"));
 document.getElementById("audioOnMac").addEventListener("change", (e) => saveCfg({ moonlight_audio_on_mac: e.target.checked }));
 document.getElementById("btnClipPush").addEventListener("click", () => post("/api/clipboard/push"));
 document.getElementById("btnClipPull").addEventListener("click", () => post("/api/clipboard/pull"));
 document.getElementById("clipAuto").addEventListener("change", (e) => saveCfg({ clipboard_auto_sync: e.target.checked }));
 document.getElementById("btnSendFile").addEventListener("click", sendFile);
 document.getElementById("btnBench").addEventListener("click", runBench);
-document.getElementById("btnSetIp").addEventListener("click", () => saveCfg({ peer_ip: document.getElementById("peerIp").value.trim() }));
+document.getElementById("btnSetIp").addEventListener("click", () => saveProtectedField("peer_ip", "peerIp", "peer_ip_configured"));
 
-syncInputMasking();
-refresh();
-setInterval(refresh, 4000);
+syncInputMasking(false);
+refresh().then(scheduleNextPoll);
