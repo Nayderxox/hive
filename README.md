@@ -81,7 +81,7 @@ Ensure **Java 21+** (e.g. Eclipse Temurin JDK 21) and **Maven 3.9+** are install
 ```powershell
 git clone https://github.com/Nayderxox/hive.git
 cd hive
-powershell -ExecutionPolicy Bypass -File .\scripts\setup_windows.ps1 -Full -ConfigureFirewall
+.\setup-win.cmd -Full -ConfigureFirewall
 ```
 Then pair and install the clickable **Hive** Desktop/Start Menu app + silent login auto-start (no Admin required):
 ```powershell

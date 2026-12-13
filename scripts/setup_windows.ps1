@@ -77,13 +77,29 @@ function Get-VerifiedArtifact([hashtable]$Spec) {
 }
 
 # 1. Phase 1: Signed USB/IP Windows Client (WHLK-signed; no Test Signing required)
-$usbipInstaller = Get-VerifiedArtifact -Spec $Pinned.usbip
+$hasUsbip = (-not $DownloadOnly) -and [bool](
+    (Get-Command usbip.exe -ErrorAction SilentlyContinue) -or
+    (Test-Path "C:\Program Files\USBip\usbip.exe") -or
+    (Test-Path "C:\Program Files\usbip-win2\usbip.exe") -or
+    (Test-Path "C:\Program Files (x86)\USBip\usbip.exe")
+)
+$usbipInstaller = if ($hasUsbip) {
+    Write-Host "==> usbip-win2 already installed; skipping installer." -ForegroundColor DarkGray
+    $null
+} else {
+    Get-VerifiedArtifact -Spec $Pinned.usbip
+}
 
 $apolloInstaller = $null
 $deskflowZip = $null
 if ($Full) {
     # 2. Phase 2: Apollo (Virtual Display + Stream Host)
-    $apolloInstaller = Get-VerifiedArtifact -Spec $Pinned.apollo
+    $hasApollo = (-not $DownloadOnly) -and [bool](Get-Service -Name "Apollo", "ApolloService", "SunshineService" -ErrorAction SilentlyContinue)
+    if ($hasApollo) {
+        Write-Host "==> Apollo already installed; skipping installer." -ForegroundColor DarkGray
+    } else {
+        $apolloInstaller = Get-VerifiedArtifact -Spec $Pinned.apollo
+    }
     # 3. Phase 2: Deskflow portable (zero-UAC extraction into ./bin/deskflow)
     $deskflowZip = Get-VerifiedArtifact -Spec $Pinned.deskflow
 }
@@ -107,12 +123,16 @@ if ($LASTEXITCODE -ne 0) {
     throw "Maven build failed with exit code $LASTEXITCODE."
 }
 
-Write-Host "==> Installing usbip-win2 (Inno Setup, verified publisher & SHA-256)..." -ForegroundColor Cyan
-Start-Process -FilePath $usbipInstaller -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait
+if ($usbipInstaller) {
+    Write-Host "==> Installing usbip-win2 (Inno Setup, verified publisher & SHA-256)..." -ForegroundColor Cyan
+    Start-Process -FilePath $usbipInstaller -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait
+}
 
 if ($Full) {
-    Write-Host "==> Installing Apollo (NSIS, SHA-256 verified)..." -ForegroundColor Cyan
-    Start-Process -FilePath $apolloInstaller -ArgumentList "/S" -Wait
+    if ($apolloInstaller) {
+        Write-Host "==> Installing Apollo (NSIS, SHA-256 verified)..." -ForegroundColor Cyan
+        Start-Process -FilePath $apolloInstaller -ArgumentList "/S" -Wait
+    }
 
     Write-Host "==> Extracting Deskflow portable into bin\deskflow (SHA-256 verified)..." -ForegroundColor Cyan
     $deskflowDir = Join-Path $repoRoot "bin\deskflow"
@@ -128,8 +148,30 @@ if ($ConfigureFirewall) {
     if (-not $isAdmin) {
         Write-Warning "Re-run PowerShell as Administrator to add firewall rules."
     } else {
+        foreach ($prog in @("*java.exe", "*javaw.exe")) {
+            Get-NetFirewallApplicationFilter -Program $prog -ErrorAction SilentlyContinue |
+                Get-NetFirewallRule -ErrorAction SilentlyContinue |
+                Where-Object { $_.Action -eq "Block" } |
+                Remove-NetFirewallRule -ErrorAction SilentlyContinue
+        }
+        foreach ($ruleName in @(
+            "Hive LAN Discovery (UDP 47820)",
+            "Hive LAN RPC & Bench (TCP 47821,47823)",
+            "Hive Java Host (java.exe)",
+            "Hive Java Host (javaw.exe)"
+        )) {
+            Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+        }
         New-NetFirewallRule -DisplayName "Hive LAN Discovery (UDP 47820)" -Direction Inbound -Protocol UDP -LocalPort 47820 -RemoteAddress LocalSubnet -Profile Any -Action Allow -ErrorAction SilentlyContinue | Out-Null
         New-NetFirewallRule -DisplayName "Hive LAN RPC & Bench (TCP 47821,47823)" -Direction Inbound -Protocol TCP -LocalPort 47821,47823 -RemoteAddress LocalSubnet -Profile Any -Action Allow -ErrorAction SilentlyContinue | Out-Null
+        $javaExe = $javaCmd.Source
+        $javawExe = Join-Path (Split-Path -Parent $javaExe) "javaw.exe"
+        if ($javaExe -and (Test-Path $javaExe)) {
+            New-NetFirewallRule -DisplayName "Hive Java Host (java.exe)" -Direction Inbound -Program $javaExe -RemoteAddress LocalSubnet -Profile Any -Action Allow -ErrorAction SilentlyContinue | Out-Null
+        }
+        if ($javawExe -and (Test-Path $javawExe)) {
+            New-NetFirewallRule -DisplayName "Hive Java Host (javaw.exe)" -Direction Inbound -Program $javawExe -RemoteAddress LocalSubnet -Profile Any -Action Allow -ErrorAction SilentlyContinue | Out-Null
+        }
         Write-Host "Firewall rules added (restricted strictly to LocalSubnet)." -ForegroundColor Green
     }
 }
