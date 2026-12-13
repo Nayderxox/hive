@@ -58,21 +58,32 @@ public final class BenchServer implements AutoCloseable {
     }
 
     public synchronized int start() throws IOException {
+        boolean createdWatchdog = false;
         if (watchdog == null || watchdog.isShutdown()) {
-            watchdog = Executors.newSingleThreadScheduledExecutor(r -> {
-                Thread t = Thread.ofPlatform().daemon(true).name("hive-bench-watchdog").unstarted(r);
-                return t;
-            });
+            watchdog = Executors.newSingleThreadScheduledExecutor(r ->
+                Thread.ofPlatform().daemon(true).name("hive-bench-watchdog").unstarted(r)
+            );
+            createdWatchdog = true;
         }
-        return transport.start();
+        try {
+            return transport.start();
+        } catch (IOException | RuntimeException e) {
+            if (createdWatchdog && watchdog != null) {
+                watchdog.shutdownNow();
+                watchdog = null;
+            }
+            throw e;
+        }
     }
 
     private void handleClient(Socket conn, String peerIp) {
-        ScheduledExecutorService wd = this.watchdog;
-        ScheduledFuture<?> killFuture = (wd != null && !wd.isShutdown())
-            ? wd.schedule(() -> TcpServerSupport.closeQuietly(conn), clientDeadlineMs, TimeUnit.MILLISECONDS)
-            : null;
+        ScheduledFuture<?> killFuture = null;
         try {
+            ScheduledExecutorService wd = this.watchdog;
+            if (wd == null || wd.isShutdown()) {
+                return;
+            }
+            killFuture = wd.schedule(() -> TcpServerSupport.closeQuietly(conn), clientDeadlineMs, TimeUnit.MILLISECONDS);
             conn.setTcpNoDelay(true);
             long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(clientDeadlineMs);
             InputStream in = conn.getInputStream();

@@ -36,7 +36,7 @@ public final class FileInbox {
         String baseName = (sepIdx >= 0 ? raw.substring(sepIdx + 1) : raw).trim();
         baseName = SAFE_FILENAME_CHARS_RE.matcher(baseName).replaceAll("_");
 
-        while (baseName.startsWith(".")) {
+        while (!baseName.isEmpty() && (baseName.charAt(0) == '.' || baseName.charAt(0) == ' ')) {
             baseName = baseName.substring(1);
         }
         baseName = stripTrailingDotsAndSpaces(baseName);
@@ -96,6 +96,13 @@ public final class FileInbox {
                 return candidate;
             } catch (FileAlreadyExistsException ignored) {
                 // Retry with incremented suffix
+            } catch (IOException | RuntimeException e) {
+                try {
+                    Files.deleteIfExists(candidate);
+                } catch (IOException ignored) {
+                    // Best-effort cleanup of partially written file
+                }
+                throw e;
             }
         }
         throw new IllegalStateException("Too many duplicate filenames in inbox");

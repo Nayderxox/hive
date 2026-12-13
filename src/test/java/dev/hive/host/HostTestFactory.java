@@ -32,6 +32,44 @@ public final class HostTestFactory {
         long deskflowStartDelayMs,
         long tunnelStartDelayMs
     ) {
+        return create(
+            config,
+            configPath,
+            clipboardReader,
+            clipboardWriter,
+            rpcCallerOverride,
+            fileTransfer,
+            statusService,
+            processRunner,
+            processStarter,
+            deskflowFinder,
+            serviceChecker,
+            usbipFinder,
+            null,
+            allowLoopbackPeers,
+            deskflowStartDelayMs,
+            tunnelStartDelayMs
+        );
+    }
+
+    public static HiveHost create(
+        HiveConfig config,
+        Path configPath,
+        Supplier<String> clipboardReader,
+        Consumer<String> clipboardWriter,
+        HiveHost.RpcCaller rpcCallerOverride,
+        FileTransferService fileTransfer,
+        HostStatusService statusService,
+        ProcessUtil.ProcessRunner processRunner,
+        MicUsbController.ProcessStarter processStarter,
+        Supplier<String> deskflowFinder,
+        Function<List<String>, Map<String, Object>> serviceChecker,
+        Supplier<String> usbipFinder,
+        Supplier<String> micbridgeFinder,
+        boolean allowLoopbackPeers,
+        long deskflowStartDelayMs,
+        long tunnelStartDelayMs
+    ) {
         return new HiveHost(
             config,
             configPath,
@@ -45,6 +83,7 @@ public final class HostTestFactory {
             deskflowFinder,
             serviceChecker,
             usbipFinder,
+            micbridgeFinder,
             allowLoopbackPeers,
             deskflowStartDelayMs,
             tunnelStartDelayMs

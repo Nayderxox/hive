@@ -9,7 +9,9 @@ import dev.hive.host.HostTestFactory;
 import dev.hive.host.PeerState;
 import dev.hive.security.Security;
 import dev.hive.transfer.FileTransferService;
+import dev.hive.util.Json;
 import java.io.IOException;
+import java.net.DatagramSocket;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -157,6 +159,39 @@ class HiveHostTest {
         assertThrows(IllegalStateException.class, tunnelFailHost::startKvmRaw);
         assertEquals(2, tunnelFailProcs.size());
         assertTrue(tunnelFailProcs.get(0).wasDestroyed(), "Deskflow server must be cleaned up when tunnel fails");
+
+        // 4. Legacy deskflow-server.exe fallback must also bind strictly to 127.0.0.1
+        List<List<String>> legacyCmds = new ArrayList<>();
+        HiveHost legacyHost = HostTestFactory.create(
+            cfg,
+            tmp.resolve("host3.json"),
+            () -> "",
+            s -> { },
+            (method, params, timeout) -> Map.of("ok", true),
+            new FileTransferService(tmp.resolve("inbox")),
+            null,
+            null,
+            (cmd, logFile) -> {
+                legacyCmds.add(cmd);
+                return new FakeProcess(true);
+            },
+            () -> "C:\\Program Files\\Deskflow\\deskflow-server.exe",
+            null,
+            null,
+            false,
+            0L,
+            0L
+        );
+        try {
+            legacyHost.startKvmRaw();
+            assertEquals(2, legacyCmds.size());
+            assertTrue(legacyCmds.get(0).contains("--address"));
+            assertTrue(legacyCmds.get(0).contains("127.0.0.1"));
+        } catch (IOException e) {
+            throw new AssertionError("Legacy loopback KVM startup should succeed with fakes", e);
+        } finally {
+            legacyHost.stop();
+        }
     }
 
     @Test
@@ -190,16 +225,48 @@ class HiveHostTest {
             null,
             null,
             null,
+            () -> "/usr/local/bin/micbridge",
             false,
             0L,
             0L
         );
 
-        // If micbridge binary isn't installed on test machine, connectMic throws IllegalStateException cleanly;
-        // verify either clean rollback or clean missing-binary error without leaving micActive=true.
-        assertThrows(Exception.class, host::connectMic);
-        for (FakeProcess fp : spawned) {
-            assertTrue(fp.wasDestroyed(), "micbridge subprocess must be terminated on failure");
+        assertThrows(IOException.class, host::connectMic);
+        assertEquals(1, spawned.size(), "micbridge subprocess must have been spawned before RPC failure");
+        assertTrue(spawned.get(0).wasDestroyed(), "micbridge subprocess must be terminated on RPC failure");
+        Map<String, Object> modules = Json.asMap(host.getStatus(false).get("modules"));
+        assertEquals(false, modules.get("mic_active"));
+        assertEquals(false, modules.get("micbridge_running"));
+    }
+
+    @Test
+    void togglesDiscoveryBeaconLiveAndClearsOfflinePeerIp(@TempDir Path tmp) throws IOException {
+        int freeUdpPort;
+        try (DatagramSocket probe = new DatagramSocket(0)) {
+            freeUdpPort = probe.getLocalPort();
+        }
+        HiveConfig cfg = new HiveConfig();
+        cfg.setRole(NodeRole.HOST);
+        cfg.setPairToken(TEST_TOKEN);
+        cfg.setDiscoveryPort(freeUdpPort);
+        cfg.setEnableUdpDiscovery(false);
+        cfg.setPeerIp("10.0.0.22");
+
+        try (HiveHost host = HostTestFactory.createLoopback(cfg, tmp.resolve("udp-toggle.json"), tmp.resolve("inbox"))) {
+            HostTestFactory.startLoopbackServers(host);
+            assertFalse(HostTestFactory.isDiscoveryBeaconRunning(host));
+            assertEquals("10.0.0.22", host.getPeerSnapshot().ip());
+
+            host.updateConfig(Map.of("enable_udp_discovery", true));
+            assertTrue(HostTestFactory.isDiscoveryBeaconRunning(host));
+
+            host.updateConfig(Map.of("enable_udp_discovery", false));
+            assertFalse(HostTestFactory.isDiscoveryBeaconRunning(host));
+
+            // Clearing peer_ip while peer is offline must also clear PeerState.ip
+            host.updateConfig(Map.of("peer_ip", ""));
+            assertEquals("", host.getConfigSnapshot().getPeerIp());
+            assertEquals("", host.getPeerSnapshot().ip());
         }
     }
 

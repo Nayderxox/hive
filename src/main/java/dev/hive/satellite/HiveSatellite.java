@@ -121,36 +121,46 @@ public final class HiveSatellite implements AutoCloseable {
     int[] startLoopbackServers() throws IOException {
         synchronized (lifecycleLock) {
             stopped = false;
-            benchServer = new BenchServer("127.0.0.1", 0, config.getPairToken());
-            int bPort = benchServer.start();
-            rpcServer = new RpcServer("127.0.0.1", 0, config.getPairToken(), this::handleRpc);
-            int rPort = rpcServer.start();
-            config.setRpcPort(rPort);
-            config.setBenchPort(bPort);
-            return new int[] { rPort, bPort };
+            try {
+                benchServer = new BenchServer("127.0.0.1", 0, config.getPairToken());
+                int bPort = benchServer.start();
+                rpcServer = new RpcServer("127.0.0.1", 0, config.getPairToken(), this::handleRpc);
+                int rPort = rpcServer.start();
+                config.setRpcPort(rPort);
+                config.setBenchPort(bPort);
+                return new int[] { rPort, bPort };
+            } catch (IOException | RuntimeException e) {
+                stopNetworkServersLocked();
+                throw e;
+            }
         }
     }
 
     public void start() throws IOException {
         synchronized (lifecycleLock) {
             stopped = false;
-            benchServer = new BenchServer("0.0.0.0", config.getBenchPort(), config.getPairToken());
-            benchServer.start();
+            try {
+                benchServer = new BenchServer("0.0.0.0", config.getBenchPort(), config.getPairToken());
+                benchServer.start();
 
-            rpcServer = new RpcServer("0.0.0.0", config.getRpcPort(), config.getPairToken(), this::handleRpc);
-            rpcServer.start();
+                rpcServer = new RpcServer("0.0.0.0", config.getRpcPort(), config.getPairToken(), this::handleRpc);
+                rpcServer.start();
 
-            if (config.isEnableUdpDiscovery()) {
-                beacon = new DiscoveryBeacon(
-                    config.getDiscoveryPort(),
-                    NodeRole.SATELLITE.wireValue(),
-                    config.getNodeName(),
-                    config.getPairToken(),
-                    config.getRpcPort(),
-                    config.getBenchPort(),
-                    this::onHostDiscovered
-                );
-                beacon.start();
+                if (config.isEnableUdpDiscovery()) {
+                    beacon = new DiscoveryBeacon(
+                        config.getDiscoveryPort(),
+                        NodeRole.SATELLITE.wireValue(),
+                        config.getNodeName(),
+                        config.getPairToken(),
+                        config.getRpcPort(),
+                        config.getBenchPort(),
+                        this::onHostDiscovered
+                    );
+                    beacon.start();
+                }
+            } catch (IOException | RuntimeException e) {
+                stopNetworkServersLocked();
+                throw e;
             }
         }
 
@@ -167,18 +177,22 @@ public final class HiveSatellite implements AutoCloseable {
         stopLatch.countDown();
         mediaController.stopAll();
         synchronized (lifecycleLock) {
-            if (beacon != null) {
-                beacon.stop();
-                beacon = null;
-            }
-            if (rpcServer != null) {
-                rpcServer.stop();
-                rpcServer = null;
-            }
-            if (benchServer != null) {
-                benchServer.stop();
-                benchServer = null;
-            }
+            stopNetworkServersLocked();
+        }
+    }
+
+    private void stopNetworkServersLocked() {
+        if (beacon != null) {
+            beacon.stop();
+            beacon = null;
+        }
+        if (rpcServer != null) {
+            rpcServer.stop();
+            rpcServer = null;
+        }
+        if (benchServer != null) {
+            benchServer.stop();
+            benchServer = null;
         }
     }
 

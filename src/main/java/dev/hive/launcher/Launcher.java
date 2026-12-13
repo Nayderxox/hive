@@ -125,6 +125,11 @@ public final class Launcher {
         if (authUrl == null || !LOOPBACK_AUTH_URL_RE.matcher(authUrl).matches()) {
             throw new IllegalArgumentException("Refusing invalid or non-loopback dashboard URL");
         }
+        try {
+            Security.validateTcpPort(URI.create(authUrl).getPort());
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Refusing invalid or non-loopback dashboard URL", e);
+        }
         return authUrl;
     }
 
@@ -440,6 +445,7 @@ public final class Launcher {
             "-e", "on run argv",
             "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
             "-e", "end run",
+            "--",
             safeTitle,
             safeMsg
         );

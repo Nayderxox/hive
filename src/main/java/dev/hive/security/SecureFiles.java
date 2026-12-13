@@ -88,7 +88,21 @@ public final class SecureFiles {
         if (Files.isSymbolicLink(absTarget)) {
             throw new SecurityException("Refusing to write through symbolic link: " + absTarget);
         }
-        Path parent = ensureOwnerOnlyDirectory(resolveParentDir(absTarget));
+        Path rawParent = resolveParentDir(absTarget);
+        Path parent;
+        if (!Files.exists(rawParent, LinkOption.NOFOLLOW_LINKS) || isHiveManagedDir(rawParent)) {
+            parent = ensureOwnerOnlyDirectory(rawParent);
+        } else {
+            if (!Files.isDirectory(rawParent)) {
+                throw new IOException("Expected directory but found non-directory: " + rawParent);
+            }
+            parent = rawParent.toRealPath();
+        }
+        Path fileName = absTarget.getFileName();
+        Path resolvedTarget = fileName != null ? parent.resolve(fileName) : absTarget;
+        if (Files.isSymbolicLink(resolvedTarget)) {
+            throw new SecurityException("Refusing to write through symbolic link: " + resolvedTarget);
+        }
 
         Path tmp = createOwnerOnlyTempFile(parent);
         try {
@@ -101,11 +115,11 @@ public final class SecureFiles {
             }
             setOwnerOnlyPermissions(tmp, false);
             try {
-                Files.move(tmp, absTarget, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                Files.move(tmp, resolvedTarget, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
             } catch (AtomicMoveNotSupportedException e) {
-                Files.move(tmp, absTarget, StandardCopyOption.REPLACE_EXISTING);
+                Files.move(tmp, resolvedTarget, StandardCopyOption.REPLACE_EXISTING);
             }
-            setOwnerOnlyPermissions(absTarget, false);
+            setOwnerOnlyPermissions(resolvedTarget, false);
             return absTarget;
         } catch (IOException | RuntimeException e) {
             try {
@@ -115,6 +129,11 @@ public final class SecureFiles {
             }
             throw e;
         }
+    }
+
+    private static boolean isHiveManagedDir(Path dir) {
+        Path name = dir.getFileName();
+        return name != null && ".hive".equals(name.toString());
     }
 
     /** Creates or rotates a bounded owner-only log file without a world-readable TOCTOU window. */

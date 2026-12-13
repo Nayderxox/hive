@@ -355,16 +355,27 @@ public final class HiveMain {
 
         HiveHost host = new HiveHost(cfg, cfgPath);
         host.start();
-        DashboardServer dash = new DashboardServer(host, cfg.getDashboardPort());
-        int port = dash.start();
-        Launcher.writeRuntimeState(
-            cfgPath,
-            NodeRole.HOST.wireValue(),
-            port,
-            dash.getSessionToken(),
-            dash.getCsrfToken()
-        );
+        DashboardServer dash = null;
+        int port;
+        try {
+            dash = new DashboardServer(host, cfg.getDashboardPort());
+            port = dash.start();
+            Launcher.writeRuntimeState(
+                cfgPath,
+                NodeRole.HOST.wireValue(),
+                port,
+                dash.getSessionToken(),
+                dash.getCsrfToken()
+            );
+        } catch (IOException | RuntimeException e) {
+            if (dash != null) {
+                dash.stop();
+            }
+            host.stop();
+            throw e;
+        }
 
+        DashboardServer activeDash = dash;
         CountDownLatch stopLatch = new CountDownLatch(1);
         CountDownLatch cleanupDone = new CountDownLatch(1);
         AtomicBoolean cleanedUp = new AtomicBoolean(false);
@@ -374,10 +385,13 @@ public final class HiveMain {
                     Launcher.clearRuntimeState(cfgPath);
                 } finally {
                     try {
-                        dash.stop();
+                        activeDash.stop();
                     } finally {
-                        host.stop();
-                        cleanupDone.countDown();
+                        try {
+                            host.stop();
+                        } finally {
+                            cleanupDone.countDown();
+                        }
                     }
                 }
             }

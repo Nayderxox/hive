@@ -8,6 +8,9 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.AclEntry;
+import java.nio.file.attribute.AclEntryType;
+import java.nio.file.attribute.AclFileAttributeView;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -112,6 +115,8 @@ class SecurityTest {
         }
         Path trimmed = FileInbox.writeUnique(inbox, "report.txt. . ", "ok".getBytes(StandardCharsets.UTF_8));
         assertEquals("report.txt", trimmed.getFileName().toString());
+        assertEquals("hello.txt", FileInbox.sanitizeFilename(".   hello.txt"));
+        assertEquals("report.pdf", FileInbox.sanitizeFilename("..  .  report.pdf"));
 
         // Concurrent atomic CREATE_NEW dedup produces distinct files with zero overwrites
         int threads = 12;
@@ -153,7 +158,15 @@ class SecurityTest {
         SecureFiles.writeOwnerOnlyAtomic(secret, "{\"secret\":true}");
         assertEquals("{\"secret\":true}", Files.readString(secret, StandardCharsets.UTF_8));
 
-        if (!Security.isWindows()) {
+        if (Security.isWindows()) {
+            AclFileAttributeView view = Files.getFileAttributeView(secret, AclFileAttributeView.class);
+            if (view != null) {
+                List<AclEntry> acl = view.getAcl();
+                assertEquals(1, acl.size(), "Expected single owner-only NTFS ACE, got: " + acl);
+                assertEquals(view.getOwner(), acl.get(0).principal());
+                assertEquals(AclEntryType.ALLOW, acl.get(0).type());
+            }
+        } else {
             assertEquals(
                 "rw-------",
                 PosixFilePermissions.toString(Files.getPosixFilePermissions(secret))
@@ -162,6 +175,23 @@ class SecurityTest {
                 "rwx------",
                 PosixFilePermissions.toString(Files.getPosixFilePermissions(secret.getParent()))
             );
+
+            // Writing inside a pre-existing non-Hive directory must NOT clobber the parent dir's permissions
+            Path existingDir = tmp.resolve("shared-dir");
+            Files.createDirectories(existingDir);
+            Files.setPosixFilePermissions(existingDir, PosixFilePermissions.fromString("rwxr-xr-x"));
+            Path customCfg = existingDir.resolve("custom.json");
+            SecureFiles.writeOwnerOnlyAtomic(customCfg, "{\"ok\":true}");
+            assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(customCfg)));
+            assertEquals("rwxr-xr-x", PosixFilePermissions.toString(Files.getPosixFilePermissions(existingDir)));
+
+            // Writing inside an existing .hive directory tightens .hive to 0700
+            Path dotHive = tmp.resolve(".hive");
+            Files.createDirectories(dotHive);
+            Files.setPosixFilePermissions(dotHive, PosixFilePermissions.fromString("rwxr-xr-x"));
+            SecureFiles.writeOwnerOnlyAtomic(dotHive.resolve("config.json"), "{\"ok\":true}");
+            assertEquals("rwx------", PosixFilePermissions.toString(Files.getPosixFilePermissions(dotHive)));
+
             Path link = tmp.resolve("sub").resolve("link.json");
             Files.createSymbolicLink(link, secret);
             assertThrows(SecurityException.class, () -> SecureFiles.writeOwnerOnlyAtomic(link, "nope"));

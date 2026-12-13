@@ -129,6 +129,7 @@ public final class HiveHost implements AutoCloseable {
             null,
             null,
             null,
+            null,
             false,
             700L,
             1000L
@@ -149,6 +150,7 @@ public final class HiveHost implements AutoCloseable {
         Supplier<String> deskflowFinder,
         Function<List<String>, Map<String, Object>> serviceChecker,
         Supplier<String> usbipFinder,
+        Supplier<String> micbridgeFinder,
         boolean allowLoopbackPeers,
         long deskflowStartDelayMs,
         long tunnelStartDelayMs
@@ -169,6 +171,7 @@ public final class HiveHost implements AutoCloseable {
         ProcessUtil.ProcessRunner runner = processRunner != null ? processRunner : ProcessUtil::runCommandCapture;
         MicUsbController.ProcessStarter starter = processStarter != null ? processStarter : HiveHost::startLoggedProcess;
         Supplier<String> usbFinder = usbipFinder != null ? usbipFinder : Drivers::findUsbipExe;
+        Supplier<String> mbFinder = micbridgeFinder != null ? micbridgeFinder : Drivers::findMicbridgeExe;
         Supplier<String> dfFinder = deskflowFinder != null ? deskflowFinder : Drivers::findDeskflowCore;
         Function<List<String>, Map<String, Object>> svcChecker = serviceChecker != null
             ? serviceChecker
@@ -184,7 +187,7 @@ public final class HiveHost implements AutoCloseable {
             runner,
             starter,
             usbFinder,
-            Drivers::findMicbridgeExe,
+            mbFinder,
             allowLoopbackPeers
         );
         this.workspaceController = new WorkspaceController(
@@ -258,16 +261,21 @@ public final class HiveHost implements AutoCloseable {
         HiveConfig cfg = currentConfig();
         synchronized (lifecycleLock) {
             stopped = false;
-            benchServer = new BenchServer("0.0.0.0", cfg.getBenchPort(), cfg.getPairToken());
-            benchServer.start();
+            try {
+                benchServer = new BenchServer("0.0.0.0", cfg.getBenchPort(), cfg.getPairToken());
+                benchServer.start();
 
-            rpcServer = new RpcServer("0.0.0.0", cfg.getRpcPort(), cfg.getPairToken(), this::handleRpc);
-            rpcServer.start();
+                rpcServer = new RpcServer("0.0.0.0", cfg.getRpcPort(), cfg.getPairToken(), this::handleRpc);
+                rpcServer.start();
 
-            if (cfg.isEnableUdpDiscovery()) {
-                startBeaconLocked(cfg);
+                if (cfg.isEnableUdpDiscovery()) {
+                    startBeaconLocked(cfg);
+                }
+                started = true;
+            } catch (IOException | RuntimeException e) {
+                stopNetworkServersLocked();
+                throw e;
             }
-            started = true;
         }
 
         Thread.ofPlatform().daemon(true).name("hive-supervisor").start(this::supervisorLoop);
@@ -282,12 +290,30 @@ public final class HiveHost implements AutoCloseable {
         HiveConfig cfg = currentConfig();
         synchronized (lifecycleLock) {
             stopped = false;
-            benchServer = new BenchServer("127.0.0.1", 0, cfg.getPairToken());
-            int benchPort = benchServer.start();
-            rpcServer = new RpcServer("127.0.0.1", 0, cfg.getPairToken(), this::handleRpc);
-            int rpcPort = rpcServer.start();
-            started = true;
-            return new int[] { rpcPort, benchPort };
+            try {
+                benchServer = new BenchServer("127.0.0.1", 0, cfg.getPairToken());
+                int benchPort = benchServer.start();
+                rpcServer = new RpcServer("127.0.0.1", 0, cfg.getPairToken(), this::handleRpc);
+                int rpcPort = rpcServer.start();
+                started = true;
+                return new int[] { rpcPort, benchPort };
+            } catch (IOException | RuntimeException e) {
+                stopNetworkServersLocked();
+                throw e;
+            }
+        }
+    }
+
+    private void stopNetworkServersLocked() {
+        started = false;
+        stopBeaconLocked();
+        if (rpcServer != null) {
+            rpcServer.stop();
+            rpcServer = null;
+        }
+        if (benchServer != null) {
+            benchServer.stop();
+            benchServer = null;
         }
     }
 
@@ -393,16 +419,7 @@ public final class HiveHost implements AutoCloseable {
             // Best-effort cleanup on shutdown
         }
         synchronized (lifecycleLock) {
-            started = false;
-            stopBeaconLocked();
-            if (rpcServer != null) {
-                rpcServer.stop();
-                rpcServer = null;
-            }
-            if (benchServer != null) {
-                benchServer.stop();
-                benchServer = null;
-            }
+            stopNetworkServersLocked();
         }
     }
 
@@ -744,7 +761,7 @@ public final class HiveHost implements AutoCloseable {
             this.config = draft;
             committed = draft;
             udpChanged = previous.isEnableUdpDiscovery() != draft.isEnableUdpDiscovery();
-            if (!draft.getPeerIp().isEmpty()) {
+            if (updates.containsKey("peer_ip")) {
                 peer.updateConfiguredIp(draft.getPeerIp());
             }
         } finally {

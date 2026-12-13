@@ -186,4 +186,45 @@ class ProtocolTest {
         String ip = Protocol.getPrimaryLanIp();
         assertEquals(ip, Security.validateIpAddress(ip, false, false, true));
     }
+
+    @Test
+    void rpcCallRespectsShortTimeoutAndServersHandleBindFailureAndRapidRestart() throws Exception {
+        // 1. Short caller timeout (0.3s) must NOT be overridden to 15s when peer stalls
+        try (ServerSocket stalled = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            int stallPort = stalled.getLocalPort();
+            Thread acceptor = Thread.ofVirtual().start(() -> {
+                try (Socket accepted = stalled.accept()) {
+                    accepted.setSoTimeout(2000);
+                    Thread.sleep(2000L);
+                } catch (IOException | InterruptedException ignored) {
+                    // Expected on test shutdown
+                }
+            });
+            long t0 = System.nanoTime();
+            assertThrows(
+                SocketTimeoutException.class,
+                () -> Protocol.rpcCall("127.0.0.1", stallPort, TEST_TOKEN, "status", Map.of(), 0.3, null)
+            );
+            double elapsedSec = (System.nanoTime() - t0) / 1_000_000_000.0;
+            assertTrue(elapsedSec < 2.0, "Expected rpcCall to respect 0.3s timeout, took " + elapsedSec + "s");
+            acceptor.interrupt();
+        }
+
+        // 2. Rapid stop + rebind on same port works cleanly (SO_REUSEADDR set before bind)
+        int reusedPort;
+        try (RpcServer first = new RpcServer("127.0.0.1", 0, TEST_TOKEN, (m, p, ip) -> Map.of("ok", true))) {
+            reusedPort = first.start();
+            Map<String, Object> resp = Protocol.rpcCall("127.0.0.1", reusedPort, TEST_TOKEN, "ping", Map.of(), 2.0, null);
+            assertEquals(true, resp.get("ok"));
+        }
+        try (RpcServer second = new RpcServer("127.0.0.1", reusedPort, TEST_TOKEN, (m, p, ip) -> Map.of("ok", true))) {
+            assertEquals(reusedPort, second.start());
+        }
+
+        // 3. BenchServer bind failure cleans up cleanly without leaking
+        try (ServerSocket blocker = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+             BenchServer conflicting = new BenchServer("127.0.0.1", blocker.getLocalPort(), TEST_TOKEN)) {
+            assertThrows(IOException.class, conflicting::start);
+        }
+    }
 }
