@@ -233,10 +233,12 @@ if ($RegisterStartup) {
         $javaw = $javaExe
     }
     $jarPath = Join-Path $repoRoot "target\hive.jar"
+    $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
     $action = New-ScheduledTaskAction -Execute $javaw -Argument "-jar `"$jarPath`" host --no-browser" -WorkingDirectory $repoRoot
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
-    Register-ScheduledTask -TaskName "Hive-Windows-Host" -Action $action -Trigger $trigger -Principal $principal -Force | Out-Null
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
+    $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0) -MultipleInstances IgnoreNew
+    Register-ScheduledTask -TaskName "Hive-Windows-Host" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
     Write-Host "Registered user-level logon task 'Hive-Windows-Host'." -ForegroundColor Green
 }
 
