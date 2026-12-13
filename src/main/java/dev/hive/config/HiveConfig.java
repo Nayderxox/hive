@@ -1,5 +1,6 @@
 package dev.hive.config;
 
+import dev.hive.security.SecureFiles;
 import dev.hive.security.Security;
 import dev.hive.util.Json;
 import java.io.IOException;
@@ -9,54 +10,376 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
-/** Persistent configuration for Hive host (Windows) and satellite (macOS). */
+/**
+ * Encapsulated persistent configuration for Hive host (Windows) and satellite (macOS).
+ * Validates all fields on load and save and persists atomically with owner-only permissions.
+ */
 public final class HiveConfig {
     public static final int DEFAULT_DISCOVERY_PORT = 47820;
     public static final int DEFAULT_RPC_PORT = 47821;
     public static final int DEFAULT_DASHBOARD_PORT = 47822;
     public static final int DEFAULT_BENCH_PORT = 47823;
+    public static final int MIN_MOONLIGHT_FPS = 15;
+    public static final int MAX_MOONLIGHT_FPS = 240;
+    public static final int MIN_MOONLIGHT_BITRATE_KBPS = 1000;
+    public static final int MAX_MOONLIGHT_BITRATE_KBPS = 150000;
 
-    public String role = "host";
-    public String nodeName = defaultNodeName();
-    public String pairToken = Security.randomHex(32);
+    private NodeRole role = NodeRole.HOST;
+    private String nodeName = defaultNodeName();
+    private String pairToken = Security.randomHex(32);
 
-    public int discoveryPort = DEFAULT_DISCOVERY_PORT;
-    public int rpcPort = DEFAULT_RPC_PORT;
-    public int dashboardPort = DEFAULT_DASHBOARD_PORT;
-    public int benchPort = DEFAULT_BENCH_PORT;
+    private int discoveryPort = DEFAULT_DISCOVERY_PORT;
+    private int rpcPort = DEFAULT_RPC_PORT;
+    private int dashboardPort = DEFAULT_DASHBOARD_PORT;
+    private int benchPort = DEFAULT_BENCH_PORT;
 
-    public String peerIp = "";
-    public boolean enableUdpDiscovery = true;
+    private String peerIp = "";
+    private boolean enableUdpDiscovery = true;
 
-    public String micBackend = "longcable";
-    public boolean autoAttachMic = true;
-    public boolean keepMacAwake = true;
-    public List<String> micMatchKeywords = new ArrayList<>(List.of("longcable", "mic", "audio"));
-    public String micbridgeWinDevice = "CABLE Input";
-    public String micbridgeMacDevice = "";
+    private MicBackend micBackend = MicBackend.LONGCABLE;
+    private boolean autoAttachMic = true;
+    private boolean keepMacAwake = true;
+    private List<String> micMatchKeywords = new ArrayList<>(List.of("longcable", "mic", "audio"));
+    private String micbridgeWinDevice = "CABLE Input";
+    private String micbridgeMacDevice = "";
 
-    public String moonlightAppName = "Desktop";
-    public int moonlightFps = 60;
-    public int moonlightBitrateKbps = 25000;
-    public String moonlightDisplayMode = "fullscreen";
-    public boolean moonlightAudioOnMac = false;
+    private String moonlightAppName = "Desktop";
+    private int moonlightFps = 60;
+    private int moonlightBitrateKbps = 25000;
+    private DisplayMode moonlightDisplayMode = DisplayMode.FULLSCREEN;
+    private boolean moonlightAudioOnMac = false;
 
-    public String macScreenEdge = "left";
-    public boolean deskflowCrypto = true;
-    public boolean deskflowSshTunnel = true;
-    public String macSshUser = "";
-    public String winSshUser = "";
-    public String macRepoDir = "";
+    private ScreenEdge macScreenEdge = ScreenEdge.LEFT;
+    private String macSshUser = "";
+    private String winSshUser = "";
+    private String macRepoDir = "";
 
-    public boolean trustedAutoBoot = true;
-    public boolean trustedAutoConnectMic = true;
-    public boolean trustedAutoConnectKvm = false;
+    private boolean trustedAutoBoot = true;
+    private boolean trustedAutoConnectMic = true;
+    private boolean trustedAutoConnectKvm = false;
 
-    public boolean clipboardAutoSync = false;
+    private boolean clipboardAutoSync = false;
+
+    public HiveConfig() {}
+
+    public HiveConfig copy() {
+        HiveConfig c = new HiveConfig();
+        c.role = this.role;
+        c.nodeName = this.nodeName;
+        c.pairToken = this.pairToken;
+        c.discoveryPort = this.discoveryPort;
+        c.rpcPort = this.rpcPort;
+        c.dashboardPort = this.dashboardPort;
+        c.benchPort = this.benchPort;
+        c.peerIp = this.peerIp;
+        c.enableUdpDiscovery = this.enableUdpDiscovery;
+        c.micBackend = this.micBackend;
+        c.autoAttachMic = this.autoAttachMic;
+        c.keepMacAwake = this.keepMacAwake;
+        c.micMatchKeywords = new ArrayList<>(this.micMatchKeywords);
+        c.micbridgeWinDevice = this.micbridgeWinDevice;
+        c.micbridgeMacDevice = this.micbridgeMacDevice;
+        c.moonlightAppName = this.moonlightAppName;
+        c.moonlightFps = this.moonlightFps;
+        c.moonlightBitrateKbps = this.moonlightBitrateKbps;
+        c.moonlightDisplayMode = this.moonlightDisplayMode;
+        c.moonlightAudioOnMac = this.moonlightAudioOnMac;
+        c.macScreenEdge = this.macScreenEdge;
+        c.macSshUser = this.macSshUser;
+        c.winSshUser = this.winSshUser;
+        c.macRepoDir = this.macRepoDir;
+        c.trustedAutoBoot = this.trustedAutoBoot;
+        c.trustedAutoConnectMic = this.trustedAutoConnectMic;
+        c.trustedAutoConnectKvm = this.trustedAutoConnectKvm;
+        c.clipboardAutoSync = this.clipboardAutoSync;
+        return c;
+    }
+
+    public NodeRole getRole() {
+        return role;
+    }
+
+    public void setRole(NodeRole role) {
+        this.role = Objects.requireNonNull(role, "role");
+    }
+
+    public String getNodeName() {
+        return nodeName;
+    }
+
+    public void setNodeName(String nodeName) {
+        this.nodeName = Security.sanitizeNodeName(nodeName);
+    }
+
+    public String getPairToken() {
+        return pairToken;
+    }
+
+    public void setPairToken(String pairToken) {
+        this.pairToken = Security.validatePairToken(pairToken);
+    }
+
+    public int getDiscoveryPort() {
+        return discoveryPort;
+    }
+
+    public void setDiscoveryPort(int discoveryPort) {
+        this.discoveryPort = Security.validateTcpPort(discoveryPort);
+    }
+
+    public int getRpcPort() {
+        return rpcPort;
+    }
+
+    public void setRpcPort(int rpcPort) {
+        this.rpcPort = Security.validateTcpPort(rpcPort);
+    }
+
+    public int getDashboardPort() {
+        return dashboardPort;
+    }
+
+    public void setDashboardPort(int dashboardPort) {
+        this.dashboardPort = Security.validateTcpPort(dashboardPort);
+    }
+
+    public int getBenchPort() {
+        return benchPort;
+    }
+
+    public void setBenchPort(int benchPort) {
+        this.benchPort = Security.validateTcpPort(benchPort);
+    }
+
+    public String getPeerIp() {
+        return peerIp;
+    }
+
+    public void setPeerIp(String peerIp) {
+        this.peerIp = Security.validateLanPeerIp(peerIp, true);
+    }
+
+    public void setPeerIp(String peerIp, boolean allowLoopback) {
+        this.peerIp = Security.validateIpAddress(peerIp, true, true, allowLoopback);
+    }
+
+    public boolean isEnableUdpDiscovery() {
+        return enableUdpDiscovery;
+    }
+
+    public void setEnableUdpDiscovery(boolean enableUdpDiscovery) {
+        this.enableUdpDiscovery = enableUdpDiscovery;
+    }
+
+    public MicBackend getMicBackend() {
+        return micBackend;
+    }
+
+    public void setMicBackend(MicBackend micBackend) {
+        this.micBackend = Objects.requireNonNull(micBackend, "micBackend");
+    }
+
+    public boolean isAutoAttachMic() {
+        return autoAttachMic;
+    }
+
+    public void setAutoAttachMic(boolean autoAttachMic) {
+        this.autoAttachMic = autoAttachMic;
+    }
+
+    public boolean isKeepMacAwake() {
+        return keepMacAwake;
+    }
+
+    public void setKeepMacAwake(boolean keepMacAwake) {
+        this.keepMacAwake = keepMacAwake;
+    }
+
+    public List<String> getMicMatchKeywords() {
+        return Collections.unmodifiableList(micMatchKeywords);
+    }
+
+    public void setMicMatchKeywords(List<String> keywords) {
+        if (keywords == null) {
+            throw new IllegalArgumentException("mic_match_keywords cannot be null");
+        }
+        List<String> cleaned = new ArrayList<>(keywords.size());
+        for (String kw : keywords) {
+            if (kw != null && !kw.isBlank()) {
+                cleaned.add(kw.trim());
+            }
+        }
+        this.micMatchKeywords = cleaned;
+    }
+
+    public String getMicbridgeWinDevice() {
+        return micbridgeWinDevice;
+    }
+
+    public void setMicbridgeWinDevice(String micbridgeWinDevice) {
+        this.micbridgeWinDevice = Security.validateCliLabel(micbridgeWinDevice, "micbridge_win_device", false);
+    }
+
+    public String getMicbridgeMacDevice() {
+        return micbridgeMacDevice;
+    }
+
+    public void setMicbridgeMacDevice(String micbridgeMacDevice) {
+        this.micbridgeMacDevice = Security.validateCliLabel(micbridgeMacDevice, "micbridge_mac_device", true);
+    }
+
+    public String getMoonlightAppName() {
+        return moonlightAppName;
+    }
+
+    public void setMoonlightAppName(String moonlightAppName) {
+        this.moonlightAppName = Security.validateCliLabel(moonlightAppName, "moonlight_app_name", false);
+    }
+
+    public int getMoonlightFps() {
+        return moonlightFps;
+    }
+
+    public void setMoonlightFps(int moonlightFps) {
+        if (moonlightFps < MIN_MOONLIGHT_FPS || moonlightFps > MAX_MOONLIGHT_FPS) {
+            throw new IllegalArgumentException(
+                "moonlight_fps must be between " + MIN_MOONLIGHT_FPS + " and " + MAX_MOONLIGHT_FPS
+            );
+        }
+        this.moonlightFps = moonlightFps;
+    }
+
+    public int getMoonlightBitrateKbps() {
+        return moonlightBitrateKbps;
+    }
+
+    public void setMoonlightBitrateKbps(int moonlightBitrateKbps) {
+        if (moonlightBitrateKbps < MIN_MOONLIGHT_BITRATE_KBPS || moonlightBitrateKbps > MAX_MOONLIGHT_BITRATE_KBPS) {
+            throw new IllegalArgumentException(
+                "moonlight_bitrate_kbps must be between "
+                    + MIN_MOONLIGHT_BITRATE_KBPS + " and " + MAX_MOONLIGHT_BITRATE_KBPS
+            );
+        }
+        this.moonlightBitrateKbps = moonlightBitrateKbps;
+    }
+
+    public DisplayMode getMoonlightDisplayMode() {
+        return moonlightDisplayMode;
+    }
+
+    public void setMoonlightDisplayMode(DisplayMode moonlightDisplayMode) {
+        this.moonlightDisplayMode = Objects.requireNonNull(moonlightDisplayMode, "moonlightDisplayMode");
+    }
+
+    public boolean isMoonlightAudioOnMac() {
+        return moonlightAudioOnMac;
+    }
+
+    public void setMoonlightAudioOnMac(boolean moonlightAudioOnMac) {
+        this.moonlightAudioOnMac = moonlightAudioOnMac;
+    }
+
+    public ScreenEdge getMacScreenEdge() {
+        return macScreenEdge;
+    }
+
+    public void setMacScreenEdge(ScreenEdge macScreenEdge) {
+        this.macScreenEdge = Objects.requireNonNull(macScreenEdge, "macScreenEdge");
+    }
+
+    public String getMacSshUser() {
+        return macSshUser;
+    }
+
+    public void setMacSshUser(String macSshUser) {
+        this.macSshUser = Security.validateSshUser(macSshUser, true);
+    }
+
+    public String getWinSshUser() {
+        return winSshUser;
+    }
+
+    public void setWinSshUser(String winSshUser) {
+        this.winSshUser = Security.validateSshUser(winSshUser, true);
+    }
+
+    public String getMacRepoDir() {
+        return macRepoDir;
+    }
+
+    public void setMacRepoDir(String macRepoDir) {
+        this.macRepoDir = Security.validateMacRepoDir(macRepoDir, true);
+    }
+
+    public boolean isTrustedAutoBoot() {
+        return trustedAutoBoot;
+    }
+
+    public void setTrustedAutoBoot(boolean trustedAutoBoot) {
+        this.trustedAutoBoot = trustedAutoBoot;
+    }
+
+    public boolean isTrustedAutoConnectMic() {
+        return trustedAutoConnectMic;
+    }
+
+    public void setTrustedAutoConnectMic(boolean trustedAutoConnectMic) {
+        this.trustedAutoConnectMic = trustedAutoConnectMic;
+    }
+
+    public boolean isTrustedAutoConnectKvm() {
+        return trustedAutoConnectKvm;
+    }
+
+    public void setTrustedAutoConnectKvm(boolean trustedAutoConnectKvm) {
+        this.trustedAutoConnectKvm = trustedAutoConnectKvm;
+    }
+
+    public boolean isClipboardAutoSync() {
+        return clipboardAutoSync;
+    }
+
+    public void setClipboardAutoSync(boolean clipboardAutoSync) {
+        this.clipboardAutoSync = clipboardAutoSync;
+    }
+
+    public void validate() {
+        validate(false);
+    }
+
+    public void validate(boolean allowLoopbackPeer) {
+        Objects.requireNonNull(role, "role");
+        nodeName = Security.sanitizeNodeName(nodeName);
+        Security.validateNodeName(nodeName);
+        Security.validatePairToken(pairToken);
+        Security.validateTcpPort(discoveryPort);
+        Security.validateTcpPort(rpcPort);
+        Security.validateTcpPort(dashboardPort);
+        Security.validateTcpPort(benchPort);
+        peerIp = Security.validateIpAddress(peerIp, true, true, allowLoopbackPeer);
+        Objects.requireNonNull(micBackend, "mic_backend");
+        Objects.requireNonNull(micMatchKeywords, "mic_match_keywords");
+        micbridgeWinDevice = Security.validateCliLabel(micbridgeWinDevice, "micbridge_win_device", false);
+        micbridgeMacDevice = Security.validateCliLabel(micbridgeMacDevice, "micbridge_mac_device", true);
+        moonlightAppName = Security.validateCliLabel(moonlightAppName, "moonlight_app_name", false);
+        if (moonlightFps < MIN_MOONLIGHT_FPS || moonlightFps > MAX_MOONLIGHT_FPS) {
+            throw new IllegalArgumentException("moonlight_fps out of range");
+        }
+        if (moonlightBitrateKbps < MIN_MOONLIGHT_BITRATE_KBPS || moonlightBitrateKbps > MAX_MOONLIGHT_BITRATE_KBPS) {
+            throw new IllegalArgumentException("moonlight_bitrate_kbps out of range");
+        }
+        Objects.requireNonNull(moonlightDisplayMode, "moonlight_display_mode");
+        Objects.requireNonNull(macScreenEdge, "mac_screen_edge");
+        macSshUser = Security.validateSshUser(macSshUser, true);
+        winSshUser = Security.validateSshUser(winSshUser, true);
+        macRepoDir = Security.validateMacRepoDir(macRepoDir, true);
+    }
 
     public static Path defaultConfigPath() {
         String base = System.getenv("HIVE_CONFIG_DIR");
@@ -78,7 +401,7 @@ public final class HiveConfig {
 
     public Map<String, Object> toMap() {
         Map<String, Object> map = new LinkedHashMap<>();
-        map.put("role", role);
+        map.put("role", role.wireValue());
         map.put("node_name", nodeName);
         map.put("pair_token", pairToken);
         map.put("discovery_port", discoveryPort);
@@ -87,7 +410,7 @@ public final class HiveConfig {
         map.put("bench_port", benchPort);
         map.put("peer_ip", peerIp);
         map.put("enable_udp_discovery", enableUdpDiscovery);
-        map.put("mic_backend", micBackend);
+        map.put("mic_backend", micBackend.wireValue());
         map.put("auto_attach_mic", autoAttachMic);
         map.put("keep_mac_awake", keepMacAwake);
         map.put("mic_match_keywords", new ArrayList<>(micMatchKeywords));
@@ -96,11 +419,9 @@ public final class HiveConfig {
         map.put("moonlight_app_name", moonlightAppName);
         map.put("moonlight_fps", moonlightFps);
         map.put("moonlight_bitrate_kbps", moonlightBitrateKbps);
-        map.put("moonlight_display_mode", moonlightDisplayMode);
+        map.put("moonlight_display_mode", moonlightDisplayMode.wireValue());
         map.put("moonlight_audio_on_mac", moonlightAudioOnMac);
-        map.put("mac_screen_edge", macScreenEdge);
-        map.put("deskflow_crypto", deskflowCrypto);
-        map.put("deskflow_ssh_tunnel", deskflowSshTunnel);
+        map.put("mac_screen_edge", macScreenEdge.wireValue());
         map.put("mac_ssh_user", macSshUser);
         map.put("win_ssh_user", winSshUser);
         map.put("mac_repo_dir", macRepoDir);
@@ -112,17 +433,13 @@ public final class HiveConfig {
     }
 
     public Path save(Path path) throws IOException {
-        Security.validatePairToken(pairToken);
-        nodeName = Security.sanitizeNodeName(nodeName);
+        return save(path, false);
+    }
+
+    public Path save(Path path, boolean allowLoopbackPeer) throws IOException {
+        validate(allowLoopbackPeer);
         Path target = path != null ? path : defaultConfigPath();
-        Path parent = target.getParent();
-        if (parent != null) {
-            Files.createDirectories(parent);
-            Security.chmodOwnerOnly(parent, true);
-        }
-        Files.writeString(target, Json.stringifyPretty(toMap()), StandardCharsets.UTF_8);
-        Security.chmodOwnerOnly(target, false);
-        return target;
+        return SecureFiles.writeOwnerOnlyAtomic(target, Json.stringifyPretty(toMap()));
     }
 
     public static HiveConfig load(Path path, boolean createIfMissing) throws IOException {
@@ -131,41 +448,92 @@ public final class HiveConfig {
             String rawText = Files.readString(target, StandardCharsets.UTF_8);
             Map<String, Object> raw = Json.parseObject(rawText);
             HiveConfig cfg = new HiveConfig();
-            if (raw.containsKey("role")) cfg.role = Json.asString(raw.get("role"), cfg.role);
-            if (raw.containsKey("node_name")) cfg.nodeName = Json.asString(raw.get("node_name"), cfg.nodeName);
-            if (raw.containsKey("pair_token")) cfg.pairToken = Json.asString(raw.get("pair_token"), cfg.pairToken);
-            if (raw.containsKey("discovery_port")) cfg.discoveryPort = Json.asInt(raw.get("discovery_port"), cfg.discoveryPort);
-            if (raw.containsKey("rpc_port")) cfg.rpcPort = Json.asInt(raw.get("rpc_port"), cfg.rpcPort);
-            if (raw.containsKey("dashboard_port")) cfg.dashboardPort = Json.asInt(raw.get("dashboard_port"), cfg.dashboardPort);
-            if (raw.containsKey("bench_port")) cfg.benchPort = Json.asInt(raw.get("bench_port"), cfg.benchPort);
-            if (raw.containsKey("peer_ip")) cfg.peerIp = Json.asString(raw.get("peer_ip"), cfg.peerIp);
-            if (raw.containsKey("enable_udp_discovery")) cfg.enableUdpDiscovery = Json.asBoolean(raw.get("enable_udp_discovery"), cfg.enableUdpDiscovery);
-            if (raw.containsKey("mic_backend")) cfg.micBackend = Json.asString(raw.get("mic_backend"), cfg.micBackend);
-            if (raw.containsKey("auto_attach_mic")) cfg.autoAttachMic = Json.asBoolean(raw.get("auto_attach_mic"), cfg.autoAttachMic);
-            if (raw.containsKey("keep_mac_awake")) cfg.keepMacAwake = Json.asBoolean(raw.get("keep_mac_awake"), cfg.keepMacAwake);
-            if (raw.containsKey("mic_match_keywords") && raw.get("mic_match_keywords") != null) {
-                cfg.micMatchKeywords = Json.asStringList(raw.get("mic_match_keywords"));
+            if (raw.containsKey("role") && raw.get("role") != null) {
+                cfg.setRole(NodeRole.fromWire(Json.asString(raw.get("role"), "")));
             }
-            if (raw.containsKey("micbridge_win_device")) cfg.micbridgeWinDevice = Json.asString(raw.get("micbridge_win_device"), cfg.micbridgeWinDevice);
-            if (raw.containsKey("micbridge_mac_device")) cfg.micbridgeMacDevice = Json.asString(raw.get("micbridge_mac_device"), cfg.micbridgeMacDevice);
-            if (raw.containsKey("moonlight_app_name")) cfg.moonlightAppName = Json.asString(raw.get("moonlight_app_name"), cfg.moonlightAppName);
-            if (raw.containsKey("moonlight_fps")) cfg.moonlightFps = Json.asInt(raw.get("moonlight_fps"), cfg.moonlightFps);
-            if (raw.containsKey("moonlight_bitrate_kbps")) cfg.moonlightBitrateKbps = Json.asInt(raw.get("moonlight_bitrate_kbps"), cfg.moonlightBitrateKbps);
-            if (raw.containsKey("moonlight_display_mode")) cfg.moonlightDisplayMode = Json.asString(raw.get("moonlight_display_mode"), cfg.moonlightDisplayMode);
-            if (raw.containsKey("moonlight_audio_on_mac")) cfg.moonlightAudioOnMac = Json.asBoolean(raw.get("moonlight_audio_on_mac"), cfg.moonlightAudioOnMac);
-            if (raw.containsKey("mac_screen_edge")) cfg.macScreenEdge = Json.asString(raw.get("mac_screen_edge"), cfg.macScreenEdge);
-            if (raw.containsKey("deskflow_crypto")) cfg.deskflowCrypto = Json.asBoolean(raw.get("deskflow_crypto"), cfg.deskflowCrypto);
-            if (raw.containsKey("deskflow_ssh_tunnel")) cfg.deskflowSshTunnel = Json.asBoolean(raw.get("deskflow_ssh_tunnel"), cfg.deskflowSshTunnel);
-            if (raw.containsKey("mac_ssh_user")) cfg.macSshUser = Json.asString(raw.get("mac_ssh_user"), cfg.macSshUser);
-            if (raw.containsKey("win_ssh_user")) cfg.winSshUser = Json.asString(raw.get("win_ssh_user"), cfg.winSshUser);
-            if (raw.containsKey("mac_repo_dir")) cfg.macRepoDir = Json.asString(raw.get("mac_repo_dir"), cfg.macRepoDir);
-            if (raw.containsKey("trusted_auto_boot")) cfg.trustedAutoBoot = Json.asBoolean(raw.get("trusted_auto_boot"), cfg.trustedAutoBoot);
-            if (raw.containsKey("trusted_auto_connect_mic")) cfg.trustedAutoConnectMic = Json.asBoolean(raw.get("trusted_auto_connect_mic"), cfg.trustedAutoConnectMic);
-            if (raw.containsKey("trusted_auto_connect_kvm")) cfg.trustedAutoConnectKvm = Json.asBoolean(raw.get("trusted_auto_connect_kvm"), cfg.trustedAutoConnectKvm);
-            if (raw.containsKey("clipboard_auto_sync")) cfg.clipboardAutoSync = Json.asBoolean(raw.get("clipboard_auto_sync"), cfg.clipboardAutoSync);
+            if (raw.containsKey("node_name") && raw.get("node_name") != null) {
+                cfg.setNodeName(Json.asString(raw.get("node_name"), cfg.nodeName));
+            }
+            if (raw.containsKey("pair_token") && raw.get("pair_token") != null) {
+                cfg.setPairToken(Json.asString(raw.get("pair_token"), ""));
+            }
+            if (raw.containsKey("discovery_port") && raw.get("discovery_port") != null) {
+                cfg.setDiscoveryPort(Json.asInt(raw.get("discovery_port"), cfg.discoveryPort));
+            }
+            if (raw.containsKey("rpc_port") && raw.get("rpc_port") != null) {
+                cfg.setRpcPort(Json.asInt(raw.get("rpc_port"), cfg.rpcPort));
+            }
+            if (raw.containsKey("dashboard_port") && raw.get("dashboard_port") != null) {
+                cfg.setDashboardPort(Json.asInt(raw.get("dashboard_port"), cfg.dashboardPort));
+            }
+            if (raw.containsKey("bench_port") && raw.get("bench_port") != null) {
+                cfg.setBenchPort(Json.asInt(raw.get("bench_port"), cfg.benchPort));
+            }
+            if (raw.containsKey("peer_ip") && raw.get("peer_ip") != null) {
+                cfg.setPeerIp(Json.asString(raw.get("peer_ip"), ""));
+            }
+            if (raw.containsKey("enable_udp_discovery") && raw.get("enable_udp_discovery") != null) {
+                cfg.setEnableUdpDiscovery(Json.asBoolean(raw.get("enable_udp_discovery"), cfg.enableUdpDiscovery));
+            }
+            if (raw.containsKey("mic_backend") && raw.get("mic_backend") != null) {
+                cfg.setMicBackend(MicBackend.fromWire(Json.asString(raw.get("mic_backend"), "")));
+            }
+            if (raw.containsKey("auto_attach_mic") && raw.get("auto_attach_mic") != null) {
+                cfg.setAutoAttachMic(Json.asBoolean(raw.get("auto_attach_mic"), cfg.autoAttachMic));
+            }
+            if (raw.containsKey("keep_mac_awake") && raw.get("keep_mac_awake") != null) {
+                cfg.setKeepMacAwake(Json.asBoolean(raw.get("keep_mac_awake"), cfg.keepMacAwake));
+            }
+            if (raw.containsKey("mic_match_keywords") && raw.get("mic_match_keywords") != null) {
+                cfg.setMicMatchKeywords(Json.asStringList(raw.get("mic_match_keywords")));
+            }
+            if (raw.containsKey("micbridge_win_device") && raw.get("micbridge_win_device") != null) {
+                cfg.setMicbridgeWinDevice(Json.asString(raw.get("micbridge_win_device"), ""));
+            }
+            if (raw.containsKey("micbridge_mac_device") && raw.get("micbridge_mac_device") != null) {
+                cfg.setMicbridgeMacDevice(Json.asString(raw.get("micbridge_mac_device"), ""));
+            }
+            if (raw.containsKey("moonlight_app_name") && raw.get("moonlight_app_name") != null) {
+                cfg.setMoonlightAppName(Json.asString(raw.get("moonlight_app_name"), ""));
+            }
+            if (raw.containsKey("moonlight_fps") && raw.get("moonlight_fps") != null) {
+                cfg.setMoonlightFps(Json.asInt(raw.get("moonlight_fps"), cfg.moonlightFps));
+            }
+            if (raw.containsKey("moonlight_bitrate_kbps") && raw.get("moonlight_bitrate_kbps") != null) {
+                cfg.setMoonlightBitrateKbps(Json.asInt(raw.get("moonlight_bitrate_kbps"), cfg.moonlightBitrateKbps));
+            }
+            if (raw.containsKey("moonlight_display_mode") && raw.get("moonlight_display_mode") != null) {
+                cfg.setMoonlightDisplayMode(DisplayMode.fromWire(Json.asString(raw.get("moonlight_display_mode"), "")));
+            }
+            if (raw.containsKey("moonlight_audio_on_mac") && raw.get("moonlight_audio_on_mac") != null) {
+                cfg.setMoonlightAudioOnMac(Json.asBoolean(raw.get("moonlight_audio_on_mac"), cfg.moonlightAudioOnMac));
+            }
+            if (raw.containsKey("mac_screen_edge") && raw.get("mac_screen_edge") != null) {
+                cfg.setMacScreenEdge(ScreenEdge.fromWire(Json.asString(raw.get("mac_screen_edge"), "")));
+            }
+            if (raw.containsKey("mac_ssh_user") && raw.get("mac_ssh_user") != null) {
+                cfg.setMacSshUser(Json.asString(raw.get("mac_ssh_user"), ""));
+            }
+            if (raw.containsKey("win_ssh_user") && raw.get("win_ssh_user") != null) {
+                cfg.setWinSshUser(Json.asString(raw.get("win_ssh_user"), ""));
+            }
+            if (raw.containsKey("mac_repo_dir") && raw.get("mac_repo_dir") != null) {
+                cfg.setMacRepoDir(Json.asString(raw.get("mac_repo_dir"), ""));
+            }
+            if (raw.containsKey("trusted_auto_boot") && raw.get("trusted_auto_boot") != null) {
+                cfg.setTrustedAutoBoot(Json.asBoolean(raw.get("trusted_auto_boot"), cfg.trustedAutoBoot));
+            }
+            if (raw.containsKey("trusted_auto_connect_mic") && raw.get("trusted_auto_connect_mic") != null) {
+                cfg.setTrustedAutoConnectMic(Json.asBoolean(raw.get("trusted_auto_connect_mic"), cfg.trustedAutoConnectMic));
+            }
+            if (raw.containsKey("trusted_auto_connect_kvm") && raw.get("trusted_auto_connect_kvm") != null) {
+                cfg.setTrustedAutoConnectKvm(Json.asBoolean(raw.get("trusted_auto_connect_kvm"), cfg.trustedAutoConnectKvm));
+            }
+            if (raw.containsKey("clipboard_auto_sync") && raw.get("clipboard_auto_sync") != null) {
+                cfg.setClipboardAutoSync(Json.asBoolean(raw.get("clipboard_auto_sync"), cfg.clipboardAutoSync));
+            }
 
-            cfg.nodeName = Security.sanitizeNodeName(cfg.nodeName);
-            Security.validatePairToken(cfg.pairToken);
+            cfg.validate();
             return cfg;
         }
         HiveConfig cfg = new HiveConfig();

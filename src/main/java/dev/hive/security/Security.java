@@ -1,11 +1,9 @@
 package dev.hive.security;
 
-import java.io.IOException;
 import java.net.Inet4Address;
 import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
-import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
@@ -142,11 +140,6 @@ public final class Security {
             }
         }
         return addr.getHostAddress();
-    }
-
-    /** Temporary compatibility bridge removed during core refactor. */
-    public static String validateIpAddress(String value, boolean allowEmpty, boolean lanOnly) {
-        return validateIpAddress(value, allowEmpty, lanOnly, true);
     }
 
     public static String validateLanPeerIp(String value, boolean allowEmpty) {
@@ -448,34 +441,6 @@ public final class Security {
             }
         }
         return sb.toString().trim();
-    }
-
-    /** Temporary bridge retained until callers migrate to atomic {@link FileInbox#writeUnique}. */
-    public static Path safeInboxPath(Path inboxDir, String rawFilename) throws IOException {
-        String baseName = FileInbox.sanitizeFilename(rawFilename);
-        Path safeDir = SecureFiles.ensureOwnerOnlyDirectory(inboxDir);
-        Path resolvedInbox = safeDir.toRealPath();
-        int dotIdx = baseName.lastIndexOf('.');
-        String stem = dotIdx > 0 ? baseName.substring(0, dotIdx) : baseName;
-        String suffix = dotIdx > 0 ? baseName.substring(dotIdx) : "";
-        Path candidate = resolvedInbox.resolve(baseName);
-        int counter = 1;
-        while (java.nio.file.Files.exists(candidate, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-            candidate = resolvedInbox.resolve(stem + "_" + counter + suffix);
-            counter++;
-            if (counter > 1000) {
-                throw new IllegalStateException("Too many duplicate filenames in inbox");
-            }
-        }
-        return candidate.toAbsolutePath().normalize();
-    }
-
-    public static void chmodOwnerOnly(Path path, boolean isDir) {
-        SecureFiles.setOwnerOnlyPermissions(path, isDir);
-    }
-
-    public static Path prepareBoundedLog(Path logDir, String name, long maxBytes) throws IOException {
-        return SecureFiles.prepareBoundedLog(logDir, name, maxBytes);
     }
 
     public static String sha256Hex(byte[] data) {

@@ -1,6 +1,7 @@
 package dev.hive;
 
 import dev.hive.config.HiveConfig;
+import dev.hive.config.NodeRole;
 import dev.hive.dashboard.DashboardServer;
 import dev.hive.drivers.Drivers;
 import dev.hive.host.HiveHost;
@@ -8,8 +9,10 @@ import dev.hive.launcher.Launcher;
 import dev.hive.protocol.LanBenchmarkResult;
 import dev.hive.protocol.Protocol;
 import dev.hive.satellite.HiveSatellite;
+import dev.hive.security.SecureFiles;
 import dev.hive.security.Security;
 import dev.hive.util.Json;
+import dev.hive.util.ProcessUtil;
 import java.io.BufferedReader;
 import java.io.Console;
 import java.io.IOException;
@@ -20,13 +23,22 @@ import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
-/** CLI entrypoint (`java -jar target/hive.jar <app|pair|host|satellite|bench>`). */
+/** Thin CLI router (`java -jar target/hive.jar <app|pair|host|satellite|bench>`) with manifest-driven VERSION. */
 public final class HiveMain {
-    public static final String VERSION = "1.0.0";
+    public static final String VERSION = readManifestVersion();
 
     private HiveMain() {}
+
+    static String readManifestVersion() {
+        Package pkg = HiveMain.class.getPackage();
+        String impl = pkg != null ? pkg.getImplementationVersion() : null;
+        return (impl != null && !impl.isBlank()) ? impl : "2.0.0-dev";
+    }
 
     public static void main(String[] args) {
         int code;
@@ -75,57 +87,63 @@ public final class HiveMain {
     }
 
     private static int cmdPair(String[] args) throws IOException {
-        String role = null;
+        String roleArg = null;
         String configArg = null;
         for (int i = 1; i < args.length; i++) {
             switch (args[i]) {
-                case "--role" -> role = requireArgValue(args, ++i, "--role");
+                case "--role" -> roleArg = requireArgValue(args, ++i, "--role");
                 case "--config" -> configArg = requireArgValue(args, ++i, "--config");
                 default -> throw new IllegalArgumentException("Unknown option for pair: " + args[i]);
             }
         }
-        if (!"host".equals(role) && !"satellite".equals(role)) {
+        if (roleArg == null) {
             throw new IllegalArgumentException("pair requires --role host or --role satellite");
         }
+        NodeRole role = NodeRole.fromWire(roleArg);
 
         Path cfgPath = configArg != null ? Path.of(configArg) : HiveConfig.defaultConfigPath();
-        HiveConfig cfg = HiveConfig.load(cfgPath, true);
-        cfg.role = role;
+        boolean existedBefore = Files.exists(cfgPath);
+        HiveConfig cfg = HiveConfig.load(cfgPath, false);
+        cfg.setRole(role);
 
         BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
-        if ("satellite".equals(role)) {
-            String hostIp = promptLine(reader, "Windows Host LAN IP [" + cfg.peerIp + "]: ");
+        if (role == NodeRole.SATELLITE) {
+            String hostIp = promptLine(reader, "Windows Host LAN IP [" + cfg.getPeerIp() + "]: ");
             if (hostIp.isEmpty()) {
-                hostIp = cfg.peerIp;
+                hostIp = cfg.getPeerIp();
             }
             if (!hostIp.isEmpty()) {
-                cfg.peerIp = Security.validateIpAddress(hostIp, false, true);
+                cfg.setPeerIp(Security.validateLanPeerIp(hostIp, false));
             }
             String token = promptSecret(reader, "Paste pair_token from Windows ~/.hive/config.json (hidden): ");
             if (!token.isEmpty()) {
-                cfg.pairToken = Security.validatePairToken(token);
+                cfg.setPairToken(Security.validatePairToken(token));
+            } else if (!existedBefore) {
+                throw new IllegalArgumentException(
+                    "Satellite pairing requires pasting pair_token from Windows ~/.hive/config.json"
+                );
             }
         } else {
             String peerIp = promptLine(
                 reader,
-                "macOS Satellite LAN IP (optional, blank for auto) [" + cfg.peerIp + "]: "
+                "macOS Satellite LAN IP (optional, blank for auto) [" + cfg.getPeerIp() + "]: "
             );
             if (peerIp.isEmpty()) {
-                peerIp = cfg.peerIp;
+                peerIp = cfg.getPeerIp();
             }
-            cfg.peerIp = Security.validateIpAddress(peerIp, true, true);
+            cfg.setPeerIp(Security.validateLanPeerIp(peerIp, true));
             String sshUser = promptLine(
                 reader,
-                "macOS SSH username for encrypted KVM & auto-boot [" + cfg.macSshUser + "]: "
+                "macOS SSH username for encrypted KVM & auto-boot [" + cfg.getMacSshUser() + "]: "
             );
             if (sshUser.isEmpty()) {
-                sshUser = cfg.macSshUser;
+                sshUser = cfg.getMacSshUser();
             }
-            cfg.macSshUser = Security.validateSshUser(sshUser, true);
+            cfg.setMacSshUser(Security.validateSshUser(sshUser, true));
         }
 
         Path saved = cfg.save(cfgPath);
-        System.out.println("Saved paired configuration to " + saved + " (owner-only permissions on POSIX).");
+        System.out.println("Saved paired configuration to " + saved + " (owner-only permissions).");
         return 0;
     }
 
@@ -141,13 +159,14 @@ public final class HiveMain {
         Path cfgPath = configArg != null ? Path.of(configArg) : HiveConfig.defaultConfigPath();
         HiveConfig cfg = HiveConfig.load(cfgPath, true);
 
-        if (Security.isMac() || "satellite".equals(cfg.role)) {
-            long uid = getPosixUid();
+        if (Security.isMac() || cfg.getRole() == NodeRole.SATELLITE) {
+            OptionalLong uidOpt = getPosixUid();
             Path plist = Path.of(System.getProperty("user.home"), "Library", "LaunchAgents", "com.hive.satellite.plist");
-            if (Files.exists(plist)) {
+            if (uidOpt.isPresent() && Files.exists(plist)) {
+                long uid = uidOpt.getAsLong();
                 try {
-                    Drivers.runCommandCapture(List.of("launchctl", "bootstrap", "gui/" + uid, plist.toString()), null, 5);
-                    Drivers.runCommandCapture(List.of("launchctl", "kickstart", "gui/" + uid + "/com.hive.satellite"), null, 5);
+                    ProcessUtil.runCommandCapture(List.of("launchctl", "bootstrap", "gui/" + uid, plist.toString()), null, 5);
+                    ProcessUtil.runCommandCapture(List.of("launchctl", "kickstart", "gui/" + uid + "/com.hive.satellite"), null, 5);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
@@ -159,17 +178,17 @@ public final class HiveMain {
             }
 
             boolean connected = false;
-            if (cfg.peerIp != null && !cfg.peerIp.isEmpty()) {
+            if (!cfg.getPeerIp().isEmpty()) {
+                String safeIp = Security.validateLanPeerIp(cfg.getPeerIp(), false);
                 Map<String, Object> helloParams = new LinkedHashMap<>();
-                helloParams.put("node_name", cfg.nodeName);
-                helloParams.put("rpc_port", cfg.rpcPort);
-                helloParams.put("bench_port", cfg.benchPort);
+                helloParams.put("node_name", cfg.getNodeName());
+                helloParams.put("rpc_port", cfg.getRpcPort());
+                helloParams.put("bench_port", cfg.getBenchPort());
                 try {
-                    String safeIp = Security.validateIpAddress(cfg.peerIp, false, true);
                     Map<String, Object> resp = Protocol.rpcCall(
                         safeIp,
-                        cfg.rpcPort,
-                        cfg.pairToken,
+                        cfg.getRpcPort(),
+                        cfg.getPairToken(),
                         "hello",
                         helloParams,
                         2.5,
@@ -177,14 +196,14 @@ public final class HiveMain {
                     );
                     connected = Json.asBoolean(resp.get("ok"), false);
                 } catch (IOException | RuntimeException e) {
-                    if (cfg.winSshUser != null && !cfg.winSshUser.isEmpty()) {
+                    if (!cfg.getWinSshUser().isEmpty()) {
                         try {
-                            Launcher.remoteBootWindowsHost(cfg.peerIp, cfg.winSshUser);
-                            Thread.sleep(2500);
+                            Launcher.remoteBootWindowsHost(safeIp, cfg.getWinSshUser());
+                            Thread.sleep(2500L);
                             Map<String, Object> resp = Protocol.rpcCall(
-                                cfg.peerIp,
-                                cfg.rpcPort,
-                                cfg.pairToken,
+                                safeIp,
+                                cfg.getRpcPort(),
+                                cfg.getPairToken(),
                                 "hello",
                                 helloParams,
                                 2.5,
@@ -192,6 +211,7 @@ public final class HiveMain {
                             );
                             connected = Json.asBoolean(resp.get("ok"), false);
                         } catch (IOException | RuntimeException ignored) {
+                            // Windows host did not wake within window
                         } catch (InterruptedException ie) {
                             Thread.currentThread().interrupt();
                         }
@@ -212,7 +232,7 @@ public final class HiveMain {
             Launcher.spawnDetachedHostDaemon(cfgPath);
             for (int i = 0; i < 30; i++) {
                 try {
-                    Thread.sleep(250);
+                    Thread.sleep(250L);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     break;
@@ -222,17 +242,17 @@ public final class HiveMain {
                     break;
                 }
             }
-        } else if (cfg.trustedAutoBoot && cfg.peerIp != null && !cfg.peerIp.isEmpty()
-            && cfg.macSshUser != null && !cfg.macSshUser.isEmpty()) {
+        } else if (cfg.isTrustedAutoBoot() && !cfg.getPeerIp().isEmpty() && !cfg.getMacSshUser().isEmpty()) {
             try {
                 Launcher.triggerLocalHostApi(runtime, "/api/peer/boot", null);
             } catch (IOException | RuntimeException ignored) {
+                // Best-effort peer wake on re-attach
             }
         }
 
         if (runtime == null) {
             System.err.println("Hive host daemon did not start within timeout.");
-            Path logFile = cfgPath.getParent().resolve("logs").resolve("host-daemon.log");
+            Path logFile = SecureFiles.resolveParentDir(cfgPath).resolve("logs").resolve("host-daemon.log");
             if (Files.isRegularFile(logFile)) {
                 try {
                     List<String> lines = Files.readAllLines(logFile, StandardCharsets.UTF_8);
@@ -243,17 +263,70 @@ public final class HiveMain {
                             break;
                         }
                     }
-                    System.err.println("Check log: " + logFile + (lastNonEmpty.isEmpty() ? "" : " (" + lastNonEmpty + ")"));
+                    System.err.println(
+                        "Check log: " + logFile + (lastNonEmpty.isEmpty() ? "" : " (" + lastNonEmpty + ")")
+                    );
                 } catch (IOException ignored) {
+                    // Best-effort diagnostic output
                 }
             }
             return 1;
         }
 
-        String authUrl = "http://127.0.0.1:" + Json.asInt(runtime.get("port"), cfg.dashboardPort)
+        String authUrl = "http://127.0.0.1:" + Json.asInt(runtime.get("port"), cfg.getDashboardPort())
             + "/?auth=" + Json.asString(runtime.get("session_token"), "");
         Launcher.openDesktopAppWindow(authUrl);
         return 0;
+    }
+
+    /** Applies runtime-only CLI overrides to a copy of host config without persisting to disk. */
+    static HiveConfig applyHostCliOverrides(
+        HiveConfig base,
+        String peerArg,
+        String tokenArg,
+        Integer dashPortArg,
+        boolean noBroadcast
+    ) {
+        HiveConfig runtimeCfg = base.copy();
+        runtimeCfg.setRole(NodeRole.HOST);
+        if (peerArg != null) {
+            runtimeCfg.setPeerIp(Security.validateLanPeerIp(peerArg, false));
+        }
+        String tok = resolveTokenArg(tokenArg);
+        if (tok != null) {
+            runtimeCfg.setPairToken(tok);
+        }
+        if (dashPortArg != null) {
+            runtimeCfg.setDashboardPort(Security.validateTcpPort(dashPortArg));
+        }
+        if (noBroadcast) {
+            runtimeCfg.setEnableUdpDiscovery(false);
+        }
+        runtimeCfg.validate();
+        return runtimeCfg;
+    }
+
+    /** Applies runtime-only CLI overrides to a copy of satellite config without persisting to disk. */
+    static HiveConfig applySatelliteCliOverrides(
+        HiveConfig base,
+        String hostArg,
+        String tokenArg,
+        boolean noBroadcast
+    ) {
+        HiveConfig runtimeCfg = base.copy();
+        runtimeCfg.setRole(NodeRole.SATELLITE);
+        String tok = resolveTokenArg(tokenArg);
+        if (tok != null) {
+            runtimeCfg.setPairToken(tok);
+        }
+        if (hostArg != null) {
+            runtimeCfg.setPeerIp(Security.validateLanPeerIp(hostArg, false));
+        }
+        if (noBroadcast) {
+            runtimeCfg.setEnableUdpDiscovery(false);
+        }
+        runtimeCfg.validate();
+        return runtimeCfg;
     }
 
     private static int cmdHost(String[] args) throws IOException {
@@ -277,38 +350,52 @@ public final class HiveMain {
         }
 
         Path cfgPath = configArg != null ? Path.of(configArg) : HiveConfig.defaultConfigPath();
-        HiveConfig cfg = HiveConfig.load(cfgPath, true);
-        cfg.role = "host";
-        if (peerArg != null) {
-            cfg.peerIp = Security.validateIpAddress(peerArg, false, true);
-        }
-        String tok = resolveTokenArg(tokenArg);
-        if (tok != null) {
-            cfg.pairToken = tok;
-        }
-        if (dashPortArg != null) {
-            cfg.dashboardPort = Security.validateTcpPort(dashPortArg);
-        }
-        if (noBroadcast) {
-            cfg.enableUdpDiscovery = false;
-        }
-        cfg.save(cfgPath);
+        HiveConfig loaded = HiveConfig.load(cfgPath, true);
+        HiveConfig cfg = applyHostCliOverrides(loaded, peerArg, tokenArg, dashPortArg, noBroadcast);
 
         HiveHost host = new HiveHost(cfg, cfgPath);
         host.start();
-        DashboardServer dash = new DashboardServer(host, cfg.dashboardPort);
+        DashboardServer dash = new DashboardServer(host, cfg.getDashboardPort());
         int port = dash.start();
-        Launcher.writeRuntimeState(cfgPath, "host", port, dash.sessionToken, dash.csrfToken);
+        Launcher.writeRuntimeState(cfgPath, NodeRole.HOST.wireValue(), port, dash.sessionToken, dash.csrfToken);
 
         CountDownLatch stopLatch = new CountDownLatch(1);
+        CountDownLatch cleanupDone = new CountDownLatch(1);
+        AtomicBoolean cleanedUp = new AtomicBoolean(false);
+        Runnable cleanup = () -> {
+            if (cleanedUp.compareAndSet(false, true)) {
+                try {
+                    Launcher.clearRuntimeState(cfgPath);
+                } finally {
+                    try {
+                        dash.stop();
+                    } finally {
+                        host.stop();
+                        cleanupDone.countDown();
+                    }
+                }
+            }
+        };
+
         host.setShutdownCallback(stopLatch::countDown);
-        Runtime.getRuntime().addShutdownHook(new Thread(stopLatch::countDown, "hive-host-sig"));
+        Thread hook = new Thread(() -> {
+            stopLatch.countDown();
+            try {
+                if (!cleanupDone.await(5L, TimeUnit.SECONDS)) {
+                    cleanup.run();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                cleanup.run();
+            }
+        }, "hive-host-sig");
+        Runtime.getRuntime().addShutdownHook(hook);
 
         String authUrl = dash.getAuthUrl();
         if (!noBrowser) {
             System.out.println("=".repeat(68));
             System.out.println("Hive Windows Primary Host running on " + Protocol.getPrimaryLanIp());
-            System.out.println("Desktop App URL (authenticated — do not share):\n  " + authUrl);
+            System.out.println("Desktop App URL (single-use — do not share):\n  " + authUrl);
             System.out.println("Config: " + cfgPath);
             System.out.println("=".repeat(68));
             Launcher.openDesktopAppWindow(authUrl);
@@ -319,9 +406,8 @@ public final class HiveMain {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } finally {
-            Launcher.clearRuntimeState(cfgPath);
-            dash.stop();
-            host.stop();
+            cleanup.run();
+            removeShutdownHookQuietly(hook);
         }
         return 0;
     }
@@ -343,31 +429,45 @@ public final class HiveMain {
         }
 
         Path cfgPath = configArg != null ? Path.of(configArg) : HiveConfig.defaultConfigPath();
-        HiveConfig cfg = HiveConfig.load(cfgPath, true);
-        cfg.role = "satellite";
-        String tok = resolveTokenArg(tokenArg);
-        if (tok != null) {
-            cfg.pairToken = tok;
-        }
-        if (hostArg != null) {
-            cfg.peerIp = Security.validateIpAddress(hostArg, false, true);
-        }
-        if (noBroadcast) {
-            cfg.enableUdpDiscovery = false;
-        }
-        cfg.save(cfgPath);
+        HiveConfig loaded = HiveConfig.load(cfgPath, true);
+        HiveConfig cfg = applySatelliteCliOverrides(loaded, hostArg, tokenArg, noBroadcast);
 
         HiveSatellite sat = new HiveSatellite(cfg);
         sat.start();
 
         CountDownLatch stopLatch = new CountDownLatch(1);
-        Runtime.getRuntime().addShutdownHook(new Thread(stopLatch::countDown, "hive-sat-sig"));
+        CountDownLatch cleanupDone = new CountDownLatch(1);
+        AtomicBoolean cleanedUp = new AtomicBoolean(false);
+        Runnable cleanup = () -> {
+            if (cleanedUp.compareAndSet(false, true)) {
+                try {
+                    sat.stop();
+                } finally {
+                    cleanupDone.countDown();
+                }
+            }
+        };
+
+        Thread hook = new Thread(() -> {
+            stopLatch.countDown();
+            try {
+                if (!cleanupDone.await(5L, TimeUnit.SECONDS)) {
+                    cleanup.run();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                cleanup.run();
+            }
+        }, "hive-sat-sig");
+        Runtime.getRuntime().addShutdownHook(hook);
+
         try {
             stopLatch.await();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } finally {
-            sat.stop();
+            cleanup.run();
+            removeShutdownHookQuietly(hook);
         }
         return 0;
     }
@@ -406,10 +506,10 @@ public final class HiveMain {
         String token = resolveTokenArg(tokenArg);
         if (token == null) {
             HiveConfig cfg = HiveConfig.load(cfgPath, false);
-            token = cfg.pairToken;
+            token = cfg.getPairToken();
         }
         LanBenchmarkResult res = Protocol.runLanBenchmark(
-            Security.validateIpAddress(target, false, true),
+            Security.validateLanPeerIp(target, false),
             Security.validateTcpPort(port),
             Security.validatePairToken(token),
             pings,
@@ -418,6 +518,14 @@ public final class HiveMain {
         );
         System.out.println(Json.stringifyPretty(res.toMap()));
         return 0;
+    }
+
+    private static void removeShutdownHookQuietly(Thread hook) {
+        try {
+            Runtime.getRuntime().removeShutdownHook(hook);
+        } catch (IllegalStateException ignored) {
+            // Shutdown already in progress
+        }
     }
 
     private static String resolveTokenArg(String cliToken) {
@@ -447,21 +555,30 @@ public final class HiveMain {
             );
         new ProcessBuilder(cmd)
             .directory(repoRoot.toFile())
-            .redirectInput(Launcher.nullInputRedirect())
+            .redirectInput(ProcessUtil.nullInputRedirect())
             .redirectOutput(ProcessBuilder.Redirect.DISCARD)
             .redirectError(ProcessBuilder.Redirect.DISCARD)
             .start();
     }
 
-    private static long getPosixUid() {
-        try {
-            Drivers.CommandResult res = Drivers.runCommandCapture(List.of("id", "-u"), null, 2);
-            if (res.exitCode() == 0) {
-                return Long.parseLong(res.stdout().trim());
-            }
-        } catch (IOException | InterruptedException | NumberFormatException ignored) {
+    static OptionalLong getPosixUid() {
+        if (Security.isWindows()) {
+            return OptionalLong.empty();
         }
-        return 0L;
+        try {
+            ProcessUtil.CommandResult res = ProcessUtil.runCommandCapture(List.of("id", "-u"), null, 2);
+            if (res.exitCode() == 0) {
+                long uid = Long.parseLong(res.stdout().trim());
+                if (uid > 0L) {
+                    return OptionalLong.of(uid);
+                }
+            }
+        } catch (IOException | InterruptedException | NumberFormatException e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        return OptionalLong.empty();
     }
 
     private static String promptLine(BufferedReader reader, String prompt) throws IOException {

@@ -1,0 +1,185 @@
+package dev.hive.host;
+
+import dev.hive.config.HiveConfig;
+import dev.hive.config.WorkspaceMode;
+import dev.hive.drivers.Drivers;
+import dev.hive.drivers.UsbIpDevice;
+import dev.hive.protocol.Protocol;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.function.Supplier;
+
+/**
+ * Lock-free status assembly service with cached local tool/service probes.
+ * Ensures slow subprocess probes (usbip.exe, sc query) never block {@link HiveHost} state locks.
+ */
+public final class HostStatusService {
+    @FunctionalInterface
+    public interface UsbDeviceLister {
+        List<UsbIpDevice> list() throws IOException;
+    }
+
+    private static final long SERVICE_CACHE_TTL_NANOS = 15_000_000_000L;
+
+    private final Supplier<String> usbipFinder;
+    private final Supplier<String> micbridgeFinder;
+    private final Supplier<String> deskflowFinder;
+    private final Supplier<Map<String, Object>> apolloProbe;
+    private final UsbDeviceLister usbLister;
+
+    private final Object probeLock = new Object();
+    private long apolloExpiresAtNanos;
+    private Map<String, Object> cachedApollo = Map.of("installed", false, "running", false, "service_name", "");
+
+    public HostStatusService(UsbDeviceLister usbLister) {
+        this(
+            Drivers::findUsbipExe,
+            Drivers::findMicbridgeExe,
+            Drivers::findDeskflowCore,
+            () -> Drivers.checkWindowsService(List.of("Apollo", "ApolloService", "SunshineService")),
+            usbLister
+        );
+    }
+
+    public HostStatusService(
+        Supplier<String> usbipFinder,
+        Supplier<String> micbridgeFinder,
+        Supplier<String> deskflowFinder,
+        Supplier<Map<String, Object>> apolloProbe,
+        UsbDeviceLister usbLister
+    ) {
+        this.usbipFinder = Objects.requireNonNull(usbipFinder, "usbipFinder");
+        this.micbridgeFinder = Objects.requireNonNull(micbridgeFinder, "micbridgeFinder");
+        this.deskflowFinder = Objects.requireNonNull(deskflowFinder, "deskflowFinder");
+        this.apolloProbe = Objects.requireNonNull(apolloProbe, "apolloProbe");
+        this.usbLister = Objects.requireNonNull(usbLister, "usbLister");
+    }
+
+    /** Assembles the complete `/api/status` snapshot completely off any {@link HiveHost} state lock. */
+    public Map<String, Object> buildStatus(
+        HiveConfig cfg,
+        PeerState.PeerSnapshot peer,
+        WorkspaceMode workspaceMode,
+        boolean micActive,
+        boolean micbridgeRunning,
+        boolean kvmRunning,
+        boolean kvmTunnelRunning,
+        Map<String, Object> lastBenchmark,
+        List<String> recentLogs,
+        boolean revealSensitive
+    ) {
+        boolean hasUsbip = usbipFinder.get() != null;
+        List<Map<String, Object>> usbDevices = new ArrayList<>();
+        if (peer.online() && hasUsbip) {
+            try {
+                for (UsbIpDevice dev : usbLister.list()) {
+                    usbDevices.add(dev.toMap());
+                }
+            } catch (IOException | RuntimeException ignored) {
+                // USB/IP probe failures are non-fatal for status reporting
+            }
+        }
+
+        String hostIp = revealSensitive ? Protocol.getPrimaryLanIp() : "[hidden]";
+        String peerIpRaw = !peer.ip().isEmpty() ? peer.ip() : cfg.getPeerIp();
+        String peerIp = revealSensitive ? peerIpRaw : (!peerIpRaw.isEmpty() ? "[hidden]" : "");
+        String cfgPeerIp = revealSensitive ? cfg.getPeerIp() : "";
+        String cfgSshUser = revealSensitive ? cfg.getMacSshUser() : "";
+        String tokenHint = revealSensitive ? maskToken(cfg.getPairToken()) : "[hidden]";
+
+        Map<String, Object> bench = lastBenchmark != null ? new LinkedHashMap<>(lastBenchmark) : null;
+        if (bench != null && !revealSensitive) {
+            bench.put("target_ip", "[hidden]");
+        }
+
+        Map<String, Object> tools = new LinkedHashMap<>();
+        tools.put("usbip", hasUsbip);
+        tools.put("micbridge", micbridgeFinder.get() != null);
+        tools.put("deskflow", deskflowFinder.get() != null);
+        tools.put("apollo", getCachedApolloService());
+
+        Map<String, Object> hostObj = new LinkedHashMap<>();
+        hostObj.put("node_name", cfg.getNodeName());
+        hostObj.put("ip", hostIp);
+        hostObj.put("pair_token_hint", tokenHint);
+        hostObj.put("tools", tools);
+
+        Map<String, Object> peerObj = new LinkedHashMap<>();
+        peerObj.put("online", peer.online());
+        peerObj.put("node_name", !peer.nodeName().isEmpty() ? peer.nodeName() : "(waiting for macOS...)");
+        peerObj.put("ip", peerIp);
+        peerObj.put("last_seen_ago_s", peer.lastSeenAgoSeconds());
+        peerObj.put("satellite_info", peer.satelliteInfo());
+
+        Map<String, Object> modules = new LinkedHashMap<>();
+        modules.put("workspace_mode", workspaceMode.wireValue());
+        modules.put("mic_active", micActive);
+        modules.put("mic_backend", cfg.getMicBackend().wireValue());
+        modules.put("micbridge_running", micbridgeRunning);
+        modules.put("screen_active", workspaceMode == WorkspaceMode.EXTEND);
+        modules.put("kvm_running", kvmRunning);
+        modules.put("kvm_ssh_tunnel_running", kvmTunnelRunning);
+        modules.put("usb_devices", usbDevices);
+
+        Map<String, Object> cfgObj = new LinkedHashMap<>();
+        cfgObj.put("peer_ip", cfgPeerIp);
+        cfgObj.put("peer_ip_configured", !cfg.getPeerIp().isEmpty());
+        cfgObj.put("mac_ssh_user", cfgSshUser);
+        cfgObj.put("mac_ssh_user_configured", !cfg.getMacSshUser().isEmpty());
+        cfgObj.put("mic_backend", cfg.getMicBackend().wireValue());
+        cfgObj.put("auto_attach_mic", cfg.isAutoAttachMic());
+        cfgObj.put("keep_mac_awake", cfg.isKeepMacAwake());
+        cfgObj.put("micbridge_win_device", cfg.getMicbridgeWinDevice());
+        cfgObj.put("mac_screen_edge", cfg.getMacScreenEdge().wireValue());
+        cfgObj.put("moonlight_app_name", cfg.getMoonlightAppName());
+        cfgObj.put("moonlight_fps", cfg.getMoonlightFps());
+        cfgObj.put("moonlight_audio_on_mac", cfg.isMoonlightAudioOnMac());
+        cfgObj.put("deskflow_ssh_tunnel", true);
+        cfgObj.put("enable_udp_discovery", cfg.isEnableUdpDiscovery());
+        cfgObj.put("clipboard_auto_sync", cfg.isClipboardAutoSync());
+        cfgObj.put("trusted_auto_boot", cfg.isTrustedAutoBoot());
+        cfgObj.put("trusted_auto_connect_mic", cfg.isTrustedAutoConnectMic());
+        cfgObj.put("trusted_auto_connect_kvm", cfg.isTrustedAutoConnectKvm());
+
+        int logFrom = Math.max(0, recentLogs.size() - 30);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("privacy_masked", !revealSensitive);
+        out.put("host", hostObj);
+        out.put("peer", peerObj);
+        out.put("modules", modules);
+        out.put("config", cfgObj);
+        out.put("benchmark", bench);
+        out.put("logs", new ArrayList<>(recentLogs.subList(logFrom, recentLogs.size())));
+        return out;
+    }
+
+    private Map<String, Object> getCachedApolloService() {
+        long now = System.nanoTime();
+        synchronized (probeLock) {
+            if (apolloExpiresAtNanos != 0L && (apolloExpiresAtNanos - now) > 0L) {
+                return new LinkedHashMap<>(cachedApollo);
+            }
+        }
+        Map<String, Object> probed = apolloProbe.get();
+        Map<String, Object> immutable = probed != null
+            ? Collections.unmodifiableMap(new LinkedHashMap<>(probed))
+            : Map.of("installed", false, "running", false);
+        synchronized (probeLock) {
+            cachedApollo = immutable;
+            apolloExpiresAtNanos = System.nanoTime() + SERVICE_CACHE_TTL_NANOS;
+            return new LinkedHashMap<>(cachedApollo);
+        }
+    }
+
+    private static String maskToken(String token) {
+        if (token == null || token.length() <= 8) {
+            return "****";
+        }
+        return token.substring(0, 4) + "..." + token.substring(token.length() - 4);
+    }
+}
