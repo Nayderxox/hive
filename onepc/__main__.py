@@ -6,16 +6,27 @@ import argparse
 import getpass
 import json
 import os
+import platform
 import signal
+import subprocess
 import sys
 import time
-import webbrowser
 from pathlib import Path
 
 from .config import OnePCConfig, default_config_path
 from .dashboard import DashboardServer
 from .host import OnePCHost
-from .protocol import get_primary_lan_ip, run_lan_benchmark
+from .launcher import (
+    clear_runtime_state,
+    mac_notify,
+    open_desktop_app_window,
+    read_live_host_runtime,
+    remote_boot_windows_host,
+    spawn_detached_host_daemon,
+    trigger_local_host_api,
+    write_runtime_state,
+)
+from .protocol import get_primary_lan_ip, rpc_call, run_lan_benchmark
 from .satellite import OnePCSatellite
 from .security import validate_ip_address, validate_pair_token, validate_ssh_user
 
@@ -50,11 +61,95 @@ def cmd_pair(args: argparse.Namespace) -> int:
     else:
         peer_ip = input(f"macOS Satellite LAN IP (optional, blank for auto) [{cfg.peer_ip}]: ").strip() or cfg.peer_ip
         cfg.peer_ip = validate_ip_address(peer_ip, allow_empty=True, lan_only=True)
-        ssh_user = input(f"macOS SSH username for encrypted KVM tunnel [{cfg.mac_ssh_user}]: ").strip() or cfg.mac_ssh_user
+        ssh_user = input(f"macOS SSH username for encrypted KVM & auto-boot [{cfg.mac_ssh_user}]: ").strip() or cfg.mac_ssh_user
         cfg.mac_ssh_user = validate_ssh_user(ssh_user, allow_empty=True)
 
     saved = cfg.save(cfg_path)
     print(f"Saved paired configuration to {saved} (owner-only permissions on POSIX).")
+    return 0
+
+
+def cmd_app(args: argparse.Namespace) -> int:
+    """Clickable single-instance desktop app entrypoint for Windows (host) & macOS (satellite)."""
+    cfg_path = Path(args.config) if args.config else default_config_path()
+    cfg = OnePCConfig.load(cfg_path)
+
+    if platform.system() == "Darwin" or cfg.role == "satellite":
+        # macOS clickable app: ensure LaunchAgent/satellite + Longcable are running, handshake Windows
+        uid = os.getuid() if hasattr(os, "getuid") else 0
+        plist = Path.home() / "Library" / "LaunchAgents" / "com.onepc.satellite.plist"
+        if plist.exists():
+            subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist)], capture_output=True)
+            subprocess.run(["launchctl", "kickstart", f"gui/{uid}/com.onepc.satellite"], capture_output=True)
+        else:
+            subprocess.Popen(
+                [sys.executable, "-m", "onepc", "satellite", "--config", str(cfg_path)],
+                cwd=str(Path(__file__).resolve().parent.parent),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        if Path("/Applications/Longcable.app").exists():
+            subprocess.Popen(["open", "-g", "/Applications/Longcable.app"])
+
+        connected = False
+        if cfg.peer_ip:
+            try:
+                resp = rpc_call(
+                    validate_ip_address(cfg.peer_ip, lan_only=True),
+                    cfg.rpc_port,
+                    cfg.pair_token,
+                    "hello",
+                    {"node_name": cfg.node_name, "rpc_port": cfg.rpc_port, "bench_port": cfg.bench_port},
+                    timeout=2.5,
+                )
+                connected = bool(resp.get("ok"))
+            except (OSError, PermissionError, ValueError, TimeoutError):
+                if cfg.win_ssh_user:
+                    try:
+                        remote_boot_windows_host(cfg.peer_ip, cfg.win_ssh_user)
+                        time.sleep(2.5)
+                        resp = rpc_call(
+                            cfg.peer_ip,
+                            cfg.rpc_port,
+                            cfg.pair_token,
+                            "hello",
+                            {"node_name": cfg.node_name, "rpc_port": cfg.rpc_port, "bench_port": cfg.bench_port},
+                            timeout=2.5,
+                        )
+                        connected = bool(resp.get("ok"))
+                    except (OSError, RuntimeError, PermissionError, ValueError, TimeoutError):
+                        pass
+
+        if connected:
+            mac_notify("OnePC Connected", "Paired with Windows host — Mic & KVM auto-connecting.")
+        else:
+            mac_notify("OnePC Ready", "Satellite & Longcable started — waiting for Windows host.")
+        return 0
+
+    # Windows clickable desktop app: attach to existing background daemon or spawn it detached
+    runtime = read_live_host_runtime(cfg_path)
+    if runtime is None:
+        spawn_detached_host_daemon(cfg_path)
+        for _ in range(30):
+            time.sleep(0.25)
+            runtime = read_live_host_runtime(cfg_path)
+            if runtime is not None:
+                break
+    else:
+        # Daemon already running — kick paired peer boot if offline
+        if cfg.trusted_auto_boot and cfg.peer_ip and cfg.mac_ssh_user:
+            try:
+                trigger_local_host_api(runtime, "/api/peer/boot")
+            except (OSError, ValueError):
+                pass
+
+    if runtime is None:
+        print("OnePC host daemon did not start within timeout.", file=sys.stderr)
+        return 1
+
+    auth_url = f"http://127.0.0.1:{runtime['port']}/?auth={runtime['session_token']}"
+    open_desktop_app_window(auth_url)
     return 0
 
 
@@ -76,35 +171,39 @@ def cmd_host(args: argparse.Namespace) -> int:
     host = OnePCHost(cfg, cfg_path)
     host.start()
     dash = DashboardServer(host, cfg.dashboard_port)
-    dash.start()
-
-    auth_url = dash.auth_url
-    print("=" * 68)
-    print(f"OnePC Windows Primary Host running on {get_primary_lan_ip()}")
-    print(f"Dashboard (authenticated one-time URL — do not share):")
-    print(f"  {auth_url}")
-    print(f"Config    : {cfg_path}")
-    print("First-time macOS pairing (no secrets in shell history):")
-    print("  python3 onepc.py pair --role satellite")
-    print("  python3 onepc.py satellite")
-    print("=" * 68)
-
-    if not args.no_browser:
-        webbrowser.open(auth_url)
+    port = dash.start()
+    write_runtime_state(
+        cfg_path,
+        role="host",
+        port=port,
+        session_token=dash.session_token,
+        csrf_token=dash.csrf_token,
+    )
 
     stop = False
 
-    def _sig(_signum: int, _frame: object) -> None:
+    def _request_stop(*_args: object) -> None:
         nonlocal stop
         stop = True
 
-    signal.signal(signal.SIGINT, _sig)
-    signal.signal(signal.SIGTERM, _sig)
+    host._shutdown_callback = _request_stop
+    signal.signal(signal.SIGINT, _request_stop)
+    signal.signal(signal.SIGTERM, _request_stop)
+
+    auth_url = dash.auth_url
+    if not args.no_browser:
+        print("=" * 68)
+        print(f"OnePC Windows Primary Host running on {get_primary_lan_ip()}")
+        print(f"Desktop App URL (authenticated — do not share):\n  {auth_url}")
+        print(f"Config: {cfg_path}")
+        print("=" * 68)
+        open_desktop_app_window(auth_url)
 
     try:
         while not stop:
             time.sleep(0.5)
     finally:
+        clear_runtime_state(cfg_path)
         dash.stop()
         host.stop()
     return 0
@@ -167,17 +266,21 @@ def main() -> int:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    p_app = sub.add_parser("app", help="Open OnePC as a standalone desktop app and auto-handshake paired peer")
+    p_app.add_argument("--config", help="Path to config.json")
+    p_app.set_defaults(func=cmd_app)
+
     p_pair = sub.add_parser("pair", help="Interactive pairing wizard (hidden token input via getpass)")
     p_pair.add_argument("--role", choices=["host", "satellite"], required=True, help="Machine role")
     p_pair.add_argument("--config", help="Path to config.json")
     p_pair.set_defaults(func=cmd_pair)
 
-    p_host = sub.add_parser("host", help="Run Windows primary host + local web dashboard")
+    p_host = sub.add_parser("host", help="Run Windows primary host daemon + desktop UI")
     p_host.add_argument("--config", help="Path to config.json")
     p_host.add_argument("--peer", help="Optional macOS LAN IP override")
     p_host.add_argument("--token", help="Override pair token (prefer `onepc pair` or ONEPC_PAIR_TOKEN)")
     p_host.add_argument("--dashboard-port", type=int, help="Dashboard port (default 47822)")
-    p_host.add_argument("--no-browser", action="store_true", help="Do not open browser automatically")
+    p_host.add_argument("--no-browser", action="store_true", help="Run headless in background without opening window")
     p_host.add_argument("--no-broadcast", action="store_true", help="Disable UDP discovery broadcast")
     p_host.set_defaults(func=cmd_host)
 

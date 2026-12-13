@@ -67,6 +67,13 @@ class OnePCConfig:
     deskflow_crypto: bool = True  # Enforced if SSH tunnel is disabled (fail-closed)
     deskflow_ssh_tunnel: bool = True  # Reverse SSH tunnel: encrypts KVM & binds Deskflow to 127.0.0.1 only
     mac_ssh_user: str = ""  # Set locally in ~/.onepc/config.json (never hardcoded in repo)
+    win_ssh_user: str = ""  # Optional: enables macOS -> Windows SSH remote boot if OpenSSH Server is enabled
+    mac_repo_dir: str = ""  # Optional: override remote macOS OnePC path for SSH auto-boot
+
+    # Paired-trusted auto-boot & auto-connect on authenticated handshake
+    trusted_auto_boot: bool = True  # Clicking OnePC on Windows boots paired Mac satellite via SSH
+    trusted_auto_connect_mic: bool = True  # Auto-attach Longcable Mic after authenticated handshake
+    trusted_auto_connect_kvm: bool = False  # Opt-in: auto-start SSH-tunneled KVM after authenticated handshake
 
     # Built-in internal bridges
     clipboard_auto_sync: bool = False  # Off by default so copied passwords aren't mirrored unintentionally

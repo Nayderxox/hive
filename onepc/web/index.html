@@ -23,7 +23,9 @@
       <span class="pill" id="battPill">Battery: --</span>
       <span class="pill" id="awakePill">Awake Guard: off</span>
       <span class="pill" id="peerPill">macOS: offline</span>
+      <button class="sec" id="btnBootPeer">Wake &amp; Connect Mac</button>
       <button class="sec" id="btnRefresh">Refresh</button>
+      <button class="danger" id="btnQuitDaemon" title="Stop the background OnePC daemon cleanly">Quit Daemon</button>
     </div>
   </div>
   <div id="toast"></div>
@@ -108,6 +110,18 @@
         <button class="sec" id="btnSetIp">Set IP</button>
       </div>
       <div class="kv" id="benchOut">Click Run LAN Benchmark once macOS satellite is online.</div>
+      <label class="chk">
+        <input type="checkbox" id="trustedAutoBoot">
+        Paired-trusted auto-boot: opening OnePC wakes &amp; starts paired Mac automatically
+      </label>
+      <label class="chk">
+        <input type="checkbox" id="trustedAutoMic">
+        Auto-connect Mac mic on authenticated handshake
+      </label>
+      <label class="chk">
+        <input type="checkbox" id="trustedAutoKvm">
+        Auto-start SSH-tunneled Mouse &amp; Keyboard KVM on authenticated handshake
+      </label>
       <div class="kv" id="pairHint"></div>
     </div>
   </div>

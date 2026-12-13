@@ -87,8 +87,8 @@ install_deskflow_dmg() {
 
 echo "==> [OnePC macOS] Mode: $MODE"
 
-echo "==> Installing Python package & vetted cryptography dependency..."
-python3 -m pip install --user --quiet -e "$REPO_ROOT"
+echo "==> Ensuring vetted cryptography dependency is installed..."
+python3 -m pip install --user --quiet "cryptography>=42.0"
 
 if [ "$MODE" = "full" ] || [ "$MODE" = "no-sudo-only" ]; then
   if command -v brew >/dev/null 2>&1; then

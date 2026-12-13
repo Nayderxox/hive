@@ -167,6 +167,9 @@ function render(s) {
   document.getElementById("keepAwake").checked = Boolean(s.config.keep_mac_awake);
   document.getElementById("audioOnMac").checked = Boolean(s.config.moonlight_audio_on_mac);
   document.getElementById("clipAuto").checked = Boolean(s.config.clipboard_auto_sync);
+  document.getElementById("trustedAutoBoot").checked = Boolean(s.config.trusted_auto_boot);
+  document.getElementById("trustedAutoMic").checked = Boolean(s.config.trusted_auto_connect_mic);
+  document.getElementById("trustedAutoKvm").checked = Boolean(s.config.trusted_auto_connect_kvm);
   document.getElementById("peerIp").placeholder = s.config.peer_ip_configured ? "macOS LAN IP (saved)" : "macOS LAN IP (auto)";
   document.getElementById("sshUser").placeholder = s.config.mac_ssh_user_configured ? "macOS SSH user (saved)" : "macOS SSH user (for KVM tunnel)";
   if (!isPrivate()) {
@@ -213,7 +216,15 @@ async function refresh() {
 }
 
 document.getElementById("privacyMode").addEventListener("change", syncInputMasking);
+document.getElementById("btnBootPeer").addEventListener("click", () => post("/api/peer/boot"));
+document.getElementById("btnQuitDaemon").addEventListener("click", async () => {
+  await post("/api/daemon/shutdown");
+  toast("OnePC daemon stopped. You can close this window.");
+});
 document.getElementById("btnRefresh").addEventListener("click", refresh);
+document.getElementById("trustedAutoBoot").addEventListener("change", (e) => saveCfg({ trusted_auto_boot: e.target.checked }));
+document.getElementById("trustedAutoMic").addEventListener("change", (e) => saveCfg({ trusted_auto_connect_mic: e.target.checked }));
+document.getElementById("trustedAutoKvm").addEventListener("change", (e) => saveCfg({ trusted_auto_connect_kvm: e.target.checked }));
 document.getElementById("micBackend").addEventListener("change", (e) => saveCfg({ mic_backend: e.target.value }));
 document.getElementById("btnMicConnect").addEventListener("click", () => post("/api/mic/connect"));
 document.getElementById("btnMicReconnect").addEventListener("click", () => post("/api/mic/reconnect"));

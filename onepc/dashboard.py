@@ -272,6 +272,13 @@ class DashboardServer:
                         )
                     elif route == "/api/bench":
                         self._send_json(host_ref.run_benchmark())
+                    elif route == "/api/peer/boot":
+                        self._send_json(host_ref.boot_paired_peer())
+                    elif route == "/api/daemon/shutdown":
+                        self._send_json({"stopping": True})
+                        cb = host_ref._shutdown_callback
+                        if callable(cb):
+                            threading.Thread(target=cb, daemon=True).start()
                     elif route == "/api/config":
                         self._send_json(host_ref.update_config(body))
                     else:

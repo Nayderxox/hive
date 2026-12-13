@@ -16,6 +16,7 @@ from pathlib import Path
 
 from onepc.config import OnePCConfig
 from onepc.dashboard import SESSION_COOKIE_NAME, DashboardServer
+from onepc.launcher import clear_runtime_state, read_live_host_runtime, write_runtime_state
 from onepc.drivers import (
     generate_deskflow_client_settings,
     generate_deskflow_conf,
@@ -422,6 +423,22 @@ class OnePCTests(unittest.TestCase):
                 saved = Path(drop["saved_to"])
                 self.assertTrue(saved.exists())
                 saved.unlink(missing_ok=True)
+
+                # 11. Single-instance runtime state lifecycle (live port check + clean removal)
+                cfg_file = Path(tmp) / "host.json"
+                write_runtime_state(
+                    cfg_file,
+                    role="host",
+                    port=dash_port,
+                    session_token=dash.session_token,
+                    csrf_token=dash.csrf_token,
+                )
+                rt = read_live_host_runtime(cfg_file)
+                self.assertIsNotNone(rt)
+                assert rt is not None
+                self.assertEqual(rt["port"], dash_port)
+                clear_runtime_state(cfg_file)
+                self.assertIsNone(read_live_host_runtime(cfg_file))
             finally:
                 dash.stop()
                 sat.stop()

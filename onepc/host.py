@@ -24,6 +24,7 @@ from .drivers import (
     parse_usbip_ports,
     pick_mic_device,
 )
+from .launcher import remote_boot_mac_satellite
 from .protocol import (
     BenchServer,
     DiscoveryBeacon,
@@ -113,6 +114,8 @@ class OnePCHost:
         self._last_benchmark: dict[str, Any] | None = None
         self._last_win_clip: str = ""
         self._last_mac_clip: str = ""
+        self._trusted_connected_once: bool = False
+        self._shutdown_callback: Any = None
         self._logs: list[str] = []
 
         self._beacon: DiscoveryBeacon | None = None
@@ -151,6 +154,50 @@ class OnePCHost:
 
         threading.Thread(target=self._supervisor_loop, daemon=True, name="onepc-supervisor").start()
         self.log(f"Host started (ONEPC_V3 ChaCha20-Poly1305 RPC:{self.config.rpc_port})")
+        if self.config.trusted_auto_boot and self.config.peer_ip and self.config.mac_ssh_user:
+            threading.Thread(target=self._auto_boot_peer_async, daemon=True, name="onepc-autoboot").start()
+
+    def _auto_boot_peer_async(self) -> None:
+        self._poll_satellite_info()
+        if not self.peer.online:
+            try:
+                self.boot_paired_peer()
+            except (OSError, RuntimeError, ValueError) as exc:
+                self.log(f"Auto-boot notice: {exc}")
+
+    def boot_paired_peer(self) -> dict[str, Any]:
+        """Boot/wake the paired macOS satellite over hardened SSH and wait briefly for handshake."""
+        target_ip = self._target_peer_ip()
+        if not self.config.mac_ssh_user.strip():
+            raise RuntimeError("Set your macOS SSH username first to enable trusted remote boot.")
+        res = remote_boot_mac_satellite(target_ip, self.config.mac_ssh_user, self.config.mac_repo_dir)
+        self.log("Triggered paired macOS satellite boot via SSH")
+        for _ in range(10):
+            self._poll_satellite_info()
+            if self.peer.online:
+                self._run_trusted_auto_connect()
+                break
+            time.sleep(0.5)
+        return {**res, "peer_online": self.peer.online}
+
+    def _run_trusted_auto_connect(self) -> None:
+        """Automatically connect Mic and/or KVM after an authenticated ONEPC_V3 handshake."""
+        with self._lock:
+            if self._trusted_connected_once or not self.peer.online:
+                return
+            self._trusted_connected_once = True
+
+        if self.config.trusted_auto_connect_mic and not self._mic_active:
+            try:
+                self.connect_mic()
+            except (OSError, RuntimeError, ValueError, PermissionError) as exc:
+                self.log(f"Trusted auto-connect mic notice: {exc}")
+
+        if self.config.trusted_auto_connect_kvm and self._workspace_mode != "kvm":
+            try:
+                self.set_workspace_mode("kvm")
+            except (OSError, RuntimeError, ValueError, PermissionError) as exc:
+                self.log(f"Trusted auto-connect KVM notice: {exc}")
 
     def stop(self) -> None:
         self._stop.set()
@@ -184,6 +231,7 @@ class OnePCHost:
         if is_new:
             self.log(f"Authenticated satellite '{self.peer.node_name}' discovered")
             self._poll_satellite_info()
+            threading.Thread(target=self._run_trusted_auto_connect, daemon=True).start()
 
     def _handle_rpc(self, method: str, params: dict[str, Any], peer_ip: str) -> dict[str, Any]:
         if method == "hello":
@@ -193,6 +241,7 @@ class OnePCHost:
                 fallback="MacBook",
             )
             with self._lock:
+                was_offline = not self.peer.online
                 self.peer.ip = safe_ip
                 self.peer.node_name = safe_name
                 self.peer.rpc_port = int(params.get("rpc_port") or self.config.rpc_port)
@@ -200,6 +249,9 @@ class OnePCHost:
                 self.peer.last_seen = time.time()
                 if "info" in params and isinstance(params["info"], dict):
                     self.peer.satellite_info = params["info"]
+            if was_offline:
+                self.log(f"Authenticated handshake from '{safe_name}'")
+                threading.Thread(target=self._run_trusted_auto_connect, daemon=True).start()
             return {"role": "host", "node_name": self.config.node_name}
         if method == "status":
             return self.get_status()
@@ -253,7 +305,13 @@ class OnePCHost:
     def _supervisor_loop(self) -> None:
         while not self._stop.is_set():
             if self.peer.ip or self.config.peer_ip:
+                was_online = self.peer.online
                 self._poll_satellite_info()
+                if not was_online and self.peer.online:
+                    self._trusted_connected_once = False
+                    self._run_trusted_auto_connect()
+                elif not self.peer.online:
+                    self._trusted_connected_once = False
                 if self.config.auto_attach_mic and self._mic_active and self.config.mic_backend == "longcable":
                     try:
                         self._ensure_longcable_mic_attached()
@@ -722,6 +780,9 @@ class OnePCHost:
                 "deskflow_ssh_tunnel",
                 "clipboard_auto_sync",
                 "enable_udp_discovery",
+                "trusted_auto_boot",
+                "trusted_auto_connect_mic",
+                "trusted_auto_connect_kvm",
             ):
                 if bool_field in updates:
                     setattr(self.config, bool_field, bool(updates[bool_field]))
@@ -796,6 +857,9 @@ class OnePCHost:
                     "moonlight_audio_on_mac": self.config.moonlight_audio_on_mac,
                     "deskflow_ssh_tunnel": self.config.deskflow_ssh_tunnel,
                     "clipboard_auto_sync": self.config.clipboard_auto_sync,
+                    "trusted_auto_boot": self.config.trusted_auto_boot,
+                    "trusted_auto_connect_mic": self.config.trusted_auto_connect_mic,
+                    "trusted_auto_connect_kvm": self.config.trusted_auto_connect_kvm,
                 },
                 "benchmark": bench,
                 "logs": list(self._logs[-30:]),

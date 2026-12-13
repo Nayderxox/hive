@@ -75,28 +75,29 @@ py -3 onepc.py bench <MAC_LAN_IP> --pings 15 --mb 16
 ## Quick Start
 
 ### 1. Windows 11 (Primary Host)
-Run PowerShell as Administrator to verify SHA-256 digests and install `usbip-win2`, `Apollo`, portable `Deskflow`, and the `onepc` package:
+Run PowerShell as Administrator once to verify SHA-256 digests and install `usbip-win2`, `Apollo`, portable `Deskflow`, and the `onepc` package:
 ```powershell
 git clone https://github.com/Nayderxox/onepc.git
 cd onepc
 .\scripts\setup_windows.ps1 -Full -ConfigureFirewall
 ```
-Pair and start (normal PowerShell):
+Then pair and install the clickable **OnePC** Desktop/Start Menu app + silent login auto-start (no Admin required):
 ```powershell
 py -3 onepc.py pair --role host
-py -3 onepc.py host
+.\scripts\install_windows_app.ps1
 ```
-OnePC prints a one-time authenticated loopback URL (`http://127.0.0.1:47822/?auth=<token>`) and opens your browser directly to it.
+Click **`OnePC`** on your Desktop or Start Menu — it launches as a standalone desktop app window (no browser tabs/URL bar), auto-boots the paired MacBook over SSH if needed, and auto-connects your mic/KVM once the `ONEPC_V3` handshake succeeds. Closing the window leaves the background daemon running cleanly.
 
 ### 2. macOS (Satellite)
 ```bash
 git clone https://github.com/Nayderxox/onepc.git
 cd onepc
-chmod +x scripts/setup_macos.sh
+chmod +x scripts/setup_macos.sh scripts/install_macos_app.sh
 ./scripts/setup_macos.sh --full
 python3 onepc.py pair --role satellite   # hidden token input via getpass()
-python3 onepc.py satellite
+./scripts/install_macos_app.sh           # installs /Applications/OnePC.app + Aqua LaunchAgent
 ```
+Open **OnePC** from Spotlight or `/Applications/OnePC.app` anytime (or let the LaunchAgent auto-start on login) — it starts the satellite + Longcable and handshakes automatically with Windows.
 
 ### 3. One-Time macOS Permissions
 1. **Microphone (`Longcable`):** Open **Longcable** in the menu bar → toggle ON **"Share the Mac's microphone"** → click **Allow** on Microphone & Local Network → click **Connect Mic** on Windows (`Microphone (Longcable Mic)` appears in Windows Device Manager & Discord).
@@ -118,12 +119,15 @@ onepc/
 │   ├── protocol.py       # ONEPC_V3 (ChaCha20-Poly1305 + HKDF-SHA256), anti-reflection/Slowloris, auth bench
 │   ├── drivers.py        # Multi-line usbip-win2 parser & validated Deskflow v1.27+ INI generators
 │   ├── host.py           # Windows primary supervisor, SSH KVM tunnel, mode switcher, server-side privacy
+│   ├── launcher.py       # Single-instance desktop app launcher, trusted SSH remote-boot, macOS notifications
 │   ├── satellite.py      # macOS satellite daemon, caffeinate awake guard, SSRF-locked handlers
 │   ├── dashboard.py      # Loopback HTTP server (session auth cookie, strict CSP, CSRF, Host allowlist)
 │   └── web/              # Static frontend (index.html, styles.css, app.js — zero inline JS/XSS)
 ├── scripts/
-│   ├── setup_windows.ps1 # Pinned SHA-256 + Authenticode publisher verified Windows setup
-│   └── setup_macos.sh    # Pinned SHA-256 + Apple codesign Team ID verified macOS setup
+│   ├── setup_windows.ps1       # Pinned SHA-256 + Authenticode publisher verified Windows setup
+│   ├── setup_macos.sh          # Pinned SHA-256 + Apple codesign Team ID verified macOS setup
+│   ├── install_windows_app.ps1 # Clickable Desktop/Start Menu app shortcuts + silent login auto-start
+│   └── install_macos_app.sh    # Clickable /Applications/OnePC.app bundle + Aqua LaunchAgent auto-start
 ├── tests/
 │   └── test_onepc.py     # Functional + adversarial security regression suite
 ├── .github/workflows/ci.yml
