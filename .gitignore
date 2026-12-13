@@ -9,6 +9,7 @@ installers/
 
 # Maven / Java build artifacts
 target/
+out/
 *.class
 *.jar
 *.war
@@ -16,6 +17,13 @@ target/
 .classpath
 .project
 .settings/
+
+# IDE directories & files
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
 
 # Runtime secrets, configs, and logs (never commit)
 .hive/

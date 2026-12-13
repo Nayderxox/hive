@@ -173,8 +173,9 @@ public final class HiveMain {
             } else {
                 spawnDetachedSatellite(cfgPath);
             }
-            if (Files.exists(Path.of("/Applications/Longcable.app"))) {
-                new ProcessBuilder("open", "-g", "/Applications/Longcable.app").start();
+            Path longcableApp = Drivers.findLongcableAppBundle();
+            if (longcableApp != null) {
+                new ProcessBuilder("open", "-g", longcableApp.toString()).start();
             }
 
             boolean connected = false;

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "refactor/**"]
   pull_request:
     branches: [main]
 
@@ -17,13 +17,33 @@ jobs:
         os: [windows-latest, ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-java@3a4f6e1af504cf6a31855fa899c6aa5355ba6c12 # v4.7.0
         with:
           distribution: temurin
           java-version: "21"
           cache: maven
-      - name: Build, package JAR, and run JUnit 5 security & functional suite
-        run: mvn -B verify
-      - name: Smoke-test CLI entrypoint
-        run: java -jar target/hive.jar --help
+      - name: Build, static analysis (Checkstyle, SpotBugs, JaCoCo), package JAR, and run JUnit 5 suites
+        run: mvn -B clean verify
+      - name: Smoke-test CLI entrypoint (--version & --help)
+        run: |
+          java -jar target/hive.jar --version
+          java -jar target/hive.jar --help
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: ShellCheck bash launchers & macOS scripts
+        run: shellcheck hive scripts/setup_macos.sh scripts/install_macos_app.sh
+      - name: JavaScript syntax check (web dashboard)
+        run: node --check src/main/resources/web/app.js
+      - name: PSScriptAnalyzer on Windows PowerShell scripts
+        shell: pwsh
+        run: |
+          Install-Module -Name PSScriptAnalyzer -Force -Scope CurrentUser
+          $results = Invoke-ScriptAnalyzer -Path scripts -IncludeDefaultRules -ExcludeRule PSAvoidUsingWriteHost -Severity Warning,Error
+          if ($results) {
+            $results | Format-Table -AutoSize
+            exit 1
+          }

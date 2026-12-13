@@ -8,7 +8,6 @@ import dev.hive.security.SecureFiles;
 import dev.hive.security.Security;
 import dev.hive.util.ProcessUtil;
 import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -119,11 +118,9 @@ public final class SatelliteMediaController {
         lock.lock();
         try {
             if (backend == MicBackend.LONGCABLE) {
-                if (Security.isMac()) {
-                    Path appPath = Path.of("/Applications/Longcable.app");
-                    if (Files.exists(appPath)) {
-                        processStarter.start(List.of("open", "-g", appPath.toString()), null);
-                    }
+                Path appPath = Drivers.findLongcableAppBundle();
+                if (appPath != null) {
+                    processStarter.start(List.of("open", "-g", appPath.toString()), null);
                 }
                 Map<String, Object> out = new LinkedHashMap<>();
                 out.put("backend", MicBackend.LONGCABLE.wireValue());

@@ -103,7 +103,7 @@ class HiveCryptoTest {
         );
 
         byte[] tamperMac = sealed.clone();
-        tamperMac[HiveCrypto.HEADER_CORE_LEN + 2] ^= 0x80;
+        tamperMac[HiveCrypto.HEADER_CORE_LEN + 2] ^= (byte) 0x80;
         assertThrows(
             ProtocolAuthException.class,
             () -> HiveCrypto.openMessage(tamperMac, keys, HiveCrypto.DIR_REQ, null, new ReplayCache(), "rpc")

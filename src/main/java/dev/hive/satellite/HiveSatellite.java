@@ -86,6 +86,15 @@ public final class HiveSatellite implements AutoCloseable {
         }
     }
 
+    public String getHostName() {
+        endpointLock.lock();
+        try {
+            return hostName;
+        } finally {
+            endpointLock.unlock();
+        }
+    }
+
     public int getHostRpcPort() {
         endpointLock.lock();
         try {
