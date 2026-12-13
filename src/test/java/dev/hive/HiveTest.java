@@ -324,7 +324,7 @@ public class HiveTest {
 
         DashboardServer dash = new DashboardServer(host, 0);
         int dashPort = dash.start();
-        String authCookie = DashboardServer.SESSION_COOKIE_NAME + "=" + dash.sessionToken;
+        String authCookie = DashboardServer.SESSION_COOKIE_NAME + "=" + dash.getSessionToken();
         HttpClient http = HttpClient.newBuilder()
             .followRedirects(HttpClient.Redirect.NEVER)
             .connectTimeout(Duration.ofSeconds(5))
@@ -341,7 +341,7 @@ public class HiveTest {
                 HttpRequest.newBuilder()
                     .uri(URI.create("http://127.0.0.1:" + dashPort + "/api/status"))
                     .header("Cookie", authCookie)
-                    .header("X-Hive-CSRF", dash.csrfToken)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
                     .GET()
                     .build(),
                 HttpResponse.BodyHandlers.ofString()
@@ -360,7 +360,7 @@ public class HiveTest {
                     .uri(URI.create("http://127.0.0.1:" + dashPort + "/api/file/send"))
                     .header("Content-Type", "application/json")
                     .header("Cookie", authCookie)
-                    .header("X-Hive-CSRF", dash.csrfToken)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
                     .POST(HttpRequest.BodyPublishers.ofString(dropBody))
                     .build(),
                 HttpResponse.BodyHandlers.ofString()

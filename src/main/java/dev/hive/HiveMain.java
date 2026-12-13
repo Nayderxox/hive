@@ -273,8 +273,7 @@ public final class HiveMain {
             return 1;
         }
 
-        String authUrl = "http://127.0.0.1:" + Json.asInt(runtime.get("port"), cfg.getDashboardPort())
-            + "/?auth=" + Json.asString(runtime.get("session_token"), "");
+        String authUrl = Launcher.requestBootstrapUrl(runtime);
         Launcher.openDesktopAppWindow(authUrl);
         return 0;
     }
@@ -357,7 +356,13 @@ public final class HiveMain {
         host.start();
         DashboardServer dash = new DashboardServer(host, cfg.getDashboardPort());
         int port = dash.start();
-        Launcher.writeRuntimeState(cfgPath, NodeRole.HOST.wireValue(), port, dash.sessionToken, dash.csrfToken);
+        Launcher.writeRuntimeState(
+            cfgPath,
+            NodeRole.HOST.wireValue(),
+            port,
+            dash.getSessionToken(),
+            dash.getCsrfToken()
+        );
 
         CountDownLatch stopLatch = new CountDownLatch(1);
         CountDownLatch cleanupDone = new CountDownLatch(1);
@@ -391,11 +396,11 @@ public final class HiveMain {
         }, "hive-host-sig");
         Runtime.getRuntime().addShutdownHook(hook);
 
-        String authUrl = dash.getAuthUrl();
         if (!noBrowser) {
+            String authUrl = dash.createBootstrapAuthUrl();
             System.out.println("=".repeat(68));
             System.out.println("Hive Windows Primary Host running on " + Protocol.getPrimaryLanIp());
-            System.out.println("Desktop App URL (single-use — do not share):\n  " + authUrl);
+            System.out.println("Desktop App URL (single-use 30s bootstrap — do not share):\n  " + authUrl);
             System.out.println("Config: " + cfgPath);
             System.out.println("=".repeat(68));
             Launcher.openDesktopAppWindow(authUrl);
