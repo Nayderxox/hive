@@ -50,6 +50,7 @@ from onepc.security import (
     validate_node_name,
     validate_pair_token,
     validate_ssh_user,
+    windows_no_window_kwargs,
 )
 
 SAMPLE_USBIP_LIST = """Exportable USB devices
@@ -443,6 +444,15 @@ class OnePCTests(unittest.TestCase):
                 dash.stop()
                 sat.stop()
                 host.stop()
+
+    def test_windows_no_window_kwargs(self) -> None:
+        kwargs = windows_no_window_kwargs()
+        if os.name == "nt":
+            self.assertIn("creationflags", kwargs)
+            self.assertTrue(kwargs["creationflags"] & 0x08000000)
+            self.assertIn("startupinfo", kwargs)
+        else:
+            self.assertEqual(kwargs, {})
 
 
 if __name__ == "__main__":

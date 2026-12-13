@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .security import validate_ip_address, validate_node_name, validate_tcp_port
+from .security import validate_ip_address, validate_node_name, validate_tcp_port, windows_no_window_kwargs
 
 
 @dataclass
@@ -296,6 +296,7 @@ def check_windows_service(names: list[str]) -> dict[str, Any]:
             capture_output=True,
             text=True,
             timeout=3,
+            **windows_no_window_kwargs(),
         )
         if proc.returncode == 0:
             running = "RUNNING" in proc.stdout.upper()
@@ -316,6 +317,7 @@ def list_windows_audio_devices() -> list[str]:
         capture_output=True,
         text=True,
         timeout=5,
+        **windows_no_window_kwargs(),
     )
     if proc.returncode != 0:
         return []

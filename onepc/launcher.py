@@ -15,7 +15,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
-from .security import chmod_owner_only, validate_ip_address, validate_ssh_user
+from .security import chmod_owner_only, validate_ip_address, validate_ssh_user, windows_no_window_kwargs
 
 
 def runtime_state_path(config_path: Path) -> Path:
@@ -209,6 +209,7 @@ def remote_boot_mac_satellite(peer_ip: str, ssh_user: str, mac_repo_dir: str = "
         capture_output=True,
         text=True,
         timeout=8,
+        **windows_no_window_kwargs(),
     )
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout).strip()
@@ -238,6 +239,7 @@ def remote_boot_windows_host(peer_ip: str, win_ssh_user: str) -> dict[str, Any]:
         capture_output=True,
         text=True,
         timeout=8,
+        **windows_no_window_kwargs(),
     )
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or proc.stdout).strip() or "Windows SSH wake failed")

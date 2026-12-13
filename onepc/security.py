@@ -5,7 +5,9 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
+import subprocess
 from pathlib import Path
+from typing import Any
 
 MIN_PAIR_TOKEN_LEN = 16
 MAX_FILE_BYTES = 15 * 1024 * 1024  # 15 MiB decoded file drop cap
@@ -160,3 +162,21 @@ def open_bounded_log(log_dir: Path, name: str, max_bytes: int = 2 * 1024 * 1024)
     fp = open(path, "ab")
     chmod_owner_only(path, is_dir=False)
     return fp
+
+
+def windows_no_window_kwargs() -> dict[str, Any]:
+    """Return subprocess kwargs that prevent flashing console windows under pythonw.exe on Windows."""
+    if os.name != "nt":
+        return {}
+    kwargs: dict[str, Any] = {}
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if no_win:
+        kwargs["creationflags"] = no_win
+    startupinfo_cls = getattr(subprocess, "STARTUPINFO", None)
+    use_show = getattr(subprocess, "STARTF_USESHOWWINDOW", 0)
+    if startupinfo_cls and use_show:
+        si = startupinfo_cls()
+        si.dwFlags |= use_show
+        si.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+        kwargs["startupinfo"] = si
+    return kwargs

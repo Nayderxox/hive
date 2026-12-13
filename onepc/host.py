@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import platform
 import subprocess
 import threading
@@ -44,12 +45,56 @@ from .security import (
     validate_ip_address,
     validate_ssh_user,
     validate_usb_port,
+    windows_no_window_kwargs,
 )
+
+
+def _read_windows_clipboard_native() -> str | None:
+    """Zero-subprocess Win32 Unicode clipboard read (fast and never flashes a console)."""
+    try:
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+        user32.OpenClipboard.restype = ctypes.c_bool
+        user32.IsClipboardFormatAvailable.argtypes = [ctypes.c_uint]
+        user32.IsClipboardFormatAvailable.restype = ctypes.c_bool
+        user32.GetClipboardData.argtypes = [ctypes.c_uint]
+        user32.GetClipboardData.restype = ctypes.c_void_p
+        user32.CloseClipboard.argtypes = []
+        user32.CloseClipboard.restype = ctypes.c_bool
+        kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalUnlock.restype = ctypes.c_bool
+
+        cf_unicodetext = 13
+        if not user32.OpenClipboard(None):
+            return None
+        try:
+            if not user32.IsClipboardFormatAvailable(cf_unicodetext):
+                return ""
+            handle = user32.GetClipboardData(cf_unicodetext)
+            if not handle:
+                return ""
+            ptr = kernel32.GlobalLock(handle)
+            if not ptr:
+                return ""
+            try:
+                return ctypes.wstring_at(ptr)
+            finally:
+                kernel32.GlobalUnlock(handle)
+        finally:
+            user32.CloseClipboard()
+    except (AttributeError, OSError, ValueError):
+        return None
 
 
 def read_windows_clipboard() -> str:
     if platform.system() != "Windows":
         return ""
+    native = _read_windows_clipboard_native()
+    if native is not None:
+        return native
     proc = subprocess.run(
         ["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"],
         capture_output=True,
@@ -57,6 +102,7 @@ def read_windows_clipboard() -> str:
         encoding="utf-8",
         errors="replace",
         timeout=3,
+        **windows_no_window_kwargs(),
     )
     return proc.stdout if proc.returncode == 0 else ""
 
@@ -71,6 +117,7 @@ def write_windows_clipboard(text: str) -> None:
         text=True,
         encoding="utf-8",
         timeout=3,
+        **windows_no_window_kwargs(),
     )
 
 
@@ -334,6 +381,7 @@ class OnePCHost:
             capture_output=True,
             text=True,
             timeout=5,
+            **windows_no_window_kwargs(),
         )
         devices = parse_usbip_list(list_proc.stdout + "\n" + list_proc.stderr)
         port_proc = subprocess.run(
@@ -341,6 +389,7 @@ class OnePCHost:
             capture_output=True,
             text=True,
             timeout=5,
+            **windows_no_window_kwargs(),
         )
         attached = parse_usbip_ports(port_proc.stdout)
         for dev in devices:
@@ -358,6 +407,7 @@ class OnePCHost:
             capture_output=True,
             text=True,
             timeout=8,
+            **windows_no_window_kwargs(),
         )
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout).strip()
@@ -375,6 +425,7 @@ class OnePCHost:
             capture_output=True,
             text=True,
             timeout=5,
+            **windows_no_window_kwargs(),
         )
         if proc.returncode != 0:
             raise RuntimeError((proc.stderr or proc.stdout).strip() or "usbip detach failed")
@@ -413,7 +464,9 @@ class OnePCHost:
             self.disconnect_mic()
             cmd = [exe, "recv", "--device", win_dev]
             with self._open_child_log("micbridge-host") as log_fp:
-                self._micbridge_proc = subprocess.Popen(cmd, stdout=log_fp, stderr=subprocess.STDOUT)
+                self._micbridge_proc = subprocess.Popen(
+                    cmd, stdout=log_fp, stderr=subprocess.STDOUT, **windows_no_window_kwargs()
+                )
             sat_res = self._call_satellite(
                 "mic_start",
                 {
@@ -495,7 +548,13 @@ class OnePCHost:
         if not apollo["installed"]:
             raise RuntimeError("Apollo service not installed on Windows. Run scripts/setup_windows.ps1 -Full.")
         if not apollo["running"] and apollo["service_name"]:
-            subprocess.run(["sc", "start", apollo["service_name"]], capture_output=True, text=True, timeout=5)
+            subprocess.run(
+                ["sc", "start", apollo["service_name"]],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                **windows_no_window_kwargs(),
+            )
         app_name = validate_cli_label(self.config.moonlight_app_name, "moonlight_app_name")
         res = self._call_satellite(
             "screen_start",
@@ -576,7 +635,9 @@ class OnePCHost:
         )
 
         with self._open_child_log("deskflow-server") as log_fp:
-            self._deskflow_proc = subprocess.Popen(cmd, stdout=log_fp, stderr=subprocess.STDOUT)
+            self._deskflow_proc = subprocess.Popen(
+                cmd, stdout=log_fp, stderr=subprocess.STDOUT, **windows_no_window_kwargs()
+            )
         time.sleep(0.7)
 
         if use_ssh:
@@ -599,7 +660,9 @@ class OnePCHost:
                 f"{ssh_user}@{target_ip}",
             ]
             with self._open_child_log("deskflow-tunnel") as tun_log:
-                self._kvm_tunnel_proc = subprocess.Popen(ssh_cmd, stdout=tun_log, stderr=subprocess.STDOUT)
+                self._kvm_tunnel_proc = subprocess.Popen(
+                    ssh_cmd, stdout=tun_log, stderr=subprocess.STDOUT, **windows_no_window_kwargs()
+                )
             time.sleep(1.0)
             if self._kvm_tunnel_proc.poll() is not None:
                 self._stop_kvm_raw()
