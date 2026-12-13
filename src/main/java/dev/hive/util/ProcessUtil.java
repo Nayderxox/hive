@@ -82,9 +82,15 @@ public final class ProcessUtil {
             finished = proc.waitFor(Math.max(1L, timeoutSeconds), TimeUnit.SECONDS);
             if (!finished) {
                 terminateProcess(proc, 1L);
+                closeQuietly(proc.getInputStream());
+                closeQuietly(proc.getErrorStream());
+                closeQuietly(proc.getOutputStream());
             }
         } catch (InterruptedException e) {
             terminateProcess(proc, 1L);
+            closeQuietly(proc.getInputStream());
+            closeQuietly(proc.getErrorStream());
+            closeQuietly(proc.getOutputStream());
             Thread.currentThread().interrupt();
             throw e;
         } finally {
@@ -94,10 +100,18 @@ public final class ProcessUtil {
         }
 
         int code = finished ? proc.exitValue() : -1;
+        String stdoutText;
+        synchronized (outBuf) {
+            stdoutText = outBuf.toString(StandardCharsets.UTF_8);
+        }
+        String stderrText;
+        synchronized (errBuf) {
+            stderrText = errBuf.toString(StandardCharsets.UTF_8);
+        }
         return new CommandResult(
             code,
-            outBuf.toString(StandardCharsets.UTF_8),
-            errBuf.toString(StandardCharsets.UTF_8),
+            stdoutText,
+            stderrText,
             !finished,
             outTrunc.get() || errTrunc.get()
         );
@@ -175,7 +189,9 @@ public final class ProcessUtil {
             while ((n = stream.read(buf)) >= 0) {
                 if (stored < maxBytes) {
                     int toKeep = Math.min(n, maxBytes - stored);
-                    dst.write(buf, 0, toKeep);
+                    synchronized (dst) {
+                        dst.write(buf, 0, toKeep);
+                    }
                     stored += toKeep;
                     if (toKeep < n) {
                         truncated.set(true);
@@ -186,6 +202,16 @@ public final class ProcessUtil {
             }
         } catch (IOException ignored) {
             // Stream closed on process exit
+        }
+    }
+
+    private static void closeQuietly(AutoCloseable closeable) {
+        if (closeable != null) {
+            try {
+                closeable.close();
+            } catch (Exception ignored) {
+                // Best-effort stream close
+            }
         }
     }
 

@@ -2,6 +2,7 @@ package dev.hive.protocol;
 
 import java.io.IOException;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
@@ -56,8 +57,18 @@ final class TcpServerSupport implements AutoCloseable {
         if (serverSocket != null && !serverSocket.isClosed()) {
             return port;
         }
-        ServerSocket ss = new ServerSocket(port, backlog, InetAddress.getByName(bindHost));
+        ServerSocket ss = new ServerSocket();
         ss.setReuseAddress(true);
+        try {
+            ss.bind(new InetSocketAddress(InetAddress.getByName(bindHost), port), backlog);
+        } catch (IOException | RuntimeException e) {
+            try {
+                ss.close();
+            } catch (IOException ignored) {
+                // Best-effort close on bind failure
+            }
+            throw e;
+        }
         ss.setSoTimeout(500);
         this.serverSocket = ss;
         this.port = ss.getLocalPort();

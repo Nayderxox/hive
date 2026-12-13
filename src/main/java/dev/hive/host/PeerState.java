@@ -81,9 +81,12 @@ public final class PeerState {
     }
 
     public void updateConfiguredIp(String configuredIp) {
+        long now = nanoClock.getAsLong();
         synchronized (lock) {
             if (configuredIp != null && !configuredIp.isEmpty()) {
                 this.ip = configuredIp;
+            } else if (!isOnlineLocked(now)) {
+                this.ip = "";
             }
         }
     }

@@ -217,7 +217,7 @@ public final class Protocol {
                 sid,
                 HiveCrypto.MAX_RPC_BODY_BYTES,
                 HiveCrypto.defaultReplayCache(),
-                Math.max(timeoutSeconds, 15.0)
+                Math.max(timeoutSeconds, 0.25)
             );
         }
     }

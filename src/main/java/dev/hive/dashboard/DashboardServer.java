@@ -37,6 +37,10 @@ public final class DashboardServer implements AutoCloseable {
         "default-src 'none'; script-src 'self'; style-src 'self'; "
             + "connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
+    static {
+        configureHttpTimeoutsIfUnset();
+    }
+
     private static final class PayloadTooLargeException extends RuntimeException {
         private static final long serialVersionUID = 1L;
 
@@ -240,6 +244,8 @@ public final class DashboardServer implements AutoCloseable {
             route = "/";
         }
         Map<String, Object> body = readJsonBody(exchange);
+        Map<String, Object> responsePayload;
+        boolean triggerShutdown = false;
         try {
             switch (route) {
                 case "/api/auth/bootstrap" -> {
@@ -248,47 +254,56 @@ public final class DashboardServer implements AutoCloseable {
                     resp.put("nonce", nonce);
                     resp.put("auth_url", "http://127.0.0.1:" + port + "/?auth=" + nonce);
                     resp.put("expires_in_s", bootstrapTokens.getTtlSeconds());
-                    sendJson(exchange, resp, 200);
+                    responsePayload = resp;
                 }
-                case "/api/mic/connect" -> sendJson(exchange, host.connectMic(), 200);
-                case "/api/mic/reconnect" -> sendJson(exchange, host.reconnectMic(), 200);
-                case "/api/mic/disconnect" -> sendJson(exchange, host.disconnectMic(), 200);
-                case "/api/usb/attach" -> sendJson(exchange, host.attachUsbDevice(requireString(body, "busid")), 200);
-                case "/api/usb/detach" -> sendJson(exchange, host.detachUsbPort(requireInt(body, "port")), 200);
-                case "/api/mode" -> sendJson(exchange, host.setWorkspaceMode(requireString(body, "mode")), 200);
-                case "/api/screen/start" -> sendJson(exchange, host.startExtendedScreen(), 200);
-                case "/api/screen/stop" -> sendJson(exchange, host.stopExtendedScreen(), 200);
-                case "/api/kvm/start" -> sendJson(exchange, host.startKvm(), 200);
-                case "/api/kvm/stop" -> sendJson(exchange, host.stopKvm(), 200);
-                case "/api/clipboard/push" -> {
-                    String text = optionalString(body, "text");
-                    sendJson(exchange, host.pushClipboardToMac(text), 200);
-                }
-                case "/api/clipboard/pull" -> sendJson(exchange, host.pullClipboardFromMac(), 200);
-                case "/api/file/send" -> sendJson(
-                    exchange,
-                    host.sendFileToMac(requireString(body, "filename"), requireString(body, "content_b64")),
-                    200
+                case "/api/mic/connect" -> responsePayload = host.connectMic();
+                case "/api/mic/reconnect" -> responsePayload = host.reconnectMic();
+                case "/api/mic/disconnect" -> responsePayload = host.disconnectMic();
+                case "/api/usb/attach" -> responsePayload = host.attachUsbDevice(requireString(body, "busid"));
+                case "/api/usb/detach" -> responsePayload = host.detachUsbPort(requireInt(body, "port"));
+                case "/api/mode" -> responsePayload = host.setWorkspaceMode(requireString(body, "mode"));
+                case "/api/screen/start" -> responsePayload = host.startExtendedScreen();
+                case "/api/screen/stop" -> responsePayload = host.stopExtendedScreen();
+                case "/api/kvm/start" -> responsePayload = host.startKvm();
+                case "/api/kvm/stop" -> responsePayload = host.stopKvm();
+                case "/api/clipboard/push" -> responsePayload = host.pushClipboardToMac(optionalString(body, "text"));
+                case "/api/clipboard/pull" -> responsePayload = host.pullClipboardFromMac();
+                case "/api/file/send" -> responsePayload = host.sendFileToMac(
+                    requireString(body, "filename"),
+                    requireString(body, "content_b64")
                 );
-                case "/api/bench" -> sendJson(exchange, host.runBenchmark(), 200);
-                case "/api/peer/boot" -> sendJson(exchange, host.bootPairedPeer(), 200);
+                case "/api/bench" -> responsePayload = host.runBenchmark();
+                case "/api/peer/boot" -> responsePayload = host.bootPairedPeer();
                 case "/api/daemon/shutdown" -> {
-                    sendJson(exchange, Map.of("stopping", true), 200);
-                    host.triggerShutdown();
+                    responsePayload = Map.of("stopping", true);
+                    triggerShutdown = true;
                 }
-                case "/api/config" -> sendJson(exchange, host.updateConfig(body), 200);
-                default -> sendJson(exchange, Map.of("error", "Not found"), 404);
+                case "/api/config" -> responsePayload = host.updateConfig(body);
+                default -> {
+                    sendJson(exchange, Map.of("error", "Not found"), 404);
+                    return;
+                }
             }
         } catch (IOException exc) {
             sendJson(exchange, Map.of("error", safeMessage(exc, "Peer communication failed")), 502);
+            return;
         } catch (PayloadTooLargeException exc) {
             sendJson(exchange, Map.of("error", safeMessage(exc, "Payload too large")), 413);
+            return;
         } catch (IllegalArgumentException exc) {
             sendJson(exchange, Map.of("error", safeMessage(exc, "Invalid request")), 400);
+            return;
         } catch (IllegalStateException exc) {
             sendJson(exchange, Map.of("error", safeMessage(exc, "Operation conflict")), 409);
+            return;
         } catch (RuntimeException exc) {
             sendJson(exchange, Map.of("error", "Internal server error"), 500);
+            return;
+        }
+
+        sendJson(exchange, responsePayload, 200);
+        if (triggerShutdown) {
+            host.triggerShutdown();
         }
     }
 

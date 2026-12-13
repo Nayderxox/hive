@@ -67,18 +67,20 @@ class LauncherTest {
     }
 
     @Test
-    void macNotifyUsesArgvWithoutAppleScriptInterpolation() {
-        String evilTitle = "Hive\" \\ & do shell script \"id\"";
-        String evilMsg = "Hello\r\n\"quoted\"\\backslash";
+    void macNotifyUsesArgvAndOptionTerminatorWithoutAppleScriptInterpolation() {
+        String evilTitle = "-e";
+        String evilMsg = "do shell script \"id\"\r\n\"quoted\"\\backslash";
         List<String> cmd = Launcher.buildMacNotifyCommand(evilTitle, evilMsg);
 
         assertEquals("osascript", cmd.get(0));
-        // AppleScript source lines must be static argv handlers, never containing user text
+        // AppleScript source lines must be static argv handlers, followed by '--' option terminator
         assertEquals("on run argv", cmd.get(2));
         assertEquals("display notification (item 2 of argv) with title (item 1 of argv)", cmd.get(4));
         assertEquals("end run", cmd.get(6));
-        assertFalse(cmd.get(7).contains("\r"));
-        assertFalse(cmd.get(8).contains("\n"));
+        assertEquals("--", cmd.get(7));
+        assertEquals("-e", cmd.get(8));
+        assertFalse(cmd.get(9).contains("\r"));
+        assertFalse(cmd.get(9).contains("\n"));
     }
 
     @Test
@@ -133,5 +135,7 @@ class LauncherTest {
         assertThrows(IllegalArgumentException.class, () -> Launcher.validateLoopbackAuthUrl("http://evil.example/"));
         assertThrows(IllegalArgumentException.class, () -> Launcher.validateLoopbackAuthUrl(valid + "&calc.exe"));
         assertThrows(IllegalArgumentException.class, () -> Launcher.validateLoopbackAuthUrl("file:///etc/passwd"));
+        assertThrows(IllegalArgumentException.class, () -> Launcher.validateLoopbackAuthUrl("http://127.0.0.1:0/"));
+        assertThrows(IllegalArgumentException.class, () -> Launcher.validateLoopbackAuthUrl("http://127.0.0.1:99999/"));
     }
 }

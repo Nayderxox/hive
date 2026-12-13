@@ -223,7 +223,7 @@ public final class WorkspaceController {
         boolean isCore = "deskflow-core".equals(exeName) || "deskflow-core.exe".equals(exeName);
         List<String> cmd = isCore
             ? List.of(exe, "server", "--new-instance", "-s", settingsPath.toString())
-            : List.of(exe, "-f", "-c", layoutPath.toString());
+            : List.of(exe, "-f", "--address", "127.0.0.1", "-c", layoutPath.toString());
 
         Path logDir = configDir.resolve("logs");
         Path serverLog = SecureFiles.prepareBoundedLog(logDir, "deskflow-server", Security.MAX_LOG_BYTES);
