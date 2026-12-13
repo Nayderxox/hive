@@ -3,18 +3,25 @@ package dev.hive.drivers;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-/** Represents a remote USB/IP device exported by macOS Longcable. */
-public final class UsbIpDevice {
-    public final String busid;
-    public String description;
-    public final String vidPid;
-    public Integer attachedPort;
+/** Immutable representation of a remote USB/IP device exported by macOS Longcable. */
+public record UsbIpDevice(
+    String busid,
+    String description,
+    String vidPid,
+    Integer attachedPort
+) {
+    public UsbIpDevice {
+        busid = busid != null ? busid : "";
+        description = description != null ? description : "";
+        vidPid = vidPid != null ? vidPid : "";
+    }
 
-    public UsbIpDevice(String busid, String description, String vidPid, Integer attachedPort) {
-        this.busid = busid;
-        this.description = description;
-        this.vidPid = vidPid != null ? vidPid : "";
-        this.attachedPort = attachedPort;
+    public UsbIpDevice withAttachedPort(Integer port) {
+        return new UsbIpDevice(busid, description, vidPid, port);
+    }
+
+    public UsbIpDevice withDescription(String newDescription) {
+        return new UsbIpDevice(busid, newDescription, vidPid, attachedPort);
     }
 
     public Map<String, Object> toMap() {

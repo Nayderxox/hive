@@ -2,10 +2,11 @@ package dev.hive.launcher;
 
 import dev.hive.config.HiveConfig;
 import dev.hive.drivers.Drivers;
+import dev.hive.security.SecureFiles;
 import dev.hive.security.Security;
 import dev.hive.util.Json;
+import dev.hive.util.ProcessUtil;
 import java.awt.Desktop;
-import java.io.File;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -23,13 +24,21 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
-/** Standalone desktop app launcher, single-instance runtime state, and trusted remote boot. */
+/**
+ * Standalone desktop app launcher, atomic owner-only single-instance runtime state,
+ * allowlisted SSH remote boot, safe argv macOS notifications, and shell-free browser launch.
+ */
 public final class Launcher {
+    private static final Pattern LOOPBACK_AUTH_URL_RE =
+        Pattern.compile("^http://127\\.0\\.0\\.1:\\d{1,5}/(?:\\?auth=[0-9a-fA-F]{32,128})?$");
+
     private Launcher() {}
 
     public static Path runtimeStatePath(Path configPath) {
-        return configPath.getParent().resolve("runtime.json");
+        Path cfg = configPath != null ? configPath : HiveConfig.defaultConfigPath();
+        return SecureFiles.resolveParentDir(cfg).resolve("runtime.json");
     }
 
     public static Path writeRuntimeState(
@@ -40,22 +49,15 @@ public final class Launcher {
         String csrfToken
     ) throws IOException {
         Path path = runtimeStatePath(configPath);
-        Path parent = path.getParent();
-        if (parent != null) {
-            Files.createDirectories(parent);
-            Security.chmodOwnerOnly(parent, true);
-        }
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("pid", ProcessHandle.current().pid());
         payload.put("role", role);
         payload.put("port", port);
         payload.put("session_token", sessionToken);
         payload.put("csrf_token", csrfToken);
-        payload.put("updated_at", System.currentTimeMillis() / 1000.0);
+        payload.put("updated_at_ms", System.currentTimeMillis());
 
-        Files.writeString(path, Json.stringifyPretty(payload), StandardCharsets.UTF_8);
-        Security.chmodOwnerOnly(path, false);
-        return path;
+        return SecureFiles.writeOwnerOnlyAtomic(path, Json.stringifyPretty(payload));
     }
 
     public static void clearRuntimeState(Path configPath) {
@@ -69,6 +71,7 @@ public final class Launcher {
                 }
             }
         } catch (IOException | RuntimeException ignored) {
+            // Best-effort runtime cleanup
         }
     }
 
@@ -118,7 +121,15 @@ public final class Launcher {
         return Drivers.findExecutable(List.of("chromium", "google-chrome"), List.of());
     }
 
+    public static String validateLoopbackAuthUrl(String authUrl) {
+        if (authUrl == null || !LOOPBACK_AUTH_URL_RE.matcher(authUrl).matches()) {
+            throw new IllegalArgumentException("Refusing invalid or non-loopback dashboard URL");
+        }
+        return authUrl;
+    }
+
     public static String openDesktopAppWindow(String authUrl) {
+        String safeUrl = validateLoopbackAuthUrl(authUrl);
         String browser = findAppModeBrowser();
         if (browser != null) {
             Path profileDir;
@@ -132,49 +143,54 @@ public final class Launcher {
                 profileDir = Path.of(System.getProperty("user.home"), ".hive", "app-profile");
             }
             try {
-                Files.createDirectories(profileDir);
+                SecureFiles.ensureOwnerOnlyDirectory(profileDir);
                 List<String> cmd = List.of(
                     browser,
-                    "--app=" + authUrl,
+                    "--app=" + safeUrl,
                     "--user-data-dir=" + profileDir,
                     "--window-size=1120,780",
                     "--no-first-run",
                     "--no-default-browser-check"
                 );
                 new ProcessBuilder(cmd)
+                    .redirectInput(ProcessUtil.nullInputRedirect())
                     .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                     .redirectError(ProcessBuilder.Redirect.DISCARD)
                     .start();
                 return "standalone-app";
             } catch (IOException ignored) {
+                // Fall back to OS default browser
             }
         }
-        openFallbackBrowser(authUrl);
+        openFallbackBrowser(safeUrl);
         return "browser-fallback";
     }
 
-    private static void openFallbackBrowser(String authUrl) {
+    private static void openFallbackBrowser(String safeUrl) {
         try {
             if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
-                Desktop.getDesktop().browse(URI.create(authUrl));
+                Desktop.getDesktop().browse(URI.create(safeUrl));
                 return;
             }
         } catch (IOException | UnsupportedOperationException ignored) {
+            // Fall back to direct OS binary invocation (never cmd.exe)
         }
         try {
             if (Security.isMac()) {
-                new ProcessBuilder("open", authUrl).start();
+                new ProcessBuilder("open", safeUrl).start();
             } else if (Security.isWindows()) {
-                new ProcessBuilder("cmd", "/c", "start", "", authUrl).start();
+                // Invoke Win32 URL handler directly without cmd.exe shell parsing
+                new ProcessBuilder("rundll32.exe", "url.dll,FileProtocolHandler", safeUrl).start();
             } else {
-                new ProcessBuilder("xdg-open", authUrl).start();
+                new ProcessBuilder("xdg-open", safeUrl).start();
             }
         } catch (IOException ignored) {
+            // Browser launch is best-effort
         }
     }
 
     public static ProcessBuilder.Redirect nullInputRedirect() {
-        return ProcessBuilder.Redirect.from(new File(Security.isWindows() ? "NUL" : "/dev/null"));
+        return ProcessUtil.nullInputRedirect();
     }
 
     public static void spawnDetachedHostDaemon(Path configPath) throws IOException {
@@ -187,7 +203,8 @@ public final class Launcher {
         }
 
         Path codePath = currentCodeLocation();
-        if (codePath != null && Files.isRegularFile(codePath) && codePath.getFileName().toString().endsWith(".jar")) {
+        Path fileName = codePath != null ? codePath.getFileName() : null;
+        if (codePath != null && Files.isRegularFile(codePath) && fileName != null && fileName.toString().endsWith(".jar")) {
             args.add("-jar");
             args.add(codePath.toString());
         } else {
@@ -204,12 +221,12 @@ public final class Launcher {
         }
 
         Path resolvedCfg = configPath != null ? configPath : HiveConfig.defaultConfigPath();
-        Path logDir = resolvedCfg.getParent().resolve("logs");
-        Path logPath = Security.prepareBoundedLog(logDir, "host-daemon", Security.MAX_LOG_BYTES);
+        Path logDir = SecureFiles.resolveParentDir(resolvedCfg).resolve("logs");
+        Path logPath = SecureFiles.prepareBoundedLog(logDir, "host-daemon", Security.MAX_LOG_BYTES);
 
         new ProcessBuilder(args)
             .directory(repoRoot.toFile())
-            .redirectInput(nullInputRedirect())
+            .redirectInput(ProcessUtil.nullInputRedirect())
             .redirectOutput(ProcessBuilder.Redirect.appendTo(logPath.toFile()))
             .redirectErrorStream(true)
             .start();
@@ -239,25 +256,31 @@ public final class Launcher {
                 return Path.of(cs.getLocation().toURI()).toAbsolutePath();
             }
         } catch (URISyntaxException | IllegalArgumentException ignored) {
+            // Fall back to classpath
         }
         return null;
     }
 
-    public static Map<String, Object> remoteBootMacSatellite(String peerIp, String sshUser, String macRepoDir)
-        throws IOException {
-        String safeIp = Security.validateIpAddress(peerIp, false, true);
-        String safeUser = Security.validateSshUser(sshUser, false);
-        String dir = macRepoDir == null ? "" : macRepoDir.trim();
-        for (int i = 0; i < dir.length(); i++) {
-            char ch = dir.charAt(i);
-            if (ch == '\r' || ch == '\n' || ch == ';' || ch == '&' || ch == '|' || ch == '`' || ch == '$' || ch == '\'' || ch == '"') {
-                throw new IllegalArgumentException("Invalid mac_repo_dir path");
-            }
-        }
+    /** Wraps a string in POSIX single quotes so the remote shell performs zero interpolation. */
+    public static String shellSingleQuote(String value) {
+        return "'" + value.replace("'", "'\"'\"'") + "'";
+    }
 
+    /** Builds the validated, single-quoted remote POSIX command used to wake the macOS satellite. */
+    public static String buildRemoteMacBootCommand(String macRepoDir) {
+        String safeDir = Security.validateMacRepoDir(macRepoDir, true);
         String startFallback;
-        if (!dir.isEmpty()) {
-            startFallback = "nohup java -Djava.awt.headless=true -jar \"" + dir + "/target/hive.jar\" satellite >/dev/null 2>&1 </dev/null &";
+        if (!safeDir.isEmpty()) {
+            String quotedJar;
+            if ("~".equals(safeDir)) {
+                quotedJar = "\"$HOME\"'/target/hive.jar'";
+            } else if (safeDir.startsWith("~/")) {
+                quotedJar = "\"$HOME/\"" + shellSingleQuote(safeDir.substring(2) + "/target/hive.jar");
+            } else {
+                quotedJar = shellSingleQuote(safeDir + "/target/hive.jar");
+            }
+            startFallback = "nohup java -Djava.awt.headless=true -jar " + quotedJar
+                + " satellite >/dev/null 2>&1 </dev/null &";
         } else {
             startFallback = "if [ -f \"$HOME/work/hive/target/hive.jar\" ]; then "
                 + "nohup java -Djava.awt.headless=true -jar \"$HOME/work/hive/target/hive.jar\" satellite >/dev/null 2>&1 </dev/null & "
@@ -265,7 +288,7 @@ public final class Launcher {
                 + "nohup hive satellite >/dev/null 2>&1 </dev/null & fi";
         }
 
-        String remoteCmd = "export PATH=\"/opt/homebrew/opt/openjdk@21/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; "
+        return "export PATH=\"/opt/homebrew/opt/openjdk@21/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; "
             + "UID_NUM=\"$(id -u)\"; "
             + "PLIST=\"$HOME/Library/LaunchAgents/com.hive.satellite.plist\"; "
             + "if [ -f \"$PLIST\" ]; then "
@@ -276,9 +299,25 @@ public final class Launcher {
             + "fi; "
             + "if [ -d /Applications/Longcable.app ]; then open -g /Applications/Longcable.app 2>/dev/null || true; fi; "
             + "echo REMOTE_BOOT_OK";
+    }
+
+    public static Map<String, Object> remoteBootMacSatellite(String peerIp, String sshUser, String macRepoDir)
+        throws IOException {
+        return remoteBootMacSatellite(peerIp, sshUser, macRepoDir, ProcessUtil::runCommandCapture);
+    }
+
+    public static Map<String, Object> remoteBootMacSatellite(
+        String peerIp,
+        String sshUser,
+        String macRepoDir,
+        ProcessUtil.ProcessRunner runner
+    ) throws IOException {
+        String safeIp = Security.validateLanPeerIp(peerIp, false);
+        String safeUser = Security.validateSshUser(sshUser, false);
+        String remoteCmd = buildRemoteMacBootCommand(macRepoDir);
 
         try {
-            Drivers.CommandResult proc = Drivers.runCommandCapture(
+            ProcessUtil.CommandResult proc = runner.run(
                 List.of(
                     "ssh",
                     "-o", "BatchMode=yes",
@@ -307,10 +346,18 @@ public final class Launcher {
     }
 
     public static Map<String, Object> remoteBootWindowsHost(String peerIp, String winSshUser) throws IOException {
-        String safeIp = Security.validateIpAddress(peerIp, false, true);
+        return remoteBootWindowsHost(peerIp, winSshUser, ProcessUtil::runCommandCapture);
+    }
+
+    public static Map<String, Object> remoteBootWindowsHost(
+        String peerIp,
+        String winSshUser,
+        ProcessUtil.ProcessRunner runner
+    ) throws IOException {
+        String safeIp = Security.validateLanPeerIp(peerIp, false);
         String safeUser = Security.validateSshUser(winSshUser, false);
         try {
-            Drivers.CommandResult proc = Drivers.runCommandCapture(
+            ProcessUtil.CommandResult proc = runner.run(
                 List.of(
                     "ssh",
                     "-o", "BatchMode=yes",
@@ -343,7 +390,7 @@ public final class Launcher {
         String route,
         Map<String, Object> body
     ) throws IOException {
-        int port = Json.asInt(runtime.get("port"), 0);
+        int port = Security.validateTcpPort(Json.asInt(runtime.get("port"), 0));
         String sessionToken = Json.asString(runtime.get("session_token"), "");
         String csrfToken = Json.asString(runtime.get("csrf_token"), "");
         String jsonBody = Json.stringify(body != null ? body : Map.of());
@@ -371,18 +418,43 @@ public final class Launcher {
         }
     }
 
+    /** Exchanges daemon runtime credentials for a single-use 30s dashboard bootstrap URL. */
+    public static String requestBootstrapUrl(Map<String, Object> runtime) throws IOException {
+        Map<String, Object> resp = triggerLocalHostApi(runtime, "/api/auth/bootstrap", Map.of());
+        String authUrl = Json.asString(resp.get("auth_url"), "");
+        return validateLoopbackAuthUrl(authUrl);
+    }
+
+    /** Constructs a zero-interpolation {@code osascript} argv invocation immune to AppleScript injection. */
+    public static List<String> buildMacNotifyCommand(String title, String message) {
+        String safeTitle = Security.sanitizeLogMessage(title);
+        if (safeTitle.length() > 80) {
+            safeTitle = safeTitle.substring(0, 80);
+        }
+        String safeMsg = Security.sanitizeLogMessage(message);
+        if (safeMsg.length() > 180) {
+            safeMsg = safeMsg.substring(0, 180);
+        }
+        return List.of(
+            "osascript",
+            "-e", "on run argv",
+            "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
+            "-e", "end run",
+            safeTitle,
+            safeMsg
+        );
+    }
+
     public static void macNotify(String title, String message) {
         if (!Security.isMac()) {
             return;
         }
-        String safeTitle = title.replace('"', '\'').replace("\n", " ");
-        if (safeTitle.length() > 80) safeTitle = safeTitle.substring(0, 80);
-        String safeMsg = message.replace('"', '\'').replace("\n", " ");
-        if (safeMsg.length() > 180) safeMsg = safeMsg.substring(0, 180);
-        String script = "display notification \"" + safeMsg + "\" with title \"" + safeTitle + "\"";
         try {
-            Drivers.runCommandCapture(List.of("osascript", "-e", script), null, 3);
-        } catch (IOException | InterruptedException ignored) {
+            ProcessUtil.runCommandCapture(buildMacNotifyCommand(title, message), null, 3);
+        } catch (IOException | InterruptedException e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 }
