@@ -5,10 +5,7 @@ import java.net.Inet4Address;
 import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
-import java.nio.file.Files;
-import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
@@ -16,20 +13,21 @@ import java.util.Arrays;
 import java.util.Locale;
 import java.util.regex.Pattern;
 
-/** Input validation, private-network enforcement, and path safety helpers for Hive. */
+/** Input validation, private-network enforcement, log sanitization, and crypto helpers for Hive. */
 public final class Security {
     public static final int MIN_PAIR_TOKEN_LEN = 16;
     public static final int MAX_CLIPBOARD_BYTES = 2 * 1024 * 1024;
     public static final int MAX_FILE_BYTES = 15 * 1024 * 1024;
     public static final int MAX_FILE_B64_CHARS = 21 * 1024 * 1024;
     public static final long MAX_LOG_BYTES = 2L * 1024 * 1024;
+    private static final int MAX_LOG_MESSAGE_LEN = 512;
 
     private static final Pattern NODE_NAME_RE = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
     private static final Pattern SSH_USER_RE = Pattern.compile("^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$");
     private static final Pattern BUSID_RE = Pattern.compile("^[0-9]{1,3}-[0-9]{1,3}(?:\\.[0-9]{1,3}){0,6}$");
     private static final Pattern SAFE_LABEL_RE = Pattern.compile("^[^-\\x00-\\x1f\\x7f][^\\x00-\\x1f\\x7f]{0,127}$");
-    private static final Pattern SAFE_FILENAME_CHARS_RE = Pattern.compile("[^A-Za-z0-9._ -]");
     private static final Pattern UNSAFE_NODE_CHARS_RE = Pattern.compile("[^A-Za-z0-9_-]");
+    private static final Pattern MAC_REPO_DIR_RE = Pattern.compile("^(?:~(?:/[A-Za-z0-9._/ -]{0,254})?|/[A-Za-z0-9._/ -]{0,255})$");
 
     private static final SecureRandom RNG = new SecureRandom();
 
@@ -100,7 +98,16 @@ public final class Security {
         return value;
     }
 
-    public static String validateIpAddress(String value, boolean allowEmpty, boolean lanOnly) {
+    /**
+     * Validates a literal IP address without invoking DNS resolution.
+     *
+     * @param value         raw IP string
+     * @param allowEmpty    whether blank input is allowed
+     * @param lanOnly       when true, allows only RFC 1918, Tailscale CGNAT (100.64.0.0/10), IPv6 ULA (fc00::/7),
+     *                      and optionally loopback; explicitly rejects link-local (169.254.0.0/16 & fe80::/10)
+     * @param allowLoopback whether loopback addresses (127.0.0.0/8, ::1) are permitted when {@code lanOnly} is true
+     */
+    public static String validateIpAddress(String value, boolean allowEmpty, boolean lanOnly, boolean allowLoopback) {
         String text = value == null ? "" : value.trim();
         if (text.isEmpty()) {
             if (allowEmpty) {
@@ -110,18 +117,47 @@ public final class Security {
         }
         InetAddress addr = parseLiteralIp(text);
         if (lanOnly) {
-            boolean allowed = addr.isSiteLocalAddress()
-                || addr.isLoopbackAddress()
-                || addr.isLinkLocalAddress()
-                || isTailscaleCgnat(addr)
-                || isIpv6Ula(addr);
-            if (!allowed || addr.isMulticastAddress() || addr.isAnyLocalAddress()) {
+            if (addr.isLinkLocalAddress()) {
                 throw new IllegalArgumentException(
-                    "Refusing non-LAN / public IP address (private LAN, loopback, or Tailscale only)"
+                    "Refusing link-local IP address (169.254.0.0/16 and fe80::/10 are disallowed)"
+                );
+            }
+            if (addr.isLoopbackAddress()) {
+                if (!allowLoopback) {
+                    throw new IllegalArgumentException("Refusing loopback IP address for LAN peer");
+                }
+                return addr.getHostAddress();
+            }
+            if (addr.isMulticastAddress()
+                || addr.isAnyLocalAddress()
+                || isIpv4ThisNetwork(addr)
+                || isIpv4Broadcast(addr)) {
+                throw new IllegalArgumentException("Refusing multicast, broadcast, or unspecified IP address");
+            }
+            boolean allowed = isRfc1918(addr) || isTailscaleCgnat(addr) || isIpv6Ula(addr);
+            if (!allowed) {
+                throw new IllegalArgumentException(
+                    "Refusing non-LAN / public IP address (RFC 1918, IPv6 ULA, or Tailscale only)"
                 );
             }
         }
         return addr.getHostAddress();
+    }
+
+    /** Temporary compatibility bridge removed during core refactor. */
+    public static String validateIpAddress(String value, boolean allowEmpty, boolean lanOnly) {
+        return validateIpAddress(value, allowEmpty, lanOnly, true);
+    }
+
+    public static String validateLanPeerIp(String value, boolean allowEmpty) {
+        return validateIpAddress(value, allowEmpty, true, false);
+    }
+
+    private static boolean isRfc1918(InetAddress addr) {
+        if (!(addr instanceof Inet4Address)) {
+            return false;
+        }
+        return addr.isSiteLocalAddress();
     }
 
     private static boolean isTailscaleCgnat(InetAddress addr) {
@@ -138,6 +174,24 @@ public final class Security {
         }
         byte[] b = addr.getAddress();
         return (b[0] & 0xFE) == 0xFC;
+    }
+
+    private static boolean isIpv4ThisNetwork(InetAddress addr) {
+        if (!(addr instanceof Inet4Address)) {
+            return false;
+        }
+        return (addr.getAddress()[0] & 0xFF) == 0;
+    }
+
+    private static boolean isIpv4Broadcast(InetAddress addr) {
+        if (!(addr instanceof Inet4Address)) {
+            return false;
+        }
+        byte[] b = addr.getAddress();
+        return (b[0] & 0xFF) == 255
+            && (b[1] & 0xFF) == 255
+            && (b[2] & 0xFF) == 255
+            && (b[3] & 0xFF) == 255;
     }
 
     private static InetAddress parseLiteralIp(String text) {
@@ -174,13 +228,14 @@ public final class Security {
             if (p.length() > 1 && p.charAt(0) == '0') {
                 return null;
             }
+            int val = 0;
             for (int j = 0; j < p.length(); j++) {
                 char c = p.charAt(j);
                 if (c < '0' || c > '9') {
                     return null;
                 }
+                val = val * 10 + (c - '0');
             }
-            int val = Integer.parseInt(p);
             if (val < 0 || val > 255) {
                 return null;
             }
@@ -193,16 +248,15 @@ public final class Security {
         if (!raw.contains(":")) {
             return null;
         }
-        String text = raw;
-        if (text.startsWith("[") && text.endsWith("]") && text.length() >= 2) {
+        if (raw.startsWith("[") || raw.endsWith("]") || raw.contains("%")) {
             return null;
         }
-        int doubleColon = text.indexOf("::");
-        if (doubleColon != text.lastIndexOf("::")) {
+        int doubleColon = raw.indexOf("::");
+        if (doubleColon != raw.lastIndexOf("::")) {
             return null;
         }
-        String leftPart = doubleColon >= 0 ? text.substring(0, doubleColon) : text;
-        String rightPart = doubleColon >= 0 ? text.substring(doubleColon + 2) : "";
+        String leftPart = doubleColon >= 0 ? raw.substring(0, doubleColon) : raw;
+        String rightPart = doubleColon >= 0 ? raw.substring(doubleColon + 2) : "";
 
         String[] leftTokens = leftPart.isEmpty() ? new String[0] : leftPart.split(":", -1);
         String[] rightTokens = rightPart.isEmpty() ? new String[0] : rightPart.split(":", -1);
@@ -217,15 +271,10 @@ public final class Security {
                     return null;
                 }
                 leftTokens = Arrays.copyOf(leftTokens, leftTokens.length - 1);
-                leftWords = parseIpv6HexOnly(leftTokens);
-                if (leftWords == null) {
-                    return null;
-                }
-            } else {
-                leftWords = parseIpv6HexOnly(leftTokens);
-                if (leftWords == null) {
-                    return null;
-                }
+            }
+            leftWords = parseIpv6HexOnly(leftTokens);
+            if (leftWords == null) {
+                return null;
             }
             int totalWords = leftWords.length + (embeddedV4 != null ? 2 : 0);
             if (totalWords != 8) {
@@ -286,7 +335,7 @@ public final class Security {
             }
             int val = 0;
             for (int j = 0; j < tok.length(); j++) {
-                int digit = Character.digit(tok.charAt(j), 16);
+                int digit = asciiHexValue(tok.charAt(j));
                 if (digit < 0) {
                     return null;
                 }
@@ -295,6 +344,19 @@ public final class Security {
             out[i] = val;
         }
         return out;
+    }
+
+    private static int asciiHexValue(char ch) {
+        if (ch >= '0' && ch <= '9') {
+            return ch - '0';
+        }
+        if (ch >= 'a' && ch <= 'f') {
+            return 10 + (ch - 'a');
+        }
+        if (ch >= 'A' && ch <= 'F') {
+            return 10 + (ch - 'A');
+        }
+        return -1;
     }
 
     public static String validateSshUser(String value, boolean allowEmpty) {
@@ -307,6 +369,28 @@ public final class Security {
         }
         if (!SSH_USER_RE.matcher(text).matches()) {
             throw new IllegalArgumentException("Invalid SSH username");
+        }
+        return text;
+    }
+
+    /** Strict allowlist validation for a macOS repository path used in remote SSH boot. */
+    public static String validateMacRepoDir(String value, boolean allowEmpty) {
+        String text = value == null ? "" : value.trim();
+        if (text.isEmpty()) {
+            if (allowEmpty) {
+                return "";
+            }
+            throw new IllegalArgumentException("mac_repo_dir cannot be empty");
+        }
+        if (!MAC_REPO_DIR_RE.matcher(text).matches()) {
+            throw new IllegalArgumentException(
+                "Invalid mac_repo_dir (must be an absolute or ~/ POSIX path with safe characters only)"
+            );
+        }
+        for (String segment : text.split("/")) {
+            if ("..".equals(segment)) {
+                throw new IllegalArgumentException("Invalid mac_repo_dir (parent traversal '..' disallowed)");
+            }
         }
         return text;
     }
@@ -349,82 +433,49 @@ public final class Security {
         return text;
     }
 
+    /** Strips control characters, newlines, and bidi format characters to prevent log forging. */
+    public static String sanitizeLogMessage(String message) {
+        if (message == null || message.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(Math.min(message.length(), MAX_LOG_MESSAGE_LEN));
+        for (int i = 0; i < message.length() && sb.length() < MAX_LOG_MESSAGE_LEN; i++) {
+            char ch = message.charAt(i);
+            if (ch == '\r' || ch == '\n' || ch == '\t' || ch == '\u0085' || ch == '\u2028' || ch == '\u2029') {
+                sb.append(' ');
+            } else if (!Character.isISOControl(ch) && Character.getType(ch) != Character.FORMAT) {
+                sb.append(ch);
+            }
+        }
+        return sb.toString().trim();
+    }
+
+    /** Temporary bridge retained until callers migrate to atomic {@link FileInbox#writeUnique}. */
     public static Path safeInboxPath(Path inboxDir, String rawFilename) throws IOException {
-        String raw = rawFilename == null ? "" : rawFilename;
-        int sepIdx = Math.max(raw.lastIndexOf('/'), raw.lastIndexOf('\\'));
-        String baseName = (sepIdx >= 0 ? raw.substring(sepIdx + 1) : raw).trim();
-        baseName = SAFE_FILENAME_CHARS_RE.matcher(baseName).replaceAll("_");
-        while (baseName.startsWith(".")) {
-            baseName = baseName.substring(1);
-        }
-        if (baseName.isEmpty() || ".".equals(baseName) || "..".equals(baseName)) {
-            throw new IllegalArgumentException("Invalid filename");
-        }
-        if (baseName.length() > 180) {
-            baseName = baseName.substring(0, 180);
-        }
-
-        if (Files.isSymbolicLink(inboxDir)) {
-            throw new SecurityException("Refusing to write into symlinked inbox directory");
-        }
-        Files.createDirectories(inboxDir);
-        chmodOwnerOnly(inboxDir, true);
-        Path resolvedInbox = inboxDir.toRealPath();
-
+        String baseName = FileInbox.sanitizeFilename(rawFilename);
+        Path safeDir = SecureFiles.ensureOwnerOnlyDirectory(inboxDir);
+        Path resolvedInbox = safeDir.toRealPath();
         int dotIdx = baseName.lastIndexOf('.');
         String stem = dotIdx > 0 ? baseName.substring(0, dotIdx) : baseName;
         String suffix = dotIdx > 0 ? baseName.substring(dotIdx) : "";
-        if (stem.isEmpty()) {
-            stem = "file";
-        }
-
         Path candidate = resolvedInbox.resolve(baseName);
         int counter = 1;
-        while (Files.exists(candidate, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(candidate)) {
+        while (java.nio.file.Files.exists(candidate, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             candidate = resolvedInbox.resolve(stem + "_" + counter + suffix);
             counter++;
             if (counter > 1000) {
                 throw new IllegalStateException("Too many duplicate filenames in inbox");
             }
         }
-
-        Path normalized = candidate.toAbsolutePath().normalize();
-        if (!resolvedInbox.equals(normalized.getParent())) {
-            throw new SecurityException("Path traversal blocked");
-        }
-        return normalized;
+        return candidate.toAbsolutePath().normalize();
     }
 
     public static void chmodOwnerOnly(Path path, boolean isDir) {
-        if (isWindows()) {
-            return;
-        }
-        try {
-            Files.setPosixFilePermissions(
-                path,
-                PosixFilePermissions.fromString(isDir ? "rwx------" : "rw-------")
-            );
-        } catch (IOException | UnsupportedOperationException ignored) {
-        }
+        SecureFiles.setOwnerOnlyPermissions(path, isDir);
     }
 
     public static Path prepareBoundedLog(Path logDir, String name, long maxBytes) throws IOException {
-        Files.createDirectories(logDir);
-        chmodOwnerOnly(logDir, true);
-        Path path = logDir.resolve(name + ".log");
-        if (Files.exists(path) && Files.size(path) > maxBytes) {
-            Path backup = logDir.resolve(name + ".log.old");
-            try {
-                Files.deleteIfExists(backup);
-                Files.move(path, backup);
-            } catch (IOException ignored) {
-            }
-        }
-        if (!Files.exists(path)) {
-            Files.createFile(path);
-        }
-        chmodOwnerOnly(path, false);
-        return path;
+        return SecureFiles.prepareBoundedLog(logDir, name, maxBytes);
     }
 
     public static String sha256Hex(byte[] data) {
