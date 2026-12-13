@@ -1,6 +1,6 @@
 "use strict";
 
-const CSRF = document.querySelector('meta[name="onepc-csrf"]').getAttribute("content");
+const CSRF = document.querySelector('meta[name="hive-csrf"]').getAttribute("content");
 let lastStatus = null;
 
 function isPrivate() {
@@ -17,7 +17,7 @@ async function api(url, method = "GET", body = null) {
     method,
     headers: {
       "Content-Type": "application/json",
-      "X-OnePC-CSRF": CSRF,
+      "X-Hive-CSRF": CSRF,
     },
     credentials: "same-origin",
   };
@@ -193,7 +193,7 @@ function render(s) {
     `Mac: Moonlight ${(sat.tools || {}).moonlight ? "READY" : "missing"} · Deskflow ${(sat.tools || {}).deskflow ? "READY" : "missing"}`;
 
   document.getElementById("pairHint").textContent =
-    `Pair secret lives locally in ~/.onepc/config.json (${tokenHint} — never sent over HTTP).`;
+    `Pair secret lives locally in ~/.hive/config.json (${tokenHint} — never sent over HTTP).`;
 
   if (s.benchmark) {
     const b = s.benchmark;
@@ -219,7 +219,7 @@ document.getElementById("privacyMode").addEventListener("change", syncInputMaski
 document.getElementById("btnBootPeer").addEventListener("click", () => post("/api/peer/boot"));
 document.getElementById("btnQuitDaemon").addEventListener("click", async () => {
   await post("/api/daemon/shutdown");
-  toast("OnePC daemon stopped. You can close this window.");
+  toast("Hive daemon stopped. You can close this window.");
 });
 document.getElementById("btnRefresh").addEventListener("click", refresh);
 document.getElementById("trustedAutoBoot").addEventListener("change", (e) => saveCfg({ trusted_auto_boot: e.target.checked }));

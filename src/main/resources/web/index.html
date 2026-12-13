@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="onepc-csrf" content="__CSRF_TOKEN__">
-  <title>OnePC Control — Windows Primary + macOS</title>
+  <meta name="hive-csrf" content="__CSRF_TOKEN__">
+  <title>Hive Control — Windows Primary + macOS</title>
   <link rel="icon" type="image/png" href="/icon.png">
   <link rel="shortcut icon" href="/favicon.ico">
   <link rel="stylesheet" href="/styles.css">
@@ -14,9 +14,9 @@
 <div class="wrap">
   <div class="header">
     <div class="brand">
-      <img class="brand-icon" src="/icon.png" alt="OnePC icon" width="40" height="40">
+      <img class="brand-icon" src="/icon.png" alt="Hive icon" width="40" height="40">
       <div>
-        <h1>OnePC — Windows Primary + macOS</h1>
+        <h1>Hive — Windows Primary + macOS</h1>
         <div class="kv" id="hostMeta">Loading...</div>
       </div>
     </div>
@@ -30,7 +30,7 @@
       <span class="pill" id="peerPill">macOS: offline</span>
       <button class="sec" id="btnBootPeer">Wake &amp; Connect Mac</button>
       <button class="sec" id="btnRefresh">Refresh</button>
-      <button class="danger" id="btnQuitDaemon" title="Stop the background OnePC daemon cleanly">Quit Daemon</button>
+      <button class="danger" id="btnQuitDaemon" title="Stop the background Hive daemon cleanly">Quit Daemon</button>
     </div>
   </div>
   <div id="toast"></div>
@@ -103,7 +103,7 @@
         <input type="file" id="fileDrop">
         <button id="btnSendFile">Send &rarr; Mac Inbox</button>
       </div>
-      <div class="kv">Encrypted transfer into ~/Downloads/OnePC-Inbox (15 MiB limit).</div>
+      <div class="kv">Encrypted transfer into ~/Downloads/Hive-Inbox (15 MiB limit).</div>
     </div>
 
     <div class="card">
@@ -117,7 +117,7 @@
       <div class="kv" id="benchOut">Click Run LAN Benchmark once macOS satellite is online.</div>
       <label class="chk">
         <input type="checkbox" id="trustedAutoBoot">
-        Paired-trusted auto-boot: opening OnePC wakes &amp; starts paired Mac automatically
+        Paired-trusted auto-boot: opening Hive wakes &amp; starts paired Mac automatically
       </label>
       <label class="chk">
         <input type="checkbox" id="trustedAutoMic">

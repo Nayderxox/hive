@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Thin CLI launcher for Hive (Java 21+, zero runtime dependencies).
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+JAR_PATH="${REPO_ROOT}/target/hive.jar"
+
+find_java() {
+  local candidates=(
+    "${JAVA_HOME:-}/bin/java"
+    "/opt/homebrew/opt/openjdk@21/bin/java"
+    "/opt/homebrew/opt/openjdk/bin/java"
+    "/usr/local/opt/openjdk@21/bin/java"
+    "/usr/local/opt/openjdk/bin/java"
+    "$(command -v java || true)"
+  )
+  for c in "${candidates[@]}"; do
+    if [ -n "$c" ] && [ -x "$c" ] && "$c" -version >/dev/null 2>&1; then
+      local ver
+      ver="$("$c" -version 2>&1 | awk -F'"' '/version/{print $2}' | cut -d. -f1)"
+      if [ -n "$ver" ] && [ "$ver" -ge 21 ] 2>/dev/null; then
+        echo "$c"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+JAVA_BIN="$(find_java || true)"
+if [ -z "$JAVA_BIN" ]; then
+  echo "ERROR: Java 21+ runtime not found. Install OpenJDK 21 (e.g. brew install openjdk@21)." >&2
+  exit 1
+fi
+
+if [ ! -f "$JAR_PATH" ]; then
+  if command -v mvn >/dev/null 2>&1; then
+    JAVA_HOME="$(cd "$(dirname "$JAVA_BIN")/.." && pwd)" mvn -f "${REPO_ROOT}/pom.xml" -q package -DskipTests
+  else
+    echo "ERROR: ${JAR_PATH} not found and Maven (mvn) is not installed." >&2
+    exit 1
+  fi
+fi
+
+exec "$JAVA_BIN" -jar "$JAR_PATH" "$@"

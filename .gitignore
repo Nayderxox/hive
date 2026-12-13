@@ -7,17 +7,18 @@ installers/
 *.zip
 *.tar.gz
 
-# Python bytecode, build artifacts & virtualenvs
-__pycache__/
-*.py[cod]
-*.egg-info/
-build/
-dist/
-.venv/
-venv/
+# Maven / Java build artifacts
+target/
+*.class
+*.jar
+*.war
+*.ear
+.classpath
+.project
+.settings/
 
 # Runtime secrets, configs, and logs (never commit)
-.onepc/
+.hive/
 config.json
 *.conf
 *.log
