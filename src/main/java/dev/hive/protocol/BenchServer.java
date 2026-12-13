@@ -4,125 +4,101 @@ import dev.hive.security.Security;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.InetAddress;
-import java.net.ServerSocket;
 import java.net.Socket;
-import java.net.SocketTimeoutException;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.security.MessageDigest;
 import java.util.Arrays;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
-/** Authenticated, Slowloris-proof LAN RTT + raw throughput server. */
-public final class BenchServer {
-    private final String bindHost;
-    private int port;
-    private final String token;
-    private final PerIpLimiter limiter;
+/**
+ * HIVE_V4 authenticated, parameter-MAC'd, read/write Slowloris-proof LAN RTT & bulk throughput server.
+ */
+public final class BenchServer implements AutoCloseable {
+    public static final long DEFAULT_CLIENT_DEADLINE_MS = 12_000L;
+
+    private final HiveCrypto.KeyRing keyRing;
+    private final byte[] instanceId = Security.randomBytes(8);
     private final ReplayCache replayCache = new ReplayCache();
-    private volatile boolean stopped = false;
-    private ServerSocket serverSocket;
-    private Thread acceptThread;
+    private final long clientDeadlineMs;
+    private final TcpServerSupport transport;
+    private volatile ScheduledExecutorService watchdog;
 
     public BenchServer(String bindHost, int port, String token) {
-        this(bindHost, port, token, 4);
+        this(bindHost, port, token, 4, DEFAULT_CLIENT_DEADLINE_MS);
     }
 
     public BenchServer(String bindHost, int port, String token, int maxConcurrent) {
-        Security.validatePairToken(token);
-        this.bindHost = bindHost;
-        this.port = port;
-        this.token = token;
-        this.limiter = new PerIpLimiter(maxConcurrent, 2);
+        this(bindHost, port, token, maxConcurrent, DEFAULT_CLIENT_DEADLINE_MS);
+    }
+
+    public BenchServer(String bindHost, int port, String token, int maxConcurrent, long clientDeadlineMs) {
+        if (clientDeadlineMs < 50L) {
+            throw new IllegalArgumentException("clientDeadlineMs must be >= 50ms");
+        }
+        this.keyRing = HiveCrypto.KeyRing.forToken(token);
+        this.clientDeadlineMs = clientDeadlineMs;
+        this.transport = new TcpServerSupport(
+            "hive-bench",
+            bindHost,
+            port,
+            8,
+            maxConcurrent,
+            2,
+            this::handleClient
+        );
     }
 
     public int getPort() {
-        return port;
+        return transport.getPort();
     }
 
-    public int start() throws IOException {
-        ServerSocket ss = new ServerSocket(port, 8, InetAddress.getByName(bindHost));
-        ss.setReuseAddress(true);
-        ss.setSoTimeout(500);
-        this.serverSocket = ss;
-        this.port = ss.getLocalPort();
-        this.stopped = false;
-        this.acceptThread = Thread.ofPlatform().daemon(true).name("hive-bench").start(this::serveLoop);
-        return this.port;
+    public byte[] getInstanceId() {
+        return instanceId.clone();
     }
 
-    private void serveLoop() {
-        ServerSocket ss = this.serverSocket;
-        if (ss == null) {
-            return;
+    public synchronized int start() throws IOException {
+        if (watchdog == null || watchdog.isShutdown()) {
+            watchdog = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = Thread.ofPlatform().daemon(true).name("hive-bench-watchdog").unstarted(r);
+                return t;
+            });
         }
-        while (!stopped) {
-            try {
-                Socket conn = ss.accept();
-                String peerIp = conn.getInetAddress().getHostAddress();
-                if (!limiter.acquire(peerIp)) {
-                    try {
-                        conn.close();
-                    } catch (IOException ignored) {
-                    }
-                    continue;
-                }
-                Thread.ofVirtual().name("hive-bench-conn").start(() -> handleClient(conn, peerIp));
-            } catch (SocketTimeoutException ignored) {
-            } catch (IOException e) {
-                if (!stopped) {
-                    break;
-                }
-            }
-        }
+        return transport.start();
     }
 
     private void handleClient(Socket conn, String peerIp) {
-        try (conn) {
+        ScheduledExecutorService wd = this.watchdog;
+        ScheduledFuture<?> killFuture = (wd != null && !wd.isShutdown())
+            ? wd.schedule(() -> TcpServerSupport.closeQuietly(conn), clientDeadlineMs, TimeUnit.MILLISECONDS)
+            : null;
+        try {
             conn.setTcpNoDelay(true);
-            long deadlineNanos = System.nanoTime() + 12_000_000_000L;
+            long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(clientDeadlineMs);
             InputStream in = conn.getInputStream();
             OutputStream out = conn.getOutputStream();
 
-            byte[] auth = Protocol.recvExact(conn, in, 60, deadlineNanos);
-            byte[] mode = Arrays.copyOfRange(auth, 0, 4);
-            double stamp = ByteBuffer.wrap(auth, 4, 8).order(ByteOrder.BIG_ENDIAN).getDouble();
-            byte[] nonce = Arrays.copyOfRange(auth, 12, 28);
-            byte[] tag = Arrays.copyOfRange(auth, 28, 60);
+            byte[] headerBytes = Protocol.recvExact(conn, in, HiveCrypto.BENCH_HEADER_TOTAL_LEN, deadlineNanos);
+            HiveCrypto.VerifiedBenchHeader hdr = HiveCrypto.verifyBenchHeader(
+                headerBytes,
+                keyRing,
+                instanceId,
+                replayCache
+            );
 
-            boolean isPing = MessageDigest.isEqual(mode, HiveCrypto.BENCH_MAGIC_PING);
-            boolean isBulk = MessageDigest.isEqual(mode, HiveCrypto.BENCH_MAGIC_BULK);
-            if (!isPing && !isBulk) {
-                return;
-            }
-            byte[] expected = HiveCrypto.benchAuthTag(token, mode, stamp, nonce);
-            if (!MessageDigest.isEqual(expected, tag)) {
-                return;
-            }
-            replayCache.checkAndRecord(nonce, stamp);
-
-            if (isPing) {
-                long count = ByteBuffer.wrap(Protocol.recvExact(conn, in, 4, deadlineNanos))
-                    .order(ByteOrder.BIG_ENDIAN)
-                    .getInt() & 0xFFFFFFFFL;
-                long capped = Math.min(count, 50L);
-                for (long i = 0; i < capped; i++) {
+            if (hdr.isPing()) {
+                long count = hdr.param();
+                for (long i = 0; i < count; i++) {
                     byte[] pingTok = Protocol.recvExact(conn, in, 8, deadlineNanos);
                     out.write(pingTok);
                     out.flush();
                 }
             } else {
-                long totalBytes = ByteBuffer.wrap(Protocol.recvExact(conn, in, 8, deadlineNanos))
-                    .order(ByteOrder.BIG_ENDIAN)
-                    .getLong();
-                if (totalBytes < 0L) {
-                    return;
-                }
-                long remaining = Math.min(totalBytes, 32L * 1024L * 1024L);
+                long remaining = hdr.param();
                 byte[] chunk = new byte[65536];
                 Arrays.fill(chunk, (byte) 0x5a);
                 while (remaining > 0L) {
-                    if (System.nanoTime() > deadlineNanos) {
+                    if ((deadlineNanos - System.nanoTime()) <= 0L) {
                         return;
                     }
                     int toSend = (int) Math.min(chunk.length, remaining);
@@ -132,21 +108,24 @@ public final class BenchServer {
                 out.flush();
             }
         } catch (IOException | RuntimeException ignored) {
+            // Unauthenticated, tampered, replayed, or timed-out client dropped silently
         } finally {
-            limiter.release(peerIp);
+            if (killFuture != null) {
+                killFuture.cancel(false);
+            }
         }
     }
 
-    public void stop() {
-        stopped = true;
-        if (serverSocket != null) {
-            try {
-                serverSocket.close();
-            } catch (IOException ignored) {
-            }
+    public synchronized void stop() {
+        transport.stop();
+        if (watchdog != null) {
+            watchdog.shutdownNow();
+            watchdog = null;
         }
-        if (acceptThread != null) {
-            acceptThread.interrupt();
-        }
+    }
+
+    @Override
+    public void close() {
+        stop();
     }
 }

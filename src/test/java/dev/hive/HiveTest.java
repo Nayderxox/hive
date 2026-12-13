@@ -198,7 +198,7 @@ public class HiveTest {
         );
 
         // 6. Stale timestamp rejection (>30s old)
-        double staleTs = (System.currentTimeMillis() / 1000.0) - 120.0;
+        long staleTs = System.currentTimeMillis() - 120_000L;
         byte[] stale = HiveCrypto.sealMessage(secretMsg, TEST_TOKEN, HiveCrypto.DIR_REQ, null, staleTs, "rpc");
         assertThrows(
             ProtocolAuthException.class,
@@ -207,10 +207,10 @@ public class HiveTest {
 
         // 7. Anti-RAM-amplification: forged 24 MiB 69-byte header rejected BEFORE body allocation
         ByteBuffer hdrBuf = ByteBuffer.allocate(HiveCrypto.HEADER_TOTAL_LEN).order(ByteOrder.BIG_ENDIAN);
-        hdrBuf.put(HiveCrypto.FRAME_MAGIC);
+        hdrBuf.put(HiveCrypto.frameMagic());
         hdrBuf.put((byte) HiveCrypto.DIR_REQ);
         hdrBuf.put(Security.randomBytes(8));
-        hdrBuf.putDouble(System.currentTimeMillis() / 1000.0);
+        hdrBuf.putLong(System.currentTimeMillis());
         hdrBuf.put(Security.randomBytes(12));
         hdrBuf.putInt(24_000_000);
         hdrBuf.put(new byte[32]);

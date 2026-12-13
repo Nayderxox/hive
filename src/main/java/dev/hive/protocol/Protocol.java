@@ -7,31 +7,85 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.DatagramSocket;
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
 import java.net.Socket;
+import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Enumeration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Wire framing, authenticated RPC calls, and LAN benchmark client operations. */
+/** HIVE_V4 wire framing, authenticated RPC client, LAN IP discovery, and BenchV4 client. */
 public final class Protocol {
     private Protocol() {}
 
+    /**
+     * Returns the host's primary private LAN IP address, using a UDP routing lookup
+     * with a {@link NetworkInterface} fallback for air-gapped / no-default-gateway LANs.
+     */
     public static String getPrimaryLanIp() {
         try (DatagramSocket sock = new DatagramSocket()) {
             sock.connect(new InetSocketAddress("192.0.2.1", 80));
-            if (sock.getLocalAddress() != null) {
-                return sock.getLocalAddress().getHostAddress();
+            InetAddress local = sock.getLocalAddress();
+            if (local != null
+                && !local.isAnyLocalAddress()
+                && !local.isLoopbackAddress()
+                && !local.isLinkLocalAddress()) {
+                return local.getHostAddress();
             }
         } catch (IOException ignored) {
+            // Fall through to NetworkInterface enumeration
         }
-        return "127.0.0.1";
+        String fallback = findPrimaryInterfaceLanIp();
+        return fallback != null ? fallback : "127.0.0.1";
+    }
+
+    private static String findPrimaryInterfaceLanIp() {
+        String tailscaleCandidate = null;
+        String ulaCandidate = null;
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface iface = ifaces.nextElement();
+                if (!iface.isUp() || iface.isLoopback()) {
+                    continue;
+                }
+                Enumeration<InetAddress> addrs = iface.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress addr = addrs.nextElement();
+                    if (addr.isLoopbackAddress() || addr.isLinkLocalAddress() || addr.isAnyLocalAddress()) {
+                        continue;
+                    }
+                    if (addr instanceof Inet4Address) {
+                        if (addr.isSiteLocalAddress()) {
+                            return addr.getHostAddress();
+                        }
+                        byte[] b = addr.getAddress();
+                        if (tailscaleCandidate == null && (b[0] & 0xFF) == 100 && (b[1] & 0xC0) == 64) {
+                            tailscaleCandidate = addr.getHostAddress();
+                        }
+                    } else if (addr instanceof Inet6Address) {
+                        byte[] b = addr.getAddress();
+                        if (ulaCandidate == null && (b[0] & 0xFE) == 0xFC) {
+                            ulaCandidate = addr.getHostAddress();
+                        }
+                    }
+                }
+            }
+        } catch (SocketException ignored) {
+            // Ignore interface enumeration failures
+        }
+        return tailscaleCandidate != null ? tailscaleCandidate : ulaCandidate;
     }
 
     public static byte[] recvExact(Socket sock, InputStream in, int size, Long deadlineNanos) throws IOException {
@@ -58,13 +112,49 @@ public final class Protocol {
     public static void sendFrame(
         OutputStream out,
         Map<String, Object> message,
+        HiveCrypto.KeyRing keys,
+        int direction,
+        byte[] senderId
+    ) throws IOException {
+        byte[] sealed = HiveCrypto.sealMessage(message, keys, direction, senderId, null, "rpc");
+        out.write(sealed);
+        out.flush();
+    }
+
+    public static void sendFrame(
+        OutputStream out,
+        Map<String, Object> message,
         String token,
         int direction,
         byte[] senderId
     ) throws IOException {
-        byte[] sealed = HiveCrypto.sealMessage(message, token, direction, senderId, null, "rpc");
-        out.write(sealed);
-        out.flush();
+        sendFrame(out, message, HiveCrypto.KeyRing.forToken(token), direction, senderId);
+    }
+
+    public static Map<String, Object> recvFrame(
+        Socket sock,
+        InputStream in,
+        HiveCrypto.KeyRing keys,
+        Integer expectedDirection,
+        byte[] rejectSenderId,
+        int maxBytes,
+        ReplayCache replayCache,
+        double totalTimeoutSeconds
+    ) throws IOException {
+        long deadlineNanos = System.nanoTime() + Math.round(totalTimeoutSeconds * 1_000_000_000.0);
+        byte[] headerBytes = recvExact(sock, in, HiveCrypto.HEADER_TOTAL_LEN, deadlineNanos);
+        HiveCrypto.VerifiedHeader hdr = HiveCrypto.verifyHeader(
+            headerBytes,
+            keys,
+            expectedDirection,
+            rejectSenderId,
+            maxBytes,
+            replayCache,
+            "rpc"
+        );
+        byte[] ciphertext = recvExact(sock, in, hdr.ctLen(), deadlineNanos);
+        byte[] plaintext = HiveCrypto.decryptPayload(keys, "rpc", hdr, ciphertext);
+        return Json.parseObject(new String(plaintext, StandardCharsets.UTF_8));
     }
 
     public static Map<String, Object> recvFrame(
@@ -77,27 +167,34 @@ public final class Protocol {
         ReplayCache replayCache,
         double totalTimeoutSeconds
     ) throws IOException {
-        long deadlineNanos = System.nanoTime() + Math.round(totalTimeoutSeconds * 1_000_000_000.0);
-        byte[] headerBytes = recvExact(sock, in, HiveCrypto.HEADER_TOTAL_LEN, deadlineNanos);
-        HiveCrypto.VerifiedHeader hdr = HiveCrypto.verifyHeader(
-            headerBytes,
-            token,
+        return recvFrame(
+            sock,
+            in,
+            HiveCrypto.KeyRing.forToken(token),
             expectedDirection,
             rejectSenderId,
             maxBytes,
             replayCache,
-            "rpc"
+            totalTimeoutSeconds
         );
-        byte[] ciphertext = recvExact(sock, in, hdr.ctLen(), deadlineNanos);
-        byte[] aeadKey = HiveCrypto.deriveSubkey(token, "rpc-aead");
-        byte[] plaintext = HiveCrypto.decryptChaCha20Poly1305(aeadKey, hdr.nonce(), hdr.headerCore(), ciphertext);
-        return Json.parseObject(new String(plaintext, StandardCharsets.UTF_8));
     }
 
     public static Map<String, Object> rpcCall(
         String host,
         int port,
         String token,
+        String method,
+        Map<String, Object> params,
+        double timeoutSeconds,
+        byte[] senderId
+    ) throws IOException {
+        return rpcCall(host, port, HiveCrypto.KeyRing.forToken(token), method, params, timeoutSeconds, senderId);
+    }
+
+    public static Map<String, Object> rpcCall(
+        String host,
+        int port,
+        HiveCrypto.KeyRing keys,
         String method,
         Map<String, Object> params,
         double timeoutSeconds,
@@ -111,15 +208,15 @@ public final class Protocol {
             Map<String, Object> req = new LinkedHashMap<>();
             req.put("method", method);
             req.put("params", params != null ? params : Map.of());
-            sendFrame(sock.getOutputStream(), req, token, HiveCrypto.DIR_REQ, sid);
+            sendFrame(sock.getOutputStream(), req, keys, HiveCrypto.DIR_REQ, sid);
             return recvFrame(
                 sock,
                 sock.getInputStream(),
-                token,
+                keys,
                 HiveCrypto.DIR_RES,
                 sid,
                 HiveCrypto.MAX_RPC_BODY_BYTES,
-                HiveCrypto.DEFAULT_REPLAY_CACHE,
+                HiveCrypto.defaultReplayCache(),
                 Math.max(timeoutSeconds, 15.0)
             );
         }
@@ -133,10 +230,28 @@ public final class Protocol {
         int bulkMegabytes,
         double timeoutSeconds
     ) throws IOException {
-        Security.validatePairToken(token);
-        int pings = Math.max(1, Math.min(pingCount, 50));
+        return runLanBenchmark(
+            targetIp,
+            benchPort,
+            HiveCrypto.KeyRing.forToken(token),
+            pingCount,
+            bulkMegabytes,
+            timeoutSeconds
+        );
+    }
+
+    public static LanBenchmarkResult runLanBenchmark(
+        String targetIp,
+        int benchPort,
+        HiveCrypto.KeyRing keys,
+        int pingCount,
+        int bulkMegabytes,
+        double timeoutSeconds
+    ) throws IOException {
+        int pings = Math.max(1, Math.min(pingCount, HiveCrypto.BENCH_MAX_PINGS));
         int bulkMb = Math.max(1, Math.min(bulkMegabytes, 32));
         int timeoutMs = (int) Math.max(100L, Math.round(timeoutSeconds * 1000.0));
+        byte[] clientSenderId = Security.randomBytes(8);
 
         List<Double> samplesMs = new ArrayList<>(pings);
         try (Socket sock = new Socket()) {
@@ -145,20 +260,18 @@ public final class Protocol {
             sock.setSoTimeout(timeoutMs);
             long deadlineNanos = System.nanoTime() + Math.round(timeoutSeconds * 1_000_000_000.0);
 
-            double stamp = System.currentTimeMillis() / 1000.0;
-            byte[] nonce = Security.randomBytes(16);
-            byte[] tag = HiveCrypto.benchAuthTag(token, HiveCrypto.BENCH_MAGIC_PING, stamp, nonce);
-
-            ByteBuffer reqHdr = ByteBuffer.allocate(64).order(ByteOrder.BIG_ENDIAN);
-            reqHdr.put(HiveCrypto.BENCH_MAGIC_PING);
-            reqHdr.putDouble(stamp);
-            reqHdr.put(nonce);
-            reqHdr.put(tag);
-            reqHdr.putInt(pings);
+            byte[] reqHdr = HiveCrypto.buildBenchHeader(
+                keys,
+                HiveCrypto.benchMagicPing(),
+                clientSenderId,
+                System.currentTimeMillis(),
+                Security.randomBytes(16),
+                pings
+            );
 
             OutputStream out = sock.getOutputStream();
             InputStream in = sock.getInputStream();
-            out.write(reqHdr.array());
+            out.write(reqHdr);
             out.flush();
 
             for (int i = 0; i < pings; i++) {
@@ -181,21 +294,20 @@ public final class Protocol {
         try (Socket sock = new Socket()) {
             sock.connect(new InetSocketAddress(targetIp, benchPort), timeoutMs);
             sock.setSoTimeout(timeoutMs);
-            double stamp = System.currentTimeMillis() / 1000.0;
-            byte[] nonce = Security.randomBytes(16);
-            byte[] tag = HiveCrypto.benchAuthTag(token, HiveCrypto.BENCH_MAGIC_BULK, stamp, nonce);
 
-            ByteBuffer reqHdr = ByteBuffer.allocate(68).order(ByteOrder.BIG_ENDIAN);
-            reqHdr.put(HiveCrypto.BENCH_MAGIC_BULK);
-            reqHdr.putDouble(stamp);
-            reqHdr.put(nonce);
-            reqHdr.put(tag);
-            reqHdr.putLong(totalBytes);
+            byte[] reqHdr = HiveCrypto.buildBenchHeader(
+                keys,
+                HiveCrypto.benchMagicBulk(),
+                clientSenderId,
+                System.currentTimeMillis(),
+                Security.randomBytes(16),
+                totalBytes
+            );
 
             OutputStream out = sock.getOutputStream();
             InputStream in = sock.getInputStream();
             long t0 = System.nanoTime();
-            out.write(reqHdr.array());
+            out.write(reqHdr);
             out.flush();
 
             long bulkDeadline = System.nanoTime() + Math.round(Math.max(timeoutSeconds, 12.0) * 1_000_000_000.0);
@@ -224,8 +336,12 @@ public final class Protocol {
         double maxMs = Double.NEGATIVE_INFINITY;
         double sumMs = 0.0;
         for (double s : samplesMs) {
-            if (s < minMs) minMs = s;
-            if (s > maxMs) maxMs = s;
+            if (s < minMs) {
+                minMs = s;
+            }
+            if (s > maxMs) {
+                maxMs = s;
+            }
             sumMs += s;
         }
         double avgMs = sumMs / samplesMs.size();

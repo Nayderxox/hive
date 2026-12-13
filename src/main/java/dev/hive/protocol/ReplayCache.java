@@ -1,64 +1,98 @@
 package dev.hive.protocol;
 
 import dev.hive.security.Security;
-import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
-import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.function.LongSupplier;
 
-/** Thread-safe bounded sliding-window cache rejecting replayed or stale nonces. */
+/**
+ * Thread-safe bounded replay cache with monotonic-clock expiration and fail-closed saturation.
+ * Active (unexpired) nonces are never evicted under load.
+ */
 public final class ReplayCache {
-    public static final double MAX_CLOCK_SKEW_SECONDS = 30.0;
-    public static final double DEFAULT_TTL_SECONDS = 90.0;
+    public static final long MAX_CLOCK_SKEW_MS = 30_000L;
+    public static final long DEFAULT_TTL_MS = 90_000L;
     public static final int DEFAULT_MAX_ENTRIES = 4096;
 
-    private final double ttlSeconds;
+    private final long ttlNanos;
     private final int maxEntries;
+    private final LongSupplier nanoClock;
+    private final LongSupplier epochMsClock;
     private final Object lock = new Object();
-    private final Map<String, Double> seen = new HashMap<>();
+    private final Map<String, Long> seenExpiresNanos = new HashMap<>();
 
     public ReplayCache() {
-        this(DEFAULT_TTL_SECONDS, DEFAULT_MAX_ENTRIES);
+        this(DEFAULT_TTL_MS, DEFAULT_MAX_ENTRIES, System::nanoTime, System::currentTimeMillis);
     }
 
-    public ReplayCache(double ttlSeconds, int maxEntries) {
-        this.ttlSeconds = ttlSeconds;
+    public ReplayCache(long ttlMs, int maxEntries) {
+        this(ttlMs, maxEntries, System::nanoTime, System::currentTimeMillis);
+    }
+
+    public ReplayCache(long ttlMs, int maxEntries, LongSupplier nanoClock, LongSupplier epochMsClock) {
+        if (ttlMs <= 0L) {
+            throw new IllegalArgumentException("ttlMs must be positive");
+        }
+        if (maxEntries < 1) {
+            throw new IllegalArgumentException("maxEntries must be positive");
+        }
+        this.ttlNanos = Math.multiplyExact(ttlMs, 1_000_000L);
         this.maxEntries = maxEntries;
+        this.nanoClock = Objects.requireNonNull(nanoClock, "nanoClock");
+        this.epochMsClock = Objects.requireNonNull(epochMsClock, "epochMsClock");
     }
 
-    public void checkAndRecord(byte[] nonce, double ts) {
-        checkAndRecord(nonce, ts, System.currentTimeMillis() / 1000.0);
+    public void checkAndRecord(byte[] nonce, long timestampMs) {
+        checkAndRecord(nonce, timestampMs, epochMsClock.getAsLong());
     }
 
-    public void checkAndRecord(byte[] nonce, double ts, double now) {
-        if (!Double.isFinite(ts) || Math.abs(now - ts) > MAX_CLOCK_SKEW_SECONDS) {
+    public void checkAndRecord(byte[] nonce, long timestampMs, long nowEpochMs) {
+        if (nonce == null || nonce.length == 0) {
+            throw new ProtocolAuthException("Missing nonce");
+        }
+        long skew = Math.abs(nowEpochMs - timestampMs);
+        // Guard against signed overflow when timestampMs is far from nowEpochMs
+        boolean outOfWindow = (nowEpochMs >= timestampMs)
+            ? (nowEpochMs - timestampMs) > MAX_CLOCK_SKEW_MS || (nowEpochMs - timestampMs) < 0L
+            : (timestampMs - nowEpochMs) > MAX_CLOCK_SKEW_MS || (timestampMs - nowEpochMs) < 0L;
+        if (outOfWindow || skew > MAX_CLOCK_SKEW_MS) {
             throw new ProtocolAuthException("Stale or future timestamp rejected (replay protection)");
         }
+
         String key = Security.bytesToHex(nonce);
+        long nowNanos = nanoClock.getAsLong();
+
         synchronized (lock) {
-            if (seen.size() >= maxEntries) {
-                double cutoff = now - ttlSeconds;
-                Iterator<Map.Entry<String, Double>> it = seen.entrySet().iterator();
-                while (it.hasNext()) {
-                    if (it.next().getValue() < cutoff) {
-                        it.remove();
-                    }
-                }
-                if (seen.size() >= maxEntries) {
-                    List<Map.Entry<String, Double>> entries = new ArrayList<>(seen.entrySet());
-                    entries.sort(Comparator.comparingDouble(Map.Entry::getValue));
-                    int removeCount = entries.size() / 2;
-                    for (int i = 0; i < removeCount; i++) {
-                        seen.remove(entries.get(i).getKey());
-                    }
-                }
-            }
-            if (seen.containsKey(key)) {
+            Long existingExp = seenExpiresNanos.get(key);
+            if (existingExp != null && (existingExp - nowNanos) > 0L) {
                 throw new ProtocolAuthException("Replayed nonce rejected");
             }
-            seen.put(key, now);
+            if (seenExpiresNanos.size() >= maxEntries) {
+                purgeExpiredLocked(nowNanos);
+                if (seenExpiresNanos.size() >= maxEntries) {
+                    throw new ProtocolAuthException("Replay cache saturated (fail-closed)");
+                }
+            }
+            seenExpiresNanos.put(key, nowNanos + ttlNanos);
+        }
+    }
+
+    public int activeSize() {
+        long nowNanos = nanoClock.getAsLong();
+        synchronized (lock) {
+            purgeExpiredLocked(nowNanos);
+            return seenExpiresNanos.size();
+        }
+    }
+
+    private void purgeExpiredLocked(long nowNanos) {
+        Iterator<Map.Entry<String, Long>> it = seenExpiresNanos.entrySet().iterator();
+        while (it.hasNext()) {
+            if ((it.next().getValue() - nowNanos) <= 0L) {
+                it.remove();
+            }
         }
     }
 }
