@@ -69,25 +69,26 @@ public final class Drivers {
                 Path fileName = loc.getFileName();
                 if (Files.isRegularFile(loc) && fileName != null && fileName.toString().endsWith(".jar")) {
                     Path parent = loc.getParent();
-                    if (parent != null && parent.getFileName() != null
-                        && "target".equals(parent.getFileName().toString())
-                        && parent.getParent() != null) {
-                        return parent.getParent();
-                    }
                     if (parent != null) {
+                        Path parentName = parent.getFileName();
+                        Path grandParent = parent.getParent();
+                        if (parentName != null && "target".equals(parentName.toString()) && grandParent != null) {
+                            return grandParent;
+                        }
                         return parent;
                     }
                 } else if (Files.isDirectory(loc)) {
                     Path p = loc;
-                    if (p.getFileName() != null
-                        && ("classes".equals(p.getFileName().toString())
-                            || "test-classes".equals(p.getFileName().toString()))) {
+                    Path pName = p.getFileName();
+                    if (pName != null && ("classes".equals(pName.toString()) || "test-classes".equals(pName.toString()))) {
                         p = p.getParent();
                     }
-                    if (p != null && p.getFileName() != null
-                        && "target".equals(p.getFileName().toString())
-                        && p.getParent() != null) {
-                        return p.getParent();
+                    if (p != null) {
+                        Path dirName = p.getFileName();
+                        Path grandParent = p.getParent();
+                        if (dirName != null && "target".equals(dirName.toString()) && grandParent != null) {
+                            return grandParent;
+                        }
                     }
                 }
             }
@@ -249,6 +250,22 @@ public final class Drivers {
                 "~/.local/bin/longcable-server"
             )
         ));
+    }
+
+    /** Returns the macOS Longcable.app bundle directory if installed in /Applications or ~/Applications. */
+    public static Path findLongcableAppBundle() {
+        if (!Security.isMac()) {
+            return null;
+        }
+        Path systemBundle = Path.of(File.separator, "Applications", "Longcable.app");
+        if (Files.isDirectory(systemBundle)) {
+            return systemBundle;
+        }
+        Path userBundle = Path.of(System.getProperty("user.home", ""), "Applications", "Longcable.app");
+        if (Files.isDirectory(userBundle)) {
+            return userBundle;
+        }
+        return null;
     }
 
     public static List<UsbIpDevice> parseUsbipList(String output) {
