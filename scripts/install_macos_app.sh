@@ -45,7 +45,7 @@ fi
 java_major_version() {
   local java_bin="$1"
   local raw
-  raw="$("$java_bin" -version 2>&1 | awk -F'"' '/version/{print $2; exit}')"
+  raw="$("$java_bin" -version 2>&1 | awk -F'"' '/version "/{print $2; exit}')"
   if [ -z "$raw" ]; then
     return 1
   fi
