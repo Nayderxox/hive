@@ -232,6 +232,21 @@ public final class HiveMain {
 
         if (runtime == null) {
             System.err.println("Hive host daemon did not start within timeout.");
+            Path logFile = cfgPath.getParent().resolve("logs").resolve("host-daemon.log");
+            if (Files.isRegularFile(logFile)) {
+                try {
+                    List<String> lines = Files.readAllLines(logFile, StandardCharsets.UTF_8);
+                    String lastNonEmpty = "";
+                    for (int i = lines.size() - 1; i >= 0; i--) {
+                        if (!lines.get(i).isBlank()) {
+                            lastNonEmpty = lines.get(i).trim();
+                            break;
+                        }
+                    }
+                    System.err.println("Check log: " + logFile + (lastNonEmpty.isEmpty() ? "" : " (" + lastNonEmpty + ")"));
+                } catch (IOException ignored) {
+                }
+            }
             return 1;
         }
 
