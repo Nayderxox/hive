@@ -33,4 +33,4 @@ onepc = "onepc.__main__:main"
 include = ["onepc*"]
 
 [tool.setuptools.package-data]
-onepc = ["web/*.html", "web/*.css", "web/*.js"]
+onepc = ["web/*.html", "web/*.css", "web/*.js", "web/*.png", "web/*.ico", "assets/*.png", "assets/*.ico", "assets/*.icns"]

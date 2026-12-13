@@ -5,15 +5,20 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="onepc-csrf" content="__CSRF_TOKEN__">
   <title>OnePC Control — Windows Primary + macOS</title>
+  <link rel="icon" type="image/png" href="/icon.png">
+  <link rel="shortcut icon" href="/favicon.ico">
   <link rel="stylesheet" href="/styles.css">
   <script src="/app.js" defer></script>
 </head>
 <body>
 <div class="wrap">
   <div class="header">
-    <div>
-      <h1>OnePC — Windows Primary + macOS</h1>
-      <div class="kv" id="hostMeta">Loading...</div>
+    <div class="brand">
+      <img class="brand-icon" src="/icon.png" alt="OnePC icon" width="40" height="40">
+      <div>
+        <h1>OnePC — Windows Primary + macOS</h1>
+        <div class="kv" id="hostMeta">Loading...</div>
+      </div>
     </div>
     <div class="row">
       <label class="pill privacy-pill" title="Hide LAN IPs, SSH user, and token hint for screen-sharing or screenshots">

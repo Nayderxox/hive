@@ -73,6 +73,8 @@ class DashboardServer:
         index_html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
         styles_css = (WEB_DIR / "styles.css").read_bytes()
         app_js = (WEB_DIR / "app.js").read_bytes()
+        icon_png = (WEB_DIR / "icon.png").read_bytes() if (WEB_DIR / "icon.png").exists() else b""
+        favicon_ico = (WEB_DIR / "favicon.ico").read_bytes() if (WEB_DIR / "favicon.ico").exists() else b""
 
         class Handler(BaseHTTPRequestHandler):
             timeout = 10
@@ -227,6 +229,16 @@ class DashboardServer:
                     if not self._check_request(require_session=True):
                         return
                     self._send_bytes(app_js, "application/javascript; charset=utf-8")
+                    return
+                if route == "/icon.png" and icon_png:
+                    if not self._check_request(require_session=False):
+                        return
+                    self._send_bytes(icon_png, "image/png")
+                    return
+                if route == "/favicon.ico" and favicon_ico:
+                    if not self._check_request(require_session=False):
+                        return
+                    self._send_bytes(favicon_ico, "image/x-icon")
                     return
                 if route == "/api/status":
                     if not self._check_request(require_session=True, require_csrf=True):

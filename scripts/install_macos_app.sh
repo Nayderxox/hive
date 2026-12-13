@@ -39,6 +39,9 @@ echo "==> Ensuring vetted cryptography dependency is installed..."
 echo "==> Building clickable ${APP_DIR}..."
 rm -rf "$APP_DIR"
 mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
+if [ -f "${REPO_ROOT}/onepc/assets/onepc.icns" ]; then
+  cp "${REPO_ROOT}/onepc/assets/onepc.icns" "${APP_DIR}/Contents/Resources/OnePC.icns"
+fi
 
 cat > "${APP_DIR}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -57,6 +60,8 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
   <string>0.3.0</string>
   <key>CFBundleExecutable</key>
   <string>OnePC</string>
+  <key>CFBundleIconFile</key>
+  <string>OnePC</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>LSUIElement</key>
@@ -72,6 +77,7 @@ export PYTHONPATH="${REPO_ROOT}\${PYTHONPATH:+:\$PYTHONPATH}"
 exec "${PYTHON_BIN}" "${REPO_ROOT}/onepc.py" app
 EOF
 chmod +x "${APP_DIR}/Contents/MacOS/OnePC"
+touch "${APP_DIR}"
 
 echo "==> Installing Aqua LaunchAgent (${PLIST_PATH})..."
 mkdir -p "$HOME/Library/LaunchAgents" "$HOME/.onepc/logs"

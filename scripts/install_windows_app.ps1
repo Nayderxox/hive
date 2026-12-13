@@ -21,6 +21,9 @@ if (-not $pyw) {
     throw "pyw.exe not found; ensure Python 3.9+ for Windows is installed."
 }
 
+$iconFile = Join-Path $repoRoot "onepc\assets\onepc.ico"
+$iconLoc = if (Test-Path $iconFile) { "$iconFile,0" } else { "$env:SystemRoot\System32\imageres.dll,109" }
+
 $wsh = New-Object -ComObject WScript.Shell
 
 function New-OnePCShortcut([string]$Path, [string]$Arguments, [string]$Description) {
@@ -29,7 +32,7 @@ function New-OnePCShortcut([string]$Path, [string]$Arguments, [string]$Descripti
     $lnk.Arguments = $Arguments
     $lnk.WorkingDirectory = $repoRoot
     $lnk.Description = $Description
-    $lnk.IconLocation = "$env:SystemRoot\System32\imageres.dll,109"
+    $lnk.IconLocation = $iconLoc
     $lnk.WindowStyle = 7
     $lnk.Save()
     Write-Host "    Created: $Path" -ForegroundColor Green
@@ -49,6 +52,12 @@ if (-not $NoAutoStart) {
 } elseif (Test-Path $startupLnk) {
     Remove-Item -Force $startupLnk
 }
+
+# Notify Windows Explorer to refresh desktop/shell shortcut icons immediately
+try {
+    Add-Type -Namespace OnePCWin32 -Name ShellNotify -MemberDefinition '[System.Runtime.InteropServices.DllImport("shell32.dll")] public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);' -ErrorAction SilentlyContinue
+    [OnePCWin32.ShellNotify]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
+} catch {}
 
 Write-Host ""
 Write-Host "Done! Double-click 'OnePC' on your Desktop (or search 'OnePC' in Start Menu)." -ForegroundColor Green

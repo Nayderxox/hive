@@ -19,6 +19,8 @@ body {
 }
 .wrap { max-width: 1080px; margin: 0 auto; display: grid; gap: 16px; }
 .header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
+.brand { display: flex; align-items: center; gap: 12px; }
+.brand-icon { width: 40px; height: 40px; border-radius: 10px; display: block; flex-shrink: 0; }
 h1 { margin: 0; font-size: 1.35rem; letter-spacing: -0.02em; }
 .pill {
   padding: 4px 10px;
