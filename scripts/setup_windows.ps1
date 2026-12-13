@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Download, verify (pinned SHA-256 + Authenticode publisher), and install OnePC's open-source tools on Windows 11.
+  Download, verify (pinned SHA-256 + Authenticode publisher), build Hive (Java 21), and install Hive's open-source tools on Windows 11.
 .EXAMPLE
   .\scripts\setup_windows.ps1 -MicOnly -ConfigureFirewall
   .\scripts\setup_windows.ps1 -Full -ConfigureFirewall
@@ -43,7 +43,7 @@ $Pinned = @{
 }
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$dlDir = Join-Path $env:TEMP "onepc-installers"
+$dlDir = Join-Path $env:TEMP "hive-installers"
 New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
 
 function Get-VerifiedArtifact([hashtable]$Spec) {
@@ -93,8 +93,19 @@ if ($DownloadOnly) {
     exit 0
 }
 
-Write-Host "==> Installing Python package & vetted cryptography dependency..." -ForegroundColor Cyan
-py -3 -m pip install --quiet -e $repoRoot
+Write-Host "==> Checking Java 21+ and building Hive JAR via Maven..." -ForegroundColor Cyan
+$javaCmd = Get-Command java.exe -ErrorAction SilentlyContinue
+$mvnCmd = Get-Command mvn -ErrorAction SilentlyContinue
+if (-not $javaCmd) {
+    throw "Java 21+ not found on PATH. Install Eclipse Temurin JDK 21 before continuing."
+}
+if (-not $mvnCmd) {
+    throw "Maven (mvn) not found on PATH. Install Maven 3.9+ before continuing."
+}
+mvn -f (Join-Path $repoRoot "pom.xml") -q package -DskipTests
+if ($LASTEXITCODE -ne 0) {
+    throw "Maven build failed with exit code $LASTEXITCODE."
+}
 
 Write-Host "==> Installing usbip-win2 (Inno Setup, verified publisher & SHA-256)..." -ForegroundColor Cyan
 Start-Process -FilePath $usbipInstaller -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait
@@ -110,28 +121,32 @@ if ($Full) {
 }
 
 if ($ConfigureFirewall) {
-    Write-Host "==> Configuring LocalSubnet-only Windows Firewall rules for OnePC..." -ForegroundColor Cyan
+    Write-Host "==> Configuring LocalSubnet-only Windows Firewall rules for Hive..." -ForegroundColor Cyan
     $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator
     )
     if (-not $isAdmin) {
         Write-Warning "Re-run PowerShell as Administrator to add firewall rules."
     } else {
-        New-NetFirewallRule -DisplayName "OnePC LAN Discovery (UDP 47820)" -Direction Inbound -Protocol UDP -LocalPort 47820 -RemoteAddress LocalSubnet -Profile Any -Action Allow -ErrorAction SilentlyContinue | Out-Null
-        New-NetFirewallRule -DisplayName "OnePC LAN RPC & Bench (TCP 47821,47823)" -Direction Inbound -Protocol TCP -LocalPort 47821,47823 -RemoteAddress LocalSubnet -Profile Any -Action Allow -ErrorAction SilentlyContinue | Out-Null
+        New-NetFirewallRule -DisplayName "Hive LAN Discovery (UDP 47820)" -Direction Inbound -Protocol UDP -LocalPort 47820 -RemoteAddress LocalSubnet -Profile Any -Action Allow -ErrorAction SilentlyContinue | Out-Null
+        New-NetFirewallRule -DisplayName "Hive LAN RPC & Bench (TCP 47821,47823)" -Direction Inbound -Protocol TCP -LocalPort 47821,47823 -RemoteAddress LocalSubnet -Profile Any -Action Allow -ErrorAction SilentlyContinue | Out-Null
         Write-Host "Firewall rules added (restricted strictly to LocalSubnet)." -ForegroundColor Green
     }
 }
 
 if ($RegisterStartup) {
-    $scriptPath = Join-Path $repoRoot "onepc.py"
-    $action = New-ScheduledTaskAction -Execute "py.exe" -Argument "-3 `"$scriptPath`" host --no-browser" -WorkingDirectory $repoRoot
+    $javaw = (Get-Command javaw.exe -ErrorAction SilentlyContinue).Source
+    if (-not $javaw) {
+        $javaw = Join-Path (Split-Path -Parent $javaCmd.Source) "javaw.exe"
+    }
+    $jarPath = Join-Path $repoRoot "target\hive.jar"
+    $action = New-ScheduledTaskAction -Execute $javaw -Argument "-Djava.awt.headless=true -jar `"$jarPath`" host --no-browser" -WorkingDirectory $repoRoot
     $trigger = New-ScheduledTaskTrigger -AtLogOn
-    Register-ScheduledTask -TaskName "OnePC-Windows-Host" -Action $action -Trigger $trigger -Force | Out-Null
-    Write-Host "Registered logon task 'OnePC-Windows-Host'." -ForegroundColor Green
+    Register-ScheduledTask -TaskName "Hive-Windows-Host" -Action $action -Trigger $trigger -Force | Out-Null
+    Write-Host "Registered logon task 'Hive-Windows-Host'." -ForegroundColor Green
 }
 
 Write-Host ""
-Write-Host "Windows setup complete. Start OnePC host with:" -ForegroundColor Green
-Write-Host "  py -3 onepc.py pair --role host" -ForegroundColor Yellow
-Write-Host "  py -3 onepc.py host" -ForegroundColor Yellow
+Write-Host "Windows setup complete. Start Hive host with:" -ForegroundColor Green
+Write-Host "  .\hive.cmd pair --role host" -ForegroundColor Yellow
+Write-Host "  .\hive.cmd host" -ForegroundColor Yellow

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Download, verify (pinned SHA-256 + Apple codesign Team ID), and install OnePC's tools on macOS.
+# Download, verify (pinned SHA-256 + Apple codesign Team ID), build Hive (Java 21), and install Hive's tools on macOS.
 # Usage:
 #   ./scripts/setup_macos.sh --mic-only
 #   ./scripts/setup_macos.sh --full
 #   ./scripts/setup_macos.sh --no-sudo-only   # installs Moonlight + Deskflow without sudo
 set -euo pipefail
 
-export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH="/opt/homebrew/opt/openjdk@21/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+export HOMEBREW_NO_ASK=1
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DESKFLOW_VERSION="v1.27.0"
@@ -25,7 +26,7 @@ for arg in "$@"; do
   esac
 done
 
-TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/onepc-setup.XXXXXX")"
+TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/hive-setup.XXXXXX")"
 cleanup() {
   if [ -d "$TMP_WORK/mnt" ]; then
     hdiutil detach "$TMP_WORK/mnt" -quiet 2>/dev/null || true
@@ -33,6 +34,27 @@ cleanup() {
   rm -rf "$TMP_WORK"
 }
 trap cleanup EXIT
+
+find_java21() {
+  local candidates=(
+    "${JAVA_HOME:-}/bin/java"
+    "/opt/homebrew/opt/openjdk@21/bin/java"
+    "/opt/homebrew/opt/openjdk/bin/java"
+    "/usr/local/opt/openjdk@21/bin/java"
+    "$(command -v java || true)"
+  )
+  for c in "${candidates[@]}"; do
+    if [ -n "$c" ] && [ -x "$c" ] && "$c" -version >/dev/null 2>&1; then
+      local ver
+      ver="$("$c" -version 2>&1 | awk -F'"' '/version/{print $2}' | cut -d. -f1)"
+      if [ -n "$ver" ] && [ "$ver" -ge 21 ] 2>/dev/null; then
+        echo "$c"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
 
 verify_deskflow_signature() {
   echo "==> Verifying Apple Developer ID signature of /Applications/Deskflow.app..."
@@ -85,10 +107,27 @@ install_deskflow_dmg() {
   echo "==> Installed /Applications/Deskflow.app"
 }
 
-echo "==> [OnePC macOS] Mode: $MODE"
+echo "==> [Hive macOS] Mode: $MODE"
 
-echo "==> Ensuring vetted cryptography dependency is installed..."
-python3 -m pip install --user --quiet "cryptography>=42.0"
+JAVA_BIN="$(find_java21 || true)"
+if [ -z "$JAVA_BIN" ] || ! command -v mvn >/dev/null 2>&1; then
+  if command -v brew >/dev/null 2>&1; then
+    echo "==> Installing OpenJDK 21 + Maven via Homebrew..."
+    brew install openjdk@21 maven
+    JAVA_BIN="$(find_java21 || true)"
+  else
+    echo "ERROR: Java 21+ and Maven are required. Install Homebrew (https://brew.sh) or OpenJDK 21 + Maven." >&2
+    exit 1
+  fi
+fi
+
+if [ -z "$JAVA_BIN" ]; then
+  echo "ERROR: Java 21+ executable not found after installation." >&2
+  exit 1
+fi
+
+echo "==> Building Hive JAR (Java 21, zero runtime dependencies)..."
+JAVA_HOME="$(cd "$(dirname "$JAVA_BIN")/.." && pwd)" mvn -f "${REPO_ROOT}/pom.xml" -q package -DskipTests
 
 if [ "$MODE" = "full" ] || [ "$MODE" = "no-sudo-only" ]; then
   if command -v brew >/dev/null 2>&1; then
@@ -122,5 +161,5 @@ echo "macOS setup complete."
 echo "1) Open Longcable -> toggle ON 'Share the Mac's microphone' (click Allow on Microphone + Local Network)."
 echo "2) In System Settings -> Privacy & Security -> Accessibility, enable Deskflow and Terminal (for KVM)."
 echo "3) Pair without exposing tokens in shell history, then start:"
-echo "     python3 onepc.py pair --role satellite"
-echo "     python3 onepc.py satellite"
+echo "     ./hive pair --role satellite"
+echo "     ./hive satellite"
