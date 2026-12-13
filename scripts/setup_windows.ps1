@@ -4,6 +4,7 @@
 .EXAMPLE
   .\scripts\setup_windows.ps1 -MicOnly -ConfigureFirewall
   .\scripts\setup_windows.ps1 -Full -ConfigureFirewall
+  .\scripts\setup_windows.ps1 -Full -ConfigureFirewall -AllowPublicLocalSubnet
   .\scripts\setup_windows.ps1 -Full -DownloadOnly
 #>
 [CmdletBinding()]
@@ -12,15 +13,22 @@ param(
     [switch]$Full,
     [switch]$DownloadOnly,
     [switch]$ConfigureFirewall,
+    [switch]$AllowPublicLocalSubnet,
     [switch]$RegisterStartup
 )
 
 $ErrorActionPreference = "Stop"
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
+} catch {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+}
 
 if (-not $MicOnly -and -not $Full) {
     $MicOnly = $true
 }
+$setupMode = if ($Full) { "Full" } elseif ($MicOnly) { "MicOnly" } else { "MicOnly" }
+Write-Host "==> [Hive Windows] Mode: $setupMode" -ForegroundColor Cyan
 
 # Pinned upstream releases with verified official GitHub Release SHA-256 digests
 $Pinned = @{
@@ -45,6 +53,14 @@ $Pinned = @{
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $dlDir = Join-Path $env:TEMP "hive-installers"
 New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
+
+function Get-JavaMajorVersion([string]$JavaExePath) {
+    $verLines = & $JavaExePath -version 2>&1 | Out-String
+    if ($verLines -match 'version "(\d+)') {
+        return [int]$Matches[1]
+    }
+    return 0
+}
 
 function Get-VerifiedArtifact([hashtable]$Spec) {
     $dest = Join-Path $dlDir $Spec.Name
@@ -76,7 +92,7 @@ function Get-VerifiedArtifact([hashtable]$Spec) {
     return $dest
 }
 
-# 1. Phase 1: Signed USB/IP Windows Client (WHLK-signed; no Test Signing required)
+# 1. Phase 1: Signed USB/IP Windows Client (WHQL-signed; no Test Signing required)
 $hasUsbip = (-not $DownloadOnly) -and [bool](
     (Get-Command usbip.exe -ErrorAction SilentlyContinue) -or
     (Test-Path "C:\Program Files\USBip\usbip.exe") -or
@@ -110,12 +126,27 @@ if ($DownloadOnly) {
 }
 
 Write-Host "==> Checking Java 21+ and building Hive JAR via Maven..." -ForegroundColor Cyan
-$javaCmd = Get-Command java.exe -ErrorAction SilentlyContinue
-$mvnCmd = Get-Command mvn -ErrorAction SilentlyContinue
-if (-not $javaCmd) {
-    throw "Java 21+ not found on PATH. Install Eclipse Temurin JDK 21 before continuing."
+$javaExe = $null
+if ($env:JAVA_HOME -and (Test-Path (Join-Path $env:JAVA_HOME "bin\java.exe"))) {
+    $javaExe = Join-Path $env:JAVA_HOME "bin\java.exe"
 }
-if (-not $mvnCmd) {
+if ($null -eq $javaExe) {
+    $javaCmd = Get-Command java.exe -ErrorAction SilentlyContinue
+    if ($null -ne $javaCmd) {
+        $javaExe = $javaCmd.Source
+    }
+}
+if ($null -eq $javaExe) {
+    throw "Java 21+ not found on PATH or JAVA_HOME. Install Eclipse Temurin JDK 21 before continuing."
+}
+$javaMajor = Get-JavaMajorVersion -JavaExePath $javaExe
+if ($javaMajor -lt 21) {
+    throw "Hive requires Java 21+ (found major version $javaMajor at $javaExe). Install Eclipse Temurin JDK 21."
+}
+Write-Host "    Java $javaMajor verified at $javaExe" -ForegroundColor Green
+
+$mvnCmd = Get-Command mvn -ErrorAction SilentlyContinue
+if ($null -eq $mvnCmd) {
     throw "Maven (mvn) not found on PATH. Install Maven 3.9+ before continuing."
 }
 mvn -f (Join-Path $repoRoot "pom.xml") -q package -DskipTests
@@ -123,13 +154,13 @@ if ($LASTEXITCODE -ne 0) {
     throw "Maven build failed with exit code $LASTEXITCODE."
 }
 
-if ($usbipInstaller) {
+if ($null -ne $usbipInstaller) {
     Write-Host "==> Installing usbip-win2 (Inno Setup, verified publisher & SHA-256)..." -ForegroundColor Cyan
     Start-Process -FilePath $usbipInstaller -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait
 }
 
 if ($Full) {
-    if ($apolloInstaller) {
+    if ($null -ne $apolloInstaller) {
         Write-Host "==> Installing Apollo (NSIS, SHA-256 verified)..." -ForegroundColor Cyan
         Start-Process -FilePath $apolloInstaller -ArgumentList "/S" -Wait
     }
@@ -141,51 +172,72 @@ if ($Full) {
 }
 
 if ($ConfigureFirewall) {
-    Write-Host "==> Configuring LocalSubnet-only Windows Firewall rules for Hive..." -ForegroundColor Cyan
+    $fwProfile = if ($AllowPublicLocalSubnet) { "Private,Public" } else { "Private" }
+    Write-Host "==> Configuring port- and program-scoped Windows Firewall rules for Hive (Profile: $fwProfile, LocalSubnet only)..." -ForegroundColor Cyan
     $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator
     )
     if (-not $isAdmin) {
         Write-Warning "Re-run PowerShell as Administrator to add firewall rules."
     } else {
-        foreach ($prog in @("*java.exe", "*javaw.exe")) {
-            Get-NetFirewallApplicationFilter -Program $prog -ErrorAction SilentlyContinue |
-                Get-NetFirewallRule -ErrorAction SilentlyContinue |
-                Where-Object { $_.Action -eq "Block" } |
-                Remove-NetFirewallRule -ErrorAction SilentlyContinue
-        }
-        foreach ($ruleName in @(
+        # Remove only Hive's own named rules (never touch unrelated Java Block/Allow rules)
+        $hiveRuleNames = @(
             "Hive LAN Discovery (UDP 47820)",
             "Hive LAN RPC & Bench (TCP 47821,47823)",
             "Hive Java Host (java.exe)",
-            "Hive Java Host (javaw.exe)"
-        )) {
+            "Hive Java Host (javaw.exe)",
+            "Hive LAN Discovery (UDP 47820 - java.exe)",
+            "Hive LAN Discovery (UDP 47820 - javaw.exe)",
+            "Hive LAN RPC & Bench (TCP 47821,47823 - java.exe)",
+            "Hive LAN RPC & Bench (TCP 47821,47823 - javaw.exe)"
+        )
+        foreach ($ruleName in $hiveRuleNames) {
             Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
         }
-        New-NetFirewallRule -DisplayName "Hive LAN Discovery (UDP 47820)" -Direction Inbound -Protocol UDP -LocalPort 47820 -RemoteAddress LocalSubnet -Profile Any -Action Allow -ErrorAction SilentlyContinue | Out-Null
-        New-NetFirewallRule -DisplayName "Hive LAN RPC & Bench (TCP 47821,47823)" -Direction Inbound -Protocol TCP -LocalPort 47821,47823 -RemoteAddress LocalSubnet -Profile Any -Action Allow -ErrorAction SilentlyContinue | Out-Null
-        $javaExe = $javaCmd.Source
+
         $javawExe = Join-Path (Split-Path -Parent $javaExe) "javaw.exe"
-        if ($javaExe -and (Test-Path $javaExe)) {
-            New-NetFirewallRule -DisplayName "Hive Java Host (java.exe)" -Direction Inbound -Program $javaExe -RemoteAddress LocalSubnet -Profile Any -Action Allow -ErrorAction SilentlyContinue | Out-Null
+        $javaPrograms = @(@{ Label = "java.exe"; Path = $javaExe })
+        if (Test-Path $javawExe) {
+            $javaPrograms += @{ Label = "javaw.exe"; Path = $javawExe }
         }
-        if ($javawExe -and (Test-Path $javawExe)) {
-            New-NetFirewallRule -DisplayName "Hive Java Host (javaw.exe)" -Direction Inbound -Program $javawExe -RemoteAddress LocalSubnet -Profile Any -Action Allow -ErrorAction SilentlyContinue | Out-Null
+        foreach ($entry in $javaPrograms) {
+            New-NetFirewallRule `
+                -DisplayName "Hive LAN Discovery (UDP 47820 - $($entry.Label))" `
+                -Direction Inbound `
+                -Program $entry.Path `
+                -Protocol UDP `
+                -LocalPort 47820 `
+                -RemoteAddress LocalSubnet `
+                -Profile $fwProfile `
+                -Action Allow `
+                -ErrorAction Stop | Out-Null
+
+            New-NetFirewallRule `
+                -DisplayName "Hive LAN RPC & Bench (TCP 47821,47823 - $($entry.Label))" `
+                -Direction Inbound `
+                -Program $entry.Path `
+                -Protocol TCP `
+                -LocalPort 47821,47823 `
+                -RemoteAddress LocalSubnet `
+                -Profile $fwProfile `
+                -Action Allow `
+                -ErrorAction Stop | Out-Null
         }
-        Write-Host "Firewall rules added (restricted strictly to LocalSubnet)." -ForegroundColor Green
+        Write-Host "Firewall rules added (UDP 47820 + TCP 47821,47823 for Java 21 on $fwProfile LocalSubnet)." -ForegroundColor Green
     }
 }
 
 if ($RegisterStartup) {
-    $javaw = (Get-Command javaw.exe -ErrorAction SilentlyContinue).Source
-    if (-not $javaw) {
-        $javaw = Join-Path (Split-Path -Parent $javaCmd.Source) "javaw.exe"
+    $javaw = Join-Path (Split-Path -Parent $javaExe) "javaw.exe"
+    if (-not (Test-Path $javaw)) {
+        $javaw = $javaExe
     }
     $jarPath = Join-Path $repoRoot "target\hive.jar"
     $action = New-ScheduledTaskAction -Execute $javaw -Argument "-jar `"$jarPath`" host --no-browser" -WorkingDirectory $repoRoot
-    $trigger = New-ScheduledTaskTrigger -AtLogOn
-    Register-ScheduledTask -TaskName "Hive-Windows-Host" -Action $action -Trigger $trigger -Force | Out-Null
-    Write-Host "Registered logon task 'Hive-Windows-Host'." -ForegroundColor Green
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+    Register-ScheduledTask -TaskName "Hive-Windows-Host" -Action $action -Trigger $trigger -Principal $principal -Force | Out-Null
+    Write-Host "Registered user-level logon task 'Hive-Windows-Host'." -ForegroundColor Green
 }
 
 Write-Host ""
