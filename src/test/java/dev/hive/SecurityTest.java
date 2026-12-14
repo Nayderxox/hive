@@ -11,6 +11,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.AclEntry;
 import java.nio.file.attribute.AclEntryType;
 import java.nio.file.attribute.AclFileAttributeView;
+import java.nio.file.attribute.GroupPrincipal;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -161,10 +162,25 @@ class SecurityTest {
         if (Security.isWindows()) {
             AclFileAttributeView view = Files.getFileAttributeView(secret, AclFileAttributeView.class);
             if (view != null) {
+                assertFalse(
+                    view.getOwner() instanceof GroupPrincipal,
+                    "Expected user principal rather than group owner, got: " + view.getOwner()
+                );
                 List<AclEntry> acl = view.getAcl();
                 assertEquals(1, acl.size(), "Expected single owner-only NTFS ACE, got: " + acl);
                 assertEquals(view.getOwner(), acl.get(0).principal());
                 assertEquals(AclEntryType.ALLOW, acl.get(0).type());
+            }
+            AclFileAttributeView dirView = Files.getFileAttributeView(secret.getParent(), AclFileAttributeView.class);
+            if (dirView != null) {
+                assertFalse(
+                    dirView.getOwner() instanceof GroupPrincipal,
+                    "Expected user principal rather than group owner on dir, got: " + dirView.getOwner()
+                );
+                List<AclEntry> dirAcl = dirView.getAcl();
+                assertEquals(1, dirAcl.size(), "Expected single owner-only NTFS ACE on dir, got: " + dirAcl);
+                assertEquals(dirView.getOwner(), dirAcl.get(0).principal());
+                assertEquals(AclEntryType.ALLOW, dirAcl.get(0).type());
             }
         } else {
             assertEquals(

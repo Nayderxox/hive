@@ -28,8 +28,11 @@ out/
 # Runtime secrets, configs, and logs (never commit)
 .hive/
 config.json
+runtime.json
 *.conf
 *.log
+*.log.old
+*.log.prev
 *.pem
 *.key
 

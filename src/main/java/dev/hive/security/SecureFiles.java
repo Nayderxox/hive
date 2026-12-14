@@ -17,9 +17,11 @@ import java.nio.file.attribute.AclEntryPermission;
 import java.nio.file.attribute.AclEntryType;
 import java.nio.file.attribute.AclFileAttributeView;
 import java.nio.file.attribute.FileAttribute;
+import java.nio.file.attribute.GroupPrincipal;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
+import java.nio.file.attribute.UserPrincipalLookupService;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
@@ -200,7 +202,7 @@ public final class SecureFiles {
         }
         if (Security.isWindows()) {
             try {
-                UserPrincipal owner = Files.getOwner(parentDir);
+                UserPrincipal owner = resolveWindowsOwnerPrincipal(parentDir, Files.getOwner(parentDir));
                 if (owner != null) {
                     List<AclEntry> acl = List.of(buildOwnerAclEntry(owner, false));
                     return new FileAttribute<?>[] {
@@ -252,14 +254,58 @@ public final class SecureFiles {
             if (view == null) {
                 return;
             }
-            UserPrincipal owner = view.getOwner();
-            if (owner == null) {
+            UserPrincipal currentOwner = view.getOwner();
+            UserPrincipal targetOwner = resolveWindowsOwnerPrincipal(path, currentOwner);
+            if (targetOwner == null) {
                 return;
             }
-            view.setAcl(List.of(buildOwnerAclEntry(owner, isDir)));
+            if (!targetOwner.equals(currentOwner)) {
+                try {
+                    view.setOwner(targetOwner);
+                } catch (IOException | UnsupportedOperationException ignored) {
+                    // Proceed to apply owner-only ACL even if process cannot reassign owner
+                }
+            }
+            view.setAcl(List.of(buildOwnerAclEntry(targetOwner, isDir)));
         } catch (IOException | UnsupportedOperationException ignored) {
             // Non-NTFS Windows filesystem (e.g. FAT32/exFAT)
         }
+    }
+
+    /**
+     * Resolves a concrete user principal rather than {@code BUILTIN\Administrators} when running elevated on Windows,
+     * so subsequent non-elevated runs as the same user do not lose access to {@code ~/.hive}.
+     */
+    static UserPrincipal resolveWindowsOwnerPrincipal(Path path, UserPrincipal currentOwner) {
+        if (currentOwner != null && !(currentOwner instanceof GroupPrincipal)) {
+            return currentOwner;
+        }
+        String userName = System.getProperty("user.name");
+        if (userName == null || userName.isBlank()) {
+            return currentOwner;
+        }
+        UserPrincipalLookupService lookup = path.getFileSystem().getUserPrincipalLookupService();
+        String domain = System.getenv("USERDOMAIN");
+        if (domain != null && !domain.isBlank()) {
+            UserPrincipal domainUser = lookupNonGroupPrincipal(lookup, domain.trim() + "\\" + userName.trim());
+            if (domainUser != null) {
+                return domainUser;
+            }
+        }
+        UserPrincipal bareUser = lookupNonGroupPrincipal(lookup, userName.trim());
+        return bareUser != null ? bareUser : currentOwner;
+    }
+
+    private static UserPrincipal lookupNonGroupPrincipal(UserPrincipalLookupService lookup, String name) {
+        try {
+            UserPrincipal principal = lookup.lookupPrincipalByName(name);
+            if (principal != null && !(principal instanceof GroupPrincipal)) {
+                return principal;
+            }
+        } catch (IOException | UnsupportedOperationException ignored) {
+            // Principal lookup unavailable or did not match a user account
+        }
+        return null;
     }
 
     private static AclEntry buildOwnerAclEntry(UserPrincipal owner, boolean isDir) {
