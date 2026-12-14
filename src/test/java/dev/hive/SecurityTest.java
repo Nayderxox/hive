@@ -228,7 +228,7 @@ class SecurityTest {
         Path badPort = tmp.resolve("bad-port.json");
         Files.writeString(
             badPort,
-            "{\"pair_token\":\"0123456789abcdef0123456789abcdef\",\"rpc_port\":70000}",
+            "{\"pair_token\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"rpc_port\":70000}",
             StandardCharsets.UTF_8
         );
         assertThrows(IllegalArgumentException.class, () -> HiveConfig.load(badPort, false));
@@ -236,7 +236,7 @@ class SecurityTest {
         Path badIp = tmp.resolve("bad-ip.json");
         Files.writeString(
             badIp,
-            "{\"pair_token\":\"0123456789abcdef0123456789abcdef\",\"peer_ip\":\"169.254.169.254\"}",
+            "{\"pair_token\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"peer_ip\":\"169.254.169.254\"}",
             StandardCharsets.UTF_8
         );
         assertThrows(IllegalArgumentException.class, () -> HiveConfig.load(badIp, false));
@@ -244,7 +244,7 @@ class SecurityTest {
         Path badBackend = tmp.resolve("bad-backend.json");
         Files.writeString(
             badBackend,
-            "{\"pair_token\":\"0123456789abcdef0123456789abcdef\",\"mic_backend\":\"evil\"}",
+            "{\"pair_token\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"mic_backend\":\"evil\"}",
             StandardCharsets.UTF_8
         );
         assertThrows(IllegalArgumentException.class, () -> HiveConfig.load(badBackend, false));

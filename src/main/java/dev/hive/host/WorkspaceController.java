@@ -21,11 +21,36 @@ import java.util.function.Supplier;
 
 /**
  * Synchronized workspace mode state machine (Standalone / Extend / SSH-only fail-closed KVM).
- * Always binds Deskflow strictly to {@code 127.0.0.1:24800} behind OpenSSH reverse forwarding
- * and tears down all partially started subprocesses on any startup or RPC failure.
+ * Tracks explicit transition states, verifies Apollo and Moonlight/Deskflow startup health,
+ * tears down all local and remote subprocesses on failure, and keeps failed states recoverable.
  */
 public final class WorkspaceController {
     private static final int DESKFLOW_PORT = 24800;
+    private static final int WIN_ERROR_SERVICE_ALREADY_RUNNING = 1056;
+    private static final int DEFAULT_APOLLO_VERIFY_ATTEMPTS = 5;
+    private static final long DEFAULT_APOLLO_VERIFY_DELAY_MS = 400L;
+
+    /** Immutable snapshot of workspace mode and transition health. */
+    public record WorkspaceStatusSnapshot(
+        WorkspaceMode mode,
+        WorkspaceTransitionState transitionState,
+        WorkspaceMode targetMode,
+        String lastError
+    ) {
+        public WorkspaceStatusSnapshot {
+            mode = mode != null ? mode : WorkspaceMode.STANDALONE;
+            transitionState = transitionState != null ? transitionState : WorkspaceTransitionState.IDLE;
+            lastError = lastError != null ? lastError : "";
+        }
+
+        public static WorkspaceStatusSnapshot idle() {
+            return new WorkspaceStatusSnapshot(WorkspaceMode.STANDALONE, WorkspaceTransitionState.IDLE, null, "");
+        }
+
+        public boolean isOperational() {
+            return mode != WorkspaceMode.STANDALONE && transitionState == WorkspaceTransitionState.OPERATIONAL;
+        }
+    }
 
     private final ReentrantLock lock = new ReentrantLock();
     private final Supplier<HiveConfig> configSupplier;
@@ -41,8 +66,10 @@ public final class WorkspaceController {
     private final boolean allowLoopbackPeers;
     private final long deskflowStartDelayMs;
     private final long tunnelStartDelayMs;
+    private final int apolloVerifyAttempts;
+    private final long apolloVerifyDelayMs;
 
-    private volatile WorkspaceMode currentMode = WorkspaceMode.STANDALONE;
+    private volatile WorkspaceStatusSnapshot statusSnapshot = WorkspaceStatusSnapshot.idle();
     private volatile Process deskflowProc;
     private volatile Process kvmTunnelProc;
 
@@ -61,6 +88,42 @@ public final class WorkspaceController {
         long deskflowStartDelayMs,
         long tunnelStartDelayMs
     ) {
+        this(
+            configSupplier,
+            peerSupplier,
+            satelliteCaller,
+            awakeSync,
+            logger,
+            configDir,
+            processRunner,
+            processStarter,
+            deskflowFinder,
+            serviceChecker,
+            allowLoopbackPeers,
+            deskflowStartDelayMs,
+            tunnelStartDelayMs,
+            DEFAULT_APOLLO_VERIFY_ATTEMPTS,
+            (deskflowStartDelayMs == 0L && tunnelStartDelayMs == 0L) ? 0L : DEFAULT_APOLLO_VERIFY_DELAY_MS
+        );
+    }
+
+    public WorkspaceController(
+        Supplier<HiveConfig> configSupplier,
+        Supplier<PeerState.PeerSnapshot> peerSupplier,
+        HiveHost.RpcCaller satelliteCaller,
+        Runnable awakeSync,
+        Consumer<String> logger,
+        Path configDir,
+        ProcessUtil.ProcessRunner processRunner,
+        MicUsbController.ProcessStarter processStarter,
+        Supplier<String> deskflowFinder,
+        Function<List<String>, Map<String, Object>> serviceChecker,
+        boolean allowLoopbackPeers,
+        long deskflowStartDelayMs,
+        long tunnelStartDelayMs,
+        int apolloVerifyAttempts,
+        long apolloVerifyDelayMs
+    ) {
         this.configSupplier = Objects.requireNonNull(configSupplier, "configSupplier");
         this.peerSupplier = Objects.requireNonNull(peerSupplier, "peerSupplier");
         this.satelliteCaller = Objects.requireNonNull(satelliteCaller, "satelliteCaller");
@@ -74,10 +137,31 @@ public final class WorkspaceController {
         this.allowLoopbackPeers = allowLoopbackPeers;
         this.deskflowStartDelayMs = Math.max(0L, deskflowStartDelayMs);
         this.tunnelStartDelayMs = Math.max(0L, tunnelStartDelayMs);
+        this.apolloVerifyAttempts = Math.max(1, apolloVerifyAttempts);
+        this.apolloVerifyDelayMs = Math.max(0L, apolloVerifyDelayMs);
+    }
+
+    public WorkspaceStatusSnapshot getStatusSnapshot() {
+        WorkspaceStatusSnapshot snap = statusSnapshot;
+        if (snap.mode() == WorkspaceMode.KVM
+            && snap.transitionState() == WorkspaceTransitionState.OPERATIONAL
+            && (!isKvmRunning() || !isKvmTunnelRunning())) {
+            return new WorkspaceStatusSnapshot(
+                WorkspaceMode.STANDALONE,
+                WorkspaceTransitionState.FAILED,
+                WorkspaceMode.KVM,
+                "KVM process or SSH tunnel stopped unexpectedly"
+            );
+        }
+        return snap;
     }
 
     public WorkspaceMode getMode() {
-        return currentMode;
+        return getStatusSnapshot().mode();
+    }
+
+    public WorkspaceTransitionState getTransitionState() {
+        return getStatusSnapshot().transitionState();
     }
 
     public boolean isKvmRunning() {
@@ -90,38 +174,127 @@ public final class WorkspaceController {
         return p != null && p.isAlive();
     }
 
+    public Map<String, Object> recover() throws IOException {
+        return setMode(WorkspaceMode.STANDALONE);
+    }
+
     public Map<String, Object> setMode(WorkspaceMode mode) throws IOException {
         Objects.requireNonNull(mode, "mode");
         lock.lock();
         try {
+            WorkspaceStatusSnapshot prev = statusSnapshot;
             if (mode == WorkspaceMode.STANDALONE) {
+                WorkspaceTransitionState stepState = prev.transitionState() == WorkspaceTransitionState.FAILED
+                    ? WorkspaceTransitionState.RECOVERING
+                    : WorkspaceTransitionState.TRANSITIONING;
+                statusSnapshot = new WorkspaceStatusSnapshot(
+                    WorkspaceMode.STANDALONE,
+                    stepState,
+                    WorkspaceMode.STANDALONE,
+                    ""
+                );
                 stopExtendedScreenLocked();
                 stopKvmLocked();
-                currentMode = WorkspaceMode.STANDALONE;
+                statusSnapshot = WorkspaceStatusSnapshot.idle();
                 awakeSync.run();
                 logger.accept("Workspace mode -> Standalone");
-                return Map.of("mode", WorkspaceMode.STANDALONE.wireValue());
+                return Map.of(
+                    "mode", WorkspaceMode.STANDALONE.wireValue(),
+                    "transition_state", WorkspaceTransitionState.IDLE.wireValue()
+                );
             }
 
             if (mode == WorkspaceMode.EXTEND) {
+                statusSnapshot = new WorkspaceStatusSnapshot(
+                    WorkspaceMode.STANDALONE,
+                    WorkspaceTransitionState.TRANSITIONING,
+                    WorkspaceMode.EXTEND,
+                    ""
+                );
+                if (prev.mode() == WorkspaceMode.EXTEND || prev.transitionState() == WorkspaceTransitionState.FAILED) {
+                    stopExtendedScreenLocked();
+                }
                 stopKvmLocked();
-                Map<String, Object> res = startExtendedScreenLocked();
-                currentMode = WorkspaceMode.EXTEND;
-                awakeSync.run();
-                Map<String, Object> out = new LinkedHashMap<>();
-                out.put("mode", WorkspaceMode.EXTEND.wireValue());
-                out.putAll(res);
-                return out;
+                try {
+                    Map<String, Object> res = startExtendedScreenLocked();
+                    statusSnapshot = new WorkspaceStatusSnapshot(
+                        WorkspaceMode.EXTEND,
+                        WorkspaceTransitionState.OPERATIONAL,
+                        null,
+                        ""
+                    );
+                    awakeSync.run();
+                    Map<String, Object> out = new LinkedHashMap<>();
+                    out.put("mode", WorkspaceMode.EXTEND.wireValue());
+                    out.put("transition_state", WorkspaceTransitionState.OPERATIONAL.wireValue());
+                    out.putAll(res);
+                    return out;
+                } catch (IOException | RuntimeException e) {
+                    String err = safeErr(e);
+                    statusSnapshot = new WorkspaceStatusSnapshot(
+                        WorkspaceMode.STANDALONE,
+                        WorkspaceTransitionState.RECOVERING,
+                        WorkspaceMode.EXTEND,
+                        err
+                    );
+                    stopExtendedScreenLocked();
+                    stopKvmLocked();
+                    statusSnapshot = new WorkspaceStatusSnapshot(
+                        WorkspaceMode.STANDALONE,
+                        WorkspaceTransitionState.FAILED,
+                        WorkspaceMode.EXTEND,
+                        err
+                    );
+                    awakeSync.run();
+                    logger.accept("Workspace transition -> Extended Display failed: " + err);
+                    throw e;
+                }
             }
 
+            statusSnapshot = new WorkspaceStatusSnapshot(
+                WorkspaceMode.STANDALONE,
+                WorkspaceTransitionState.TRANSITIONING,
+                WorkspaceMode.KVM,
+                ""
+            );
             stopExtendedScreenLocked();
-            Map<String, Object> res = startKvmLocked();
-            currentMode = WorkspaceMode.KVM;
-            awakeSync.run();
-            Map<String, Object> out = new LinkedHashMap<>();
-            out.put("mode", WorkspaceMode.KVM.wireValue());
-            out.putAll(res);
-            return out;
+            if (prev.mode() == WorkspaceMode.KVM || prev.transitionState() == WorkspaceTransitionState.FAILED) {
+                stopKvmLocked();
+            }
+            try {
+                Map<String, Object> res = startKvmLocked();
+                statusSnapshot = new WorkspaceStatusSnapshot(
+                    WorkspaceMode.KVM,
+                    WorkspaceTransitionState.OPERATIONAL,
+                    null,
+                    ""
+                );
+                awakeSync.run();
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("mode", WorkspaceMode.KVM.wireValue());
+                out.put("transition_state", WorkspaceTransitionState.OPERATIONAL.wireValue());
+                out.putAll(res);
+                return out;
+            } catch (IOException | RuntimeException e) {
+                String err = safeErr(e);
+                statusSnapshot = new WorkspaceStatusSnapshot(
+                    WorkspaceMode.STANDALONE,
+                    WorkspaceTransitionState.RECOVERING,
+                    WorkspaceMode.KVM,
+                    err
+                );
+                stopKvmLocked();
+                stopExtendedScreenLocked();
+                statusSnapshot = new WorkspaceStatusSnapshot(
+                    WorkspaceMode.STANDALONE,
+                    WorkspaceTransitionState.FAILED,
+                    WorkspaceMode.KVM,
+                    err
+                );
+                awakeSync.run();
+                logger.accept("Workspace transition -> KVM failed: " + err);
+                throw e;
+            }
         } finally {
             lock.unlock();
         }
@@ -130,7 +303,40 @@ public final class WorkspaceController {
     public Map<String, Object> startKvmRaw() throws IOException {
         lock.lock();
         try {
-            return startKvmLocked();
+            statusSnapshot = new WorkspaceStatusSnapshot(
+                WorkspaceMode.STANDALONE,
+                WorkspaceTransitionState.TRANSITIONING,
+                WorkspaceMode.KVM,
+                ""
+            );
+            try {
+                Map<String, Object> res = startKvmLocked();
+                statusSnapshot = new WorkspaceStatusSnapshot(
+                    WorkspaceMode.KVM,
+                    WorkspaceTransitionState.OPERATIONAL,
+                    null,
+                    ""
+                );
+                awakeSync.run();
+                return res;
+            } catch (IOException | RuntimeException e) {
+                String err = safeErr(e);
+                statusSnapshot = new WorkspaceStatusSnapshot(
+                    WorkspaceMode.STANDALONE,
+                    WorkspaceTransitionState.RECOVERING,
+                    WorkspaceMode.KVM,
+                    err
+                );
+                stopKvmLocked();
+                statusSnapshot = new WorkspaceStatusSnapshot(
+                    WorkspaceMode.STANDALONE,
+                    WorkspaceTransitionState.FAILED,
+                    WorkspaceMode.KVM,
+                    err
+                );
+                awakeSync.run();
+                throw e;
+            }
         } finally {
             lock.unlock();
         }
@@ -138,20 +344,50 @@ public final class WorkspaceController {
 
     private Map<String, Object> startExtendedScreenLocked() throws IOException {
         HiveConfig cfg = configSupplier.get();
-        Map<String, Object> apollo = serviceChecker.apply(List.of("Apollo", "ApolloService", "SunshineService"));
+        List<String> apolloServices = List.of("Apollo", "ApolloService", "SunshineService");
+        Map<String, Object> apollo = serviceChecker.apply(apolloServices);
         if (!Json.asBoolean(apollo.get("installed"), false)) {
             throw new IllegalStateException(
                 "Apollo service not installed on Windows. Run scripts/setup_windows.ps1 -Full."
             );
         }
         String svcName = Json.asString(apollo.get("service_name"), "");
-        if (!Json.asBoolean(apollo.get("running"), false) && !svcName.isEmpty()) {
+        if (!Json.asBoolean(apollo.get("running"), false)) {
+            if (svcName.isEmpty()) {
+                throw new IllegalStateException("Apollo service name unavailable; cannot start Apollo.");
+            }
+            ProcessUtil.CommandResult startRes;
             try {
-                processRunner.run(List.of("sc", "start", svcName), null, 5);
+                startRes = processRunner.run(List.of("sc", "start", svcName), null, 5);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+                throw new IllegalStateException("Apollo service startup interrupted", e);
+            }
+            if (startRes.exitCode() != 0 && startRes.exitCode() != WIN_ERROR_SERVICE_ALREADY_RUNNING) {
+                String err = !startRes.stderr().isBlank() ? startRes.stderr().trim() : startRes.stdout().trim();
+                throw new IllegalStateException(
+                    "Failed to start Apollo service '" + svcName + "' (exit " + startRes.exitCode() + "): " + err
+                );
+            }
+
+            boolean running = false;
+            for (int attempt = 0; attempt < apolloVerifyAttempts; attempt++) {
+                apollo = serviceChecker.apply(apolloServices);
+                if (Json.asBoolean(apollo.get("running"), false)) {
+                    running = true;
+                    break;
+                }
+                if (attempt + 1 < apolloVerifyAttempts) {
+                    sleepQuietly(apolloVerifyDelayMs);
+                }
+            }
+            if (!running) {
+                throw new IllegalStateException(
+                    "Apollo service '" + svcName + "' did not reach RUNNING state after startup."
+                );
             }
         }
+
         String appName = Security.validateCliLabel(cfg.getMoonlightAppName(), "moonlight_app_name", false);
         Map<String, Object> params = new LinkedHashMap<>();
         params.put("app_name", appName);
@@ -161,6 +397,12 @@ public final class WorkspaceController {
         params.put("audio_on_mac", cfg.isMoonlightAudioOnMac());
 
         Map<String, Object> res = satelliteCaller.call("screen_start", params, 8.0);
+        if (!Json.asBoolean(res.get("started"), false)) {
+            throw new IllegalStateException("Moonlight failed to start on macOS satellite");
+        }
+        if (res.containsKey("healthy") && !Json.asBoolean(res.get("healthy"), false)) {
+            throw new IllegalStateException("Moonlight process exited or failed health check after launch");
+        }
         logger.accept(
             "Workspace mode -> Extended Display (audio on " + (cfg.isMoonlightAudioOnMac() ? "Mac" : "Windows") + ")"
         );
@@ -197,7 +439,7 @@ public final class WorkspaceController {
             throw new IllegalStateException("Deskflow not found on Windows. Run scripts/setup_windows.ps1 -Full.");
         }
 
-        stopKvmLocked();
+        cleanupLocalKvmProcessesLocked();
 
         PeerState.PeerSnapshot snap = peerSupplier.get();
         String rawMacName = !snap.nodeName().isEmpty()
@@ -268,6 +510,18 @@ public final class WorkspaceController {
                 Map.of("use_loopback", true, "mac_name", macName),
                 8.0
             );
+            if (satRes.containsKey("started") && !Json.asBoolean(satRes.get("started"), false)) {
+                throw new IllegalStateException("Satellite Deskflow client failed to start");
+            }
+            if (satRes.containsKey("healthy") && !Json.asBoolean(satRes.get("healthy"), false)) {
+                throw new IllegalStateException("Satellite Deskflow client failed health check after launch");
+            }
+            if (!startedDeskflow.isAlive()) {
+                throw new IllegalStateException("Deskflow server exited during satellite KVM startup");
+            }
+            if (!startedTunnel.isAlive()) {
+                throw new IllegalStateException("SSH tunnel exited during satellite KVM startup");
+            }
             logger.accept(
                 "Workspace mode -> Mouse & Keyboard KVM ('" + macName + "' on "
                     + cfg.getMacScreenEdge().wireValue() + ", SSH tunnel 127.0.0.1)"
@@ -279,7 +533,7 @@ public final class WorkspaceController {
             out.put("satellite", satRes);
             return out;
         } catch (IOException | RuntimeException e) {
-            cleanupLocalKvmProcessesLocked();
+            stopKvmLocked();
             throw e;
         }
     }
@@ -320,6 +574,11 @@ public final class WorkspaceController {
             );
         }
         return Security.validateIpAddress(raw, false, true, allowLoopbackPeers);
+    }
+
+    private static String safeErr(Throwable t) {
+        String msg = t.getMessage();
+        return (msg != null && !msg.isBlank()) ? Security.sanitizeLogMessage(msg) : t.getClass().getSimpleName();
     }
 
     private static void sleepQuietly(long millis) {

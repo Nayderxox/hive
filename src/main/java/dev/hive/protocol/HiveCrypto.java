@@ -100,8 +100,8 @@ public final class HiveCrypto {
         private final ConcurrentHashMap<String, SecretKeySpec> extraKeys = new ConcurrentHashMap<>();
 
         private KeyRing(String token) {
-            Security.validatePairToken(token);
-            byte[] ikm = token.getBytes(StandardCharsets.UTF_8);
+            String normalized = Security.validatePairToken(token);
+            byte[] ikm = normalized.getBytes(StandardCharsets.UTF_8);
             this.prk = hmacSha256(HKDF_SALT, ikm);
             this.rpcAead = new SecretKeySpec(expandScope("rpc-aead"), "ChaCha20");
             this.rpcHdr = new SecretKeySpec(expandScope("rpc-hdr"), "HmacSHA256");
@@ -203,8 +203,8 @@ public final class HiveCrypto {
     }
 
     public static byte[] deriveSubkey(String token, String purpose) {
-        Security.validatePairToken(token);
-        byte[] ikm = token.getBytes(StandardCharsets.UTF_8);
+        String normalized = Security.validatePairToken(token);
+        byte[] ikm = normalized.getBytes(StandardCharsets.UTF_8);
         byte[] info = (HKDF_INFO_PREFIX + purpose).getBytes(StandardCharsets.US_ASCII);
         return hkdfSha256(ikm, HKDF_SALT, info, 32);
     }

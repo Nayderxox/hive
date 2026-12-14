@@ -323,6 +323,120 @@ class DashboardServerTest {
         }
     }
 
+    @Test
+    void clipboardPauseResumeEndpointsEnforceCsrfAndExposeStatusWithoutLeakingClipboard(@TempDir Path tmp)
+        throws Exception {
+        HiveConfig cfg = new HiveConfig();
+        cfg.setRole(NodeRole.HOST);
+        cfg.setPairToken(TEST_TOKEN);
+        cfg.setPeerIp("10.0.0.22");
+        cfg.setClipboardAutoSync(true);
+
+        String secretClipboardText = "TOP_SECRET_CLIPBOARD_NEVER_EXPOSED";
+        HiveHost host = HostTestFactory.create(
+            cfg,
+            tmp.resolve("clip-dash.json"),
+            () -> secretClipboardText,
+            s -> { },
+            (method, params, timeout) -> Map.of("ok", true),
+            new FileTransferService(tmp.resolve("inbox")),
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            false,
+            0L,
+            0L
+        );
+
+        try (DashboardServer dash = new DashboardServer(host, 0)) {
+            int port = dash.start();
+            String authCookie = DashboardServer.SESSION_COOKIE_NAME + "=" + dash.getSessionToken();
+            HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+
+            // Missing CSRF rejected
+            HttpResponse<String> noCsrf = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/clipboard/pause"))
+                    .header("Content-Type", "application/json")
+                    .header("Cookie", authCookie)
+                    .POST(HttpRequest.BodyPublishers.ofString("{}"))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(403, noCsrf.statusCode());
+
+            // Pause via API
+            HttpResponse<String> paused = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/clipboard/pause"))
+                    .header("Content-Type", "application/json")
+                    .header("Cookie", authCookie)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .POST(HttpRequest.BodyPublishers.ofString("{}"))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, paused.statusCode());
+            assertEquals(true, Json.parseObject(paused.body()).get("paused"));
+
+            HttpResponse<String> statusPaused = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/status?reveal=1"))
+                    .header("Cookie", authCookie)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .GET()
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, statusPaused.statusCode());
+            Map<String, Object> pausedMods = Json.asMap(Json.parseObject(statusPaused.body()).get("modules"));
+            assertEquals(true, pausedMods.get("clipboard_paused"));
+            assertEquals("paused", pausedMods.get("clipboard_sync_state"));
+
+            // Resume via API
+            HttpResponse<String> resumed = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/clipboard/resume"))
+                    .header("Content-Type", "application/json")
+                    .header("Cookie", authCookie)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .POST(HttpRequest.BodyPublishers.ofString("{}"))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, resumed.statusCode());
+            assertEquals(false, Json.parseObject(resumed.body()).get("paused"));
+
+            // Push clipboard manually and verify raw clipboard contents never leak in status
+            HttpResponse<String> pushed = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/clipboard/push"))
+                    .header("Content-Type", "application/json")
+                    .header("Cookie", authCookie)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .POST(HttpRequest.BodyPublishers.ofString("{}"))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, pushed.statusCode());
+
+            HttpResponse<String> statusAfter = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/status?reveal=1"))
+                    .header("Cookie", authCookie)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .GET()
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, statusAfter.statusCode());
+            assertFalse(statusAfter.body().contains(secretClipboardText));
+        }
+    }
+
     private static String readUpTo(InputStream in, int maxBytes) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buf = new byte[1024];

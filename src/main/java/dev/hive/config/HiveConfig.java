@@ -30,6 +30,17 @@ public final class HiveConfig {
     public static final int MIN_MOONLIGHT_BITRATE_KBPS = 1000;
     public static final int MAX_MOONLIGHT_BITRATE_KBPS = 150000;
 
+    public record MigrationLoadResult(HiveConfig config, boolean existed, boolean hadLegacyOrInvalidToken) {
+        public MigrationLoadResult {
+            config = config != null ? config.copy() : null;
+        }
+
+        @Override
+        public HiveConfig config() {
+            return config != null ? config.copy() : null;
+        }
+    }
+
     private NodeRole role = NodeRole.HOST;
     private String nodeName = defaultNodeName();
     private String pairToken = Security.randomHex(32);
@@ -40,6 +51,7 @@ public final class HiveConfig {
     private int benchPort = DEFAULT_BENCH_PORT;
 
     private String peerIp = "";
+    private String bindAddress = "";
     private boolean enableUdpDiscovery = true;
 
     private MicBackend micBackend = MicBackend.LONGCABLE;
@@ -78,6 +90,7 @@ public final class HiveConfig {
         c.dashboardPort = this.dashboardPort;
         c.benchPort = this.benchPort;
         c.peerIp = this.peerIp;
+        c.bindAddress = this.bindAddress;
         c.enableUdpDiscovery = this.enableUdpDiscovery;
         c.micBackend = this.micBackend;
         c.autoAttachMic = this.autoAttachMic;
@@ -167,6 +180,22 @@ public final class HiveConfig {
 
     public void setPeerIp(String peerIp, boolean allowLoopback) {
         this.peerIp = Security.validateIpAddress(peerIp, true, true, allowLoopback);
+    }
+
+    public String getBindAddress() {
+        return bindAddress;
+    }
+
+    public String effectiveBindAddress() {
+        return bindAddress.isEmpty() ? "0.0.0.0" : bindAddress;
+    }
+
+    public void setBindAddress(String bindAddress) {
+        this.bindAddress = Security.validateBindAddress(bindAddress, true, false);
+    }
+
+    public void setBindAddress(String bindAddress, boolean allowLoopback) {
+        this.bindAddress = Security.validateBindAddress(bindAddress, true, allowLoopback);
     }
 
     public boolean isEnableUdpDiscovery() {
@@ -363,6 +392,7 @@ public final class HiveConfig {
         Security.validateTcpPort(dashboardPort);
         Security.validateTcpPort(benchPort);
         peerIp = Security.validateIpAddress(peerIp, true, true, allowLoopbackPeer);
+        bindAddress = Security.validateBindAddress(bindAddress, true, allowLoopbackPeer);
         Objects.requireNonNull(micBackend, "mic_backend");
         Objects.requireNonNull(micMatchKeywords, "mic_match_keywords");
         micbridgeWinDevice = Security.validateCliLabel(micbridgeWinDevice, "micbridge_win_device", false);
@@ -409,6 +439,7 @@ public final class HiveConfig {
         map.put("dashboard_port", dashboardPort);
         map.put("bench_port", benchPort);
         map.put("peer_ip", peerIp);
+        map.put("bind_address", bindAddress);
         map.put("enable_udp_discovery", enableUdpDiscovery);
         map.put("mic_backend", micBackend.wireValue());
         map.put("auto_attach_mic", autoAttachMic);
@@ -447,98 +478,149 @@ public final class HiveConfig {
         if (Files.exists(target)) {
             String rawText = Files.readString(target, StandardCharsets.UTF_8);
             Map<String, Object> raw = Json.parseObject(rawText);
-            HiveConfig cfg = new HiveConfig();
-            if (raw.containsKey("role") && raw.get("role") != null) {
-                cfg.setRole(NodeRole.fromWire(Json.asString(raw.get("role"), "")));
-            }
-            if (raw.containsKey("node_name") && raw.get("node_name") != null) {
-                cfg.setNodeName(Json.asString(raw.get("node_name"), cfg.nodeName));
-            }
+            HiveConfig cfg = parseRawFields(raw);
             if (raw.containsKey("pair_token") && raw.get("pair_token") != null) {
-                cfg.setPairToken(Json.asString(raw.get("pair_token"), ""));
+                String rawToken = Json.asString(raw.get("pair_token"), "");
+                try {
+                    cfg.setPairToken(rawToken);
+                } catch (IllegalArgumentException e) {
+                    if (Security.isLegacyPairToken(rawToken)) {
+                        throw new IllegalArgumentException(
+                            "Legacy pair_token detected in " + target
+                                + ". HIVE_V4 requires a 256-bit (64-char hex) pair_token. "
+                                + "Migrate with: 'hive pair --role host --migrate-token' on Windows, "
+                                + "then 'hive pair --role satellite --migrate-token' on macOS.",
+                            e
+                        );
+                    }
+                    throw new IllegalArgumentException(
+                        "Invalid pair_token in " + target + ": " + e.getMessage()
+                            + ". Re-pair with 'hive pair --role <host|satellite> --migrate-token'.",
+                        e
+                    );
+                }
             }
-            if (raw.containsKey("discovery_port") && raw.get("discovery_port") != null) {
-                cfg.setDiscoveryPort(Json.asInt(raw.get("discovery_port"), cfg.discoveryPort));
-            }
-            if (raw.containsKey("rpc_port") && raw.get("rpc_port") != null) {
-                cfg.setRpcPort(Json.asInt(raw.get("rpc_port"), cfg.rpcPort));
-            }
-            if (raw.containsKey("dashboard_port") && raw.get("dashboard_port") != null) {
-                cfg.setDashboardPort(Json.asInt(raw.get("dashboard_port"), cfg.dashboardPort));
-            }
-            if (raw.containsKey("bench_port") && raw.get("bench_port") != null) {
-                cfg.setBenchPort(Json.asInt(raw.get("bench_port"), cfg.benchPort));
-            }
-            if (raw.containsKey("peer_ip") && raw.get("peer_ip") != null) {
-                cfg.setPeerIp(Json.asString(raw.get("peer_ip"), ""));
-            }
-            if (raw.containsKey("enable_udp_discovery") && raw.get("enable_udp_discovery") != null) {
-                cfg.setEnableUdpDiscovery(Json.asBoolean(raw.get("enable_udp_discovery"), cfg.enableUdpDiscovery));
-            }
-            if (raw.containsKey("mic_backend") && raw.get("mic_backend") != null) {
-                cfg.setMicBackend(MicBackend.fromWire(Json.asString(raw.get("mic_backend"), "")));
-            }
-            if (raw.containsKey("auto_attach_mic") && raw.get("auto_attach_mic") != null) {
-                cfg.setAutoAttachMic(Json.asBoolean(raw.get("auto_attach_mic"), cfg.autoAttachMic));
-            }
-            if (raw.containsKey("keep_mac_awake") && raw.get("keep_mac_awake") != null) {
-                cfg.setKeepMacAwake(Json.asBoolean(raw.get("keep_mac_awake"), cfg.keepMacAwake));
-            }
-            if (raw.containsKey("mic_match_keywords") && raw.get("mic_match_keywords") != null) {
-                cfg.setMicMatchKeywords(Json.asStringList(raw.get("mic_match_keywords")));
-            }
-            if (raw.containsKey("micbridge_win_device") && raw.get("micbridge_win_device") != null) {
-                cfg.setMicbridgeWinDevice(Json.asString(raw.get("micbridge_win_device"), ""));
-            }
-            if (raw.containsKey("micbridge_mac_device") && raw.get("micbridge_mac_device") != null) {
-                cfg.setMicbridgeMacDevice(Json.asString(raw.get("micbridge_mac_device"), ""));
-            }
-            if (raw.containsKey("moonlight_app_name") && raw.get("moonlight_app_name") != null) {
-                cfg.setMoonlightAppName(Json.asString(raw.get("moonlight_app_name"), ""));
-            }
-            if (raw.containsKey("moonlight_fps") && raw.get("moonlight_fps") != null) {
-                cfg.setMoonlightFps(Json.asInt(raw.get("moonlight_fps"), cfg.moonlightFps));
-            }
-            if (raw.containsKey("moonlight_bitrate_kbps") && raw.get("moonlight_bitrate_kbps") != null) {
-                cfg.setMoonlightBitrateKbps(Json.asInt(raw.get("moonlight_bitrate_kbps"), cfg.moonlightBitrateKbps));
-            }
-            if (raw.containsKey("moonlight_display_mode") && raw.get("moonlight_display_mode") != null) {
-                cfg.setMoonlightDisplayMode(DisplayMode.fromWire(Json.asString(raw.get("moonlight_display_mode"), "")));
-            }
-            if (raw.containsKey("moonlight_audio_on_mac") && raw.get("moonlight_audio_on_mac") != null) {
-                cfg.setMoonlightAudioOnMac(Json.asBoolean(raw.get("moonlight_audio_on_mac"), cfg.moonlightAudioOnMac));
-            }
-            if (raw.containsKey("mac_screen_edge") && raw.get("mac_screen_edge") != null) {
-                cfg.setMacScreenEdge(ScreenEdge.fromWire(Json.asString(raw.get("mac_screen_edge"), "")));
-            }
-            if (raw.containsKey("mac_ssh_user") && raw.get("mac_ssh_user") != null) {
-                cfg.setMacSshUser(Json.asString(raw.get("mac_ssh_user"), ""));
-            }
-            if (raw.containsKey("win_ssh_user") && raw.get("win_ssh_user") != null) {
-                cfg.setWinSshUser(Json.asString(raw.get("win_ssh_user"), ""));
-            }
-            if (raw.containsKey("mac_repo_dir") && raw.get("mac_repo_dir") != null) {
-                cfg.setMacRepoDir(Json.asString(raw.get("mac_repo_dir"), ""));
-            }
-            if (raw.containsKey("trusted_auto_boot") && raw.get("trusted_auto_boot") != null) {
-                cfg.setTrustedAutoBoot(Json.asBoolean(raw.get("trusted_auto_boot"), cfg.trustedAutoBoot));
-            }
-            if (raw.containsKey("trusted_auto_connect_mic") && raw.get("trusted_auto_connect_mic") != null) {
-                cfg.setTrustedAutoConnectMic(Json.asBoolean(raw.get("trusted_auto_connect_mic"), cfg.trustedAutoConnectMic));
-            }
-            if (raw.containsKey("trusted_auto_connect_kvm") && raw.get("trusted_auto_connect_kvm") != null) {
-                cfg.setTrustedAutoConnectKvm(Json.asBoolean(raw.get("trusted_auto_connect_kvm"), cfg.trustedAutoConnectKvm));
-            }
-            if (raw.containsKey("clipboard_auto_sync") && raw.get("clipboard_auto_sync") != null) {
-                cfg.setClipboardAutoSync(Json.asBoolean(raw.get("clipboard_auto_sync"), cfg.clipboardAutoSync));
-            }
-
             cfg.validate();
             return cfg;
         }
         HiveConfig cfg = new HiveConfig();
         if (createIfMissing) {
             cfg.save(target);
+        }
+        return cfg;
+    }
+
+    /**
+     * Loads an existing configuration for explicit token migration or rotation without failing
+     * on a legacy or weak {@code pair_token}.
+     */
+    public static MigrationLoadResult loadForMigration(Path path) throws IOException {
+        Path target = path != null ? path : defaultConfigPath();
+        if (!Files.exists(target)) {
+            return new MigrationLoadResult(new HiveConfig(), false, false);
+        }
+        String rawText = Files.readString(target, StandardCharsets.UTF_8);
+        Map<String, Object> raw = Json.parseObject(rawText);
+        HiveConfig cfg = parseRawFields(raw);
+        boolean badOrLegacyToken = true;
+        if (raw.containsKey("pair_token") && raw.get("pair_token") != null) {
+            String rawToken = Json.asString(raw.get("pair_token"), "");
+            try {
+                cfg.setPairToken(rawToken);
+                badOrLegacyToken = false;
+            } catch (IllegalArgumentException ignored) {
+                // Keep placeholder 256-bit token on draft and flag for explicit migration/re-pairing
+            }
+        }
+        cfg.validate();
+        return new MigrationLoadResult(cfg, true, badOrLegacyToken);
+    }
+
+    private static HiveConfig parseRawFields(Map<String, Object> raw) {
+        HiveConfig cfg = new HiveConfig();
+        if (raw.containsKey("role") && raw.get("role") != null) {
+            cfg.setRole(NodeRole.fromWire(Json.asString(raw.get("role"), "")));
+        }
+        if (raw.containsKey("node_name") && raw.get("node_name") != null) {
+            cfg.setNodeName(Json.asString(raw.get("node_name"), cfg.nodeName));
+        }
+        if (raw.containsKey("discovery_port") && raw.get("discovery_port") != null) {
+            cfg.setDiscoveryPort(Json.asInt(raw.get("discovery_port"), cfg.discoveryPort));
+        }
+        if (raw.containsKey("rpc_port") && raw.get("rpc_port") != null) {
+            cfg.setRpcPort(Json.asInt(raw.get("rpc_port"), cfg.rpcPort));
+        }
+        if (raw.containsKey("dashboard_port") && raw.get("dashboard_port") != null) {
+            cfg.setDashboardPort(Json.asInt(raw.get("dashboard_port"), cfg.dashboardPort));
+        }
+        if (raw.containsKey("bench_port") && raw.get("bench_port") != null) {
+            cfg.setBenchPort(Json.asInt(raw.get("bench_port"), cfg.benchPort));
+        }
+        if (raw.containsKey("peer_ip") && raw.get("peer_ip") != null) {
+            cfg.setPeerIp(Json.asString(raw.get("peer_ip"), ""));
+        }
+        if (raw.containsKey("bind_address") && raw.get("bind_address") != null) {
+            cfg.setBindAddress(Json.asString(raw.get("bind_address"), ""));
+        }
+        if (raw.containsKey("enable_udp_discovery") && raw.get("enable_udp_discovery") != null) {
+            cfg.setEnableUdpDiscovery(Json.asBoolean(raw.get("enable_udp_discovery"), cfg.enableUdpDiscovery));
+        }
+        if (raw.containsKey("mic_backend") && raw.get("mic_backend") != null) {
+            cfg.setMicBackend(MicBackend.fromWire(Json.asString(raw.get("mic_backend"), "")));
+        }
+        if (raw.containsKey("auto_attach_mic") && raw.get("auto_attach_mic") != null) {
+            cfg.setAutoAttachMic(Json.asBoolean(raw.get("auto_attach_mic"), cfg.autoAttachMic));
+        }
+        if (raw.containsKey("keep_mac_awake") && raw.get("keep_mac_awake") != null) {
+            cfg.setKeepMacAwake(Json.asBoolean(raw.get("keep_mac_awake"), cfg.keepMacAwake));
+        }
+        if (raw.containsKey("mic_match_keywords") && raw.get("mic_match_keywords") != null) {
+            cfg.setMicMatchKeywords(Json.asStringList(raw.get("mic_match_keywords")));
+        }
+        if (raw.containsKey("micbridge_win_device") && raw.get("micbridge_win_device") != null) {
+            cfg.setMicbridgeWinDevice(Json.asString(raw.get("micbridge_win_device"), ""));
+        }
+        if (raw.containsKey("micbridge_mac_device") && raw.get("micbridge_mac_device") != null) {
+            cfg.setMicbridgeMacDevice(Json.asString(raw.get("micbridge_mac_device"), ""));
+        }
+        if (raw.containsKey("moonlight_app_name") && raw.get("moonlight_app_name") != null) {
+            cfg.setMoonlightAppName(Json.asString(raw.get("moonlight_app_name"), ""));
+        }
+        if (raw.containsKey("moonlight_fps") && raw.get("moonlight_fps") != null) {
+            cfg.setMoonlightFps(Json.asInt(raw.get("moonlight_fps"), cfg.moonlightFps));
+        }
+        if (raw.containsKey("moonlight_bitrate_kbps") && raw.get("moonlight_bitrate_kbps") != null) {
+            cfg.setMoonlightBitrateKbps(Json.asInt(raw.get("moonlight_bitrate_kbps"), cfg.moonlightBitrateKbps));
+        }
+        if (raw.containsKey("moonlight_display_mode") && raw.get("moonlight_display_mode") != null) {
+            cfg.setMoonlightDisplayMode(DisplayMode.fromWire(Json.asString(raw.get("moonlight_display_mode"), "")));
+        }
+        if (raw.containsKey("moonlight_audio_on_mac") && raw.get("moonlight_audio_on_mac") != null) {
+            cfg.setMoonlightAudioOnMac(Json.asBoolean(raw.get("moonlight_audio_on_mac"), cfg.moonlightAudioOnMac));
+        }
+        if (raw.containsKey("mac_screen_edge") && raw.get("mac_screen_edge") != null) {
+            cfg.setMacScreenEdge(ScreenEdge.fromWire(Json.asString(raw.get("mac_screen_edge"), "")));
+        }
+        if (raw.containsKey("mac_ssh_user") && raw.get("mac_ssh_user") != null) {
+            cfg.setMacSshUser(Json.asString(raw.get("mac_ssh_user"), ""));
+        }
+        if (raw.containsKey("win_ssh_user") && raw.get("win_ssh_user") != null) {
+            cfg.setWinSshUser(Json.asString(raw.get("win_ssh_user"), ""));
+        }
+        if (raw.containsKey("mac_repo_dir") && raw.get("mac_repo_dir") != null) {
+            cfg.setMacRepoDir(Json.asString(raw.get("mac_repo_dir"), ""));
+        }
+        if (raw.containsKey("trusted_auto_boot") && raw.get("trusted_auto_boot") != null) {
+            cfg.setTrustedAutoBoot(Json.asBoolean(raw.get("trusted_auto_boot"), cfg.trustedAutoBoot));
+        }
+        if (raw.containsKey("trusted_auto_connect_mic") && raw.get("trusted_auto_connect_mic") != null) {
+            cfg.setTrustedAutoConnectMic(Json.asBoolean(raw.get("trusted_auto_connect_mic"), cfg.trustedAutoConnectMic));
+        }
+        if (raw.containsKey("trusted_auto_connect_kvm") && raw.get("trusted_auto_connect_kvm") != null) {
+            cfg.setTrustedAutoConnectKvm(Json.asBoolean(raw.get("trusted_auto_connect_kvm"), cfg.trustedAutoConnectKvm));
+        }
+        if (raw.containsKey("clipboard_auto_sync") && raw.get("clipboard_auto_sync") != null) {
+            cfg.setClipboardAutoSync(Json.asBoolean(raw.get("clipboard_auto_sync"), cfg.clipboardAutoSync));
         }
         return cfg;
     }

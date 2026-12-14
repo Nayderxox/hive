@@ -137,13 +137,31 @@ public final class HiveSatellite implements AutoCloseable {
     }
 
     public void start() throws IOException {
+        String bindHost = config.effectiveBindAddress();
+        boolean allowLoopbackRpc = allowLoopbackPeers
+            || Security.parseLiteralBindAddress(bindHost, true).isLoopbackAddress();
         synchronized (lifecycleLock) {
             stopped = false;
             try {
-                benchServer = new BenchServer("0.0.0.0", config.getBenchPort(), config.getPairToken());
+                benchServer = new BenchServer(
+                    bindHost,
+                    config.getBenchPort(),
+                    config.getPairToken(),
+                    4,
+                    BenchServer.DEFAULT_CLIENT_DEADLINE_MS,
+                    allowLoopbackRpc
+                );
                 benchServer.start();
 
-                rpcServer = new RpcServer("0.0.0.0", config.getRpcPort(), config.getPairToken(), this::handleRpc);
+                rpcServer = new RpcServer(
+                    bindHost,
+                    config.getRpcPort(),
+                    config.getPairToken(),
+                    this::handleRpc,
+                    16,
+                    6,
+                    allowLoopbackRpc
+                );
                 rpcServer.start();
 
                 if (config.isEnableUdpDiscovery()) {
@@ -165,10 +183,13 @@ public final class HiveSatellite implements AutoCloseable {
         }
 
         Thread.ofPlatform().daemon(true).name("hive-sat-hb").start(this::heartbeatLoop);
+        String bindNote = ("0.0.0.0".equals(bindHost) || "::".equals(bindHost))
+            ? "bind:" + bindHost + " (LAN-filtered; use --bind or macOS firewall on shared Wi-Fi)"
+            : "bind:" + bindHost;
         System.out.println(
             "[Hive Satellite] Online on " + Protocol.getPrimaryLanIp()
                 + " (" + HiveCrypto.MAGIC + " ChaCha20-Poly1305 RPC:" + config.getRpcPort()
-                + ", Auth Bench:" + config.getBenchPort() + ")"
+                + ", Auth Bench:" + config.getBenchPort() + ", " + bindNote + ")"
         );
     }
 

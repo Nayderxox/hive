@@ -26,6 +26,26 @@ public final class RpcServer implements AutoCloseable {
     }
 
     public RpcServer(String bindHost, int port, String token, RpcHandler handler, int maxConcurrent, int maxPerIp) {
+        this(
+            bindHost,
+            port,
+            token,
+            handler,
+            maxConcurrent,
+            maxPerIp,
+            Security.parseLiteralBindAddress(bindHost, true).isLoopbackAddress()
+        );
+    }
+
+    public RpcServer(
+        String bindHost,
+        int port,
+        String token,
+        RpcHandler handler,
+        int maxConcurrent,
+        int maxPerIp,
+        boolean allowLoopbackPeers
+    ) {
         this.keyRing = HiveCrypto.KeyRing.forToken(token);
         this.handler = Objects.requireNonNull(handler, "handler");
         this.transport = new TcpServerSupport(
@@ -35,12 +55,18 @@ public final class RpcServer implements AutoCloseable {
             16,
             maxConcurrent,
             maxPerIp,
-            this::handleClient
+            this::handleClient,
+            true,
+            allowLoopbackPeers
         );
     }
 
     public int getPort() {
         return transport.getPort();
+    }
+
+    public String getBindHost() {
+        return transport.getBindHost();
     }
 
     public byte[] getInstanceId() {

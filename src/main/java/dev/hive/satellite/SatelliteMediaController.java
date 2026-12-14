@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
@@ -24,6 +25,7 @@ import java.util.function.Supplier;
  */
 public final class SatelliteMediaController {
     private static final int DESKFLOW_PORT = 24800;
+    private static final long DEFAULT_PROCESS_HEALTH_DELAY_MS = 350L;
 
     @FunctionalInterface
     public interface ProcessStarter {
@@ -37,6 +39,9 @@ public final class SatelliteMediaController {
     private final Supplier<String> micbridgeFinder;
     private final Supplier<String> moonlightFinder;
     private final Supplier<String> deskflowFinder;
+    private final Supplier<Path> longcableAppFinder;
+    private final Supplier<Optional<Boolean>> longcableSharingProbe;
+    private final long processHealthDelayMs;
 
     private Process micbridgeProc;
     private Process moonlightProc;
@@ -50,7 +55,10 @@ public final class SatelliteMediaController {
             Drivers::findLongcableMac,
             Drivers::findMicbridgeExe,
             Drivers::findMoonlightMac,
-            Drivers::findDeskflowCore
+            Drivers::findDeskflowCore,
+            Drivers::findLongcableAppBundle,
+            Optional::empty,
+            DEFAULT_PROCESS_HEALTH_DELAY_MS
         );
     }
 
@@ -62,17 +70,48 @@ public final class SatelliteMediaController {
         Supplier<String> moonlightFinder,
         Supplier<String> deskflowFinder
     ) {
+        this(
+            stateDir,
+            processStarter,
+            longcableFinder,
+            micbridgeFinder,
+            moonlightFinder,
+            deskflowFinder,
+            Drivers::findLongcableAppBundle,
+            Optional::empty,
+            0L
+        );
+    }
+
+    public SatelliteMediaController(
+        Path stateDir,
+        ProcessStarter processStarter,
+        Supplier<String> longcableFinder,
+        Supplier<String> micbridgeFinder,
+        Supplier<String> moonlightFinder,
+        Supplier<String> deskflowFinder,
+        Supplier<Path> longcableAppFinder,
+        Supplier<Optional<Boolean>> longcableSharingProbe,
+        long processHealthDelayMs
+    ) {
         this.stateDir = Objects.requireNonNull(stateDir, "stateDir");
         this.processStarter = Objects.requireNonNull(processStarter, "processStarter");
         this.longcableFinder = Objects.requireNonNull(longcableFinder, "longcableFinder");
         this.micbridgeFinder = Objects.requireNonNull(micbridgeFinder, "micbridgeFinder");
         this.moonlightFinder = Objects.requireNonNull(moonlightFinder, "moonlightFinder");
         this.deskflowFinder = Objects.requireNonNull(deskflowFinder, "deskflowFinder");
+        this.longcableAppFinder = Objects.requireNonNull(longcableAppFinder, "longcableAppFinder");
+        this.longcableSharingProbe = Objects.requireNonNull(longcableSharingProbe, "longcableSharingProbe");
+        this.processHealthDelayMs = Math.max(0L, processHealthDelayMs);
     }
 
     public Map<String, Object> toolsStatus() {
+        boolean lcInstalled = longcableFinder.get() != null || longcableAppFinder.get() != null;
+        Optional<Boolean> lcSharing = longcableSharingProbe.get();
         Map<String, Object> tools = new LinkedHashMap<>();
-        tools.put("longcable", longcableFinder.get() != null);
+        tools.put("longcable", lcInstalled);
+        tools.put("longcable_installed", lcInstalled);
+        lcSharing.ifPresent(val -> tools.put("mic_sharing_enabled", val));
         tools.put("micbridge", micbridgeFinder.get() != null);
         tools.put("moonlight", moonlightFinder.get() != null);
         tools.put("deskflow", deskflowFinder.get() != null);
@@ -118,13 +157,29 @@ public final class SatelliteMediaController {
         lock.lock();
         try {
             if (backend == MicBackend.LONGCABLE) {
-                Path appPath = Drivers.findLongcableAppBundle();
-                if (appPath != null) {
-                    processStarter.start(List.of("open", "-g", appPath.toString()), null);
+                Path appPath = longcableAppFinder.get();
+                boolean installed = longcableFinder.get() != null || appPath != null;
+                if (!installed) {
+                    throw new IllegalStateException(
+                        "Longcable is not installed on macOS. Run scripts/setup_macos.sh --mic-only first."
+                    );
                 }
+                boolean appLaunched = false;
+                if (appPath != null) {
+                    Process launcher = processStarter.start(List.of("open", "-g", appPath.toString()), null);
+                    if (!launcher.isAlive() && safeExitCode(launcher) != 0) {
+                        throw new IllegalStateException(
+                            "Failed to launch Longcable.app (exit code " + safeExitCode(launcher) + ")"
+                        );
+                    }
+                    appLaunched = true;
+                }
+                Optional<Boolean> sharing = longcableSharingProbe.get();
                 Map<String, Object> out = new LinkedHashMap<>();
                 out.put("backend", MicBackend.LONGCABLE.wireValue());
-                out.put("longcable_installed", longcableFinder.get() != null);
+                out.put("longcable_installed", true);
+                out.put("app_launched", appLaunched);
+                sharing.ifPresent(val -> out.put("mic_sharing_enabled", val));
                 out.put("note", "Ensure 'Share the Mac's microphone' is toggled on in Longcable menu bar.");
                 return out;
             }
@@ -143,8 +198,10 @@ public final class SatelliteMediaController {
                 cmd.add(safeDev);
             }
             Path logPath = prepareChildLog("micbridge-sat");
-            micbridgeProc = processStarter.start(cmd, logPath);
-            return Map.of("backend", MicBackend.MICBRIDGE.wireValue(), "started", true);
+            Process started = processStarter.start(cmd, logPath);
+            verifyProcessHealthy(started, processHealthDelayMs, "micbridge");
+            micbridgeProc = started;
+            return Map.of("backend", MicBackend.MICBRIDGE.wireValue(), "started", true, "healthy", true);
         } finally {
             lock.unlock();
         }
@@ -199,8 +256,10 @@ public final class SatelliteMediaController {
             cmd.add(safePeerIp);
             cmd.add(safeApp);
             Path logPath = prepareChildLog("moonlight");
-            moonlightProc = processStarter.start(cmd, logPath);
-            return Map.of("started", true, "app", safeApp);
+            Process started = processStarter.start(cmd, logPath);
+            verifyProcessHealthy(started, processHealthDelayMs, "Moonlight");
+            moonlightProc = started;
+            return Map.of("started", true, "healthy", true, "app", safeApp);
         } finally {
             lock.unlock();
         }
@@ -250,10 +309,13 @@ public final class SatelliteMediaController {
                 ? List.of(exe, "client", "--new-instance", "-s", settingsPath.toString())
                 : List.of(exe, "-f", "--name", safeMac, "127.0.0.1");
             Path logPath = prepareChildLog("deskflow-client");
-            deskflowProc = processStarter.start(cmd, logPath);
+            Process started = processStarter.start(cmd, logPath);
+            verifyProcessHealthy(started, processHealthDelayMs, "Deskflow client");
+            deskflowProc = started;
 
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("started", true);
+            out.put("healthy", true);
             out.put("transport", "loopback-ssh");
             out.put("name", safeMac);
             return out;
@@ -286,6 +348,33 @@ public final class SatelliteMediaController {
             caffeinateProc = null;
         } finally {
             lock.unlock();
+        }
+    }
+
+    private static void verifyProcessHealthy(Process proc, long delayMs, String name) {
+        if (delayMs > 0L) {
+            try {
+                Thread.sleep(delayMs);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                ProcessUtil.terminateProcess(proc);
+                throw new IllegalStateException(name + " startup health check interrupted", e);
+            }
+        }
+        if (!proc.isAlive()) {
+            int exit = safeExitCode(proc);
+            ProcessUtil.terminateProcess(proc);
+            throw new IllegalStateException(
+                name + " exited prematurely after launch (exit code " + exit + ")"
+            );
+        }
+    }
+
+    private static int safeExitCode(Process proc) {
+        try {
+            return proc.exitValue();
+        } catch (IllegalThreadStateException e) {
+            return -1;
         }
     }
 

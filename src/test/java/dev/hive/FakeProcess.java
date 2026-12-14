@@ -11,13 +11,24 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class FakeProcess extends Process {
     private final AtomicBoolean alive;
     private final AtomicBoolean destroyed = new AtomicBoolean(false);
+    private volatile int exitCode;
 
     public FakeProcess(boolean initiallyAlive) {
+        this(initiallyAlive, 0);
+    }
+
+    public FakeProcess(boolean initiallyAlive, int exitCode) {
         this.alive = new AtomicBoolean(initiallyAlive);
+        this.exitCode = exitCode;
     }
 
     public boolean wasDestroyed() {
         return destroyed.get();
+    }
+
+    public void simulateCrash(int code) {
+        this.exitCode = code;
+        this.alive.set(false);
     }
 
     @Override
@@ -50,7 +61,7 @@ public final class FakeProcess extends Process {
         if (alive.get()) {
             throw new IllegalThreadStateException("Still alive");
         }
-        return 0;
+        return exitCode;
     }
 
     @Override

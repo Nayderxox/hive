@@ -18,7 +18,28 @@ DESKFLOW_X64_URL="https://github.com/deskflow/deskflow/releases/download/${DESKF
 DESKFLOW_X64_SHA256="8aca3c77a1b16b9a3d6b8a380e5e38a0e6abf6d241bb32dcf3cf8b67abbff5d8"
 
 usage() {
-  echo "Usage: $0 [--mic-only | --full | --no-sudo-only]"
+  echo "Usage: $0 [--mic-only | --full | --no-sudo-only | --firewall-guidance]"
+}
+
+print_firewall_guidance() {
+  local java_bin="${1:-/opt/homebrew/opt/openjdk@21/bin/java}"
+  echo ""
+  echo "==> [Hive macOS] Network Exposure & Firewall Guidance"
+  echo "    Required inbound ports on macOS:"
+  echo "      - UDP 47820 : HIVE_V4 encrypted LAN discovery (wildcard *; disable with --no-broadcast)"
+  echo "      - TCP 47821 : HIVE_V4 RPC server (default 0.0.0.0 with private-LAN filter; scope via --bind <LAN_IP>)"
+  echo "      - TCP 47823 : HIVE_V4 Bench server (default 0.0.0.0 with private-LAN filter; scope via --bind <LAN_IP>)"
+  echo "      - TCP 3240  : Longcable USB/IP (only when mic sharing is ON; restrict Longcable allowlist)"
+  echo "      - TCP 22    : OpenSSH Remote Login (only for KVM SSH tunnel & remote boot; Deskflow is 127.0.0.1:24800)"
+  echo ""
+  echo "    Enable macOS Application Firewall + stealth mode and allow Java 21:"
+  echo "      sudo /usr/libexec/ApplicationFirewall/socketfilterfw --setglobalstate on"
+  echo "      sudo /usr/libexec/ApplicationFirewall/socketfilterfw --setstealthmode on"
+  echo "      sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add \"${java_bin}\""
+  echo "      sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp \"${java_bin}\""
+  echo ""
+  echo "    Note: macOS socketfilterfw is app-scoped (not subnet-scoped). On shared/untrusted Wi-Fi,"
+  echo "    bind to a single LAN/Tailscale IP (--bind <IP> --no-broadcast) and restrict ports with pf (see SECURITY.md)."
 }
 
 MODE="mic-only"
@@ -27,6 +48,7 @@ for arg in "$@"; do
     --full) MODE="full" ;;
     --mic-only) MODE="mic-only" ;;
     --no-sudo-only) MODE="no-sudo-only" ;;
+    --firewall-guidance) MODE="firewall-guidance" ;;
     -h|--help)
       usage
       exit 0
@@ -155,6 +177,11 @@ install_deskflow_dmg() {
 echo "==> [Hive macOS] Mode: $MODE"
 
 JAVA_BIN="$(find_java21 || true)"
+if [ "$MODE" = "firewall-guidance" ]; then
+  print_firewall_guidance "${JAVA_BIN:-/opt/homebrew/opt/openjdk@21/bin/java}"
+  exit 0
+fi
+
 if [ -z "$JAVA_BIN" ] || ! command -v mvn >/dev/null 2>&1; then
   if command -v brew >/dev/null 2>&1; then
     echo "==> Installing OpenJDK 21 + Maven via Homebrew..."
@@ -209,3 +236,4 @@ echo "2) In System Settings -> Privacy & Security -> Accessibility, enable Deskf
 echo "3) Pair without exposing tokens in shell history, then start:"
 echo "     ./hive pair --role satellite"
 echo "     ./hive satellite"
+print_firewall_guidance "$JAVA_BIN"

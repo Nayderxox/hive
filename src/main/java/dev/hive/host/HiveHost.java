@@ -64,6 +64,7 @@ public final class HiveHost implements AutoCloseable {
     );
     private static final Set<String> ALLOWED_CONFIG_KEYS = Set.of(
         "peer_ip",
+        "bind_address",
         "mic_backend",
         "mac_screen_edge",
         "mac_ssh_user",
@@ -155,6 +156,55 @@ public final class HiveHost implements AutoCloseable {
         long deskflowStartDelayMs,
         long tunnelStartDelayMs
     ) {
+        this(
+            config,
+            configPath,
+            clipboardReader,
+            clipboardWriter,
+            rpcCallerOverride,
+            fileTransfer,
+            statusService,
+            processRunner,
+            processStarter,
+            deskflowFinder,
+            serviceChecker,
+            usbipFinder,
+            micbridgeFinder,
+            allowLoopbackPeers,
+            deskflowStartDelayMs,
+            tunnelStartDelayMs,
+            deskflowStartDelayMs > 0L ? 500L : 0L,
+            deskflowStartDelayMs > 0L ? 600L : 0L,
+            deskflowStartDelayMs > 0L ? 200L : 0L,
+            deskflowStartDelayMs > 0L ? 5 : 3,
+            deskflowStartDelayMs > 0L ? 400L : 0L
+        );
+    }
+
+    /** Package-private full DI constructor allowing explicit timing configuration in tests. */
+    HiveHost(
+        HiveConfig config,
+        Path configPath,
+        Supplier<String> clipboardReader,
+        Consumer<String> clipboardWriter,
+        RpcCaller rpcCallerOverride,
+        FileTransferService fileTransfer,
+        HostStatusService statusService,
+        ProcessUtil.ProcessRunner processRunner,
+        MicUsbController.ProcessStarter processStarter,
+        Supplier<String> deskflowFinder,
+        Function<List<String>, Map<String, Object>> serviceChecker,
+        Supplier<String> usbipFinder,
+        Supplier<String> micbridgeFinder,
+        boolean allowLoopbackPeers,
+        long deskflowStartDelayMs,
+        long tunnelStartDelayMs,
+        long longcableStartDelayMs,
+        long micReconnectDelayMs,
+        long micbridgeStartDelayMs,
+        int apolloVerifyAttempts,
+        long apolloVerifyDelayMs
+    ) {
         Objects.requireNonNull(config, "config");
         HiveConfig initial = config.copy();
         initial.setRole(NodeRole.HOST);
@@ -188,7 +238,10 @@ public final class HiveHost implements AutoCloseable {
             starter,
             usbFinder,
             mbFinder,
-            allowLoopbackPeers
+            allowLoopbackPeers,
+            longcableStartDelayMs,
+            micReconnectDelayMs,
+            micbridgeStartDelayMs
         );
         this.workspaceController = new WorkspaceController(
             this::currentConfig,
@@ -203,7 +256,9 @@ public final class HiveHost implements AutoCloseable {
             svcChecker,
             allowLoopbackPeers,
             deskflowStartDelayMs,
-            tunnelStartDelayMs
+            tunnelStartDelayMs,
+            apolloVerifyAttempts,
+            apolloVerifyDelayMs
         );
         this.clipboardController = new ClipboardSyncController(
             clipboardReader != null ? clipboardReader : ClipboardSyncController::readWindowsClipboard,
@@ -213,7 +268,13 @@ public final class HiveHost implements AutoCloseable {
         );
         this.statusService = statusService != null
             ? statusService
-            : new HostStatusService(micController::listRemoteUsbDevices);
+            : new HostStatusService(
+                usbFinder,
+                mbFinder,
+                dfFinder,
+                () -> svcChecker.apply(List.of("Apollo", "ApolloService", "SunshineService")),
+                micController::listRemoteUsbDevices
+            );
     }
 
     public HiveConfig getConfigSnapshot() {
@@ -259,13 +320,31 @@ public final class HiveHost implements AutoCloseable {
 
     public void start() throws IOException {
         HiveConfig cfg = currentConfig();
+        String bindHost = cfg.effectiveBindAddress();
+        boolean allowLoopbackRpc = allowLoopbackPeers
+            || Security.parseLiteralBindAddress(bindHost, true).isLoopbackAddress();
         synchronized (lifecycleLock) {
             stopped = false;
             try {
-                benchServer = new BenchServer("0.0.0.0", cfg.getBenchPort(), cfg.getPairToken());
+                benchServer = new BenchServer(
+                    bindHost,
+                    cfg.getBenchPort(),
+                    cfg.getPairToken(),
+                    4,
+                    BenchServer.DEFAULT_CLIENT_DEADLINE_MS,
+                    allowLoopbackRpc
+                );
                 benchServer.start();
 
-                rpcServer = new RpcServer("0.0.0.0", cfg.getRpcPort(), cfg.getPairToken(), this::handleRpc);
+                rpcServer = new RpcServer(
+                    bindHost,
+                    cfg.getRpcPort(),
+                    cfg.getPairToken(),
+                    this::handleRpc,
+                    16,
+                    6,
+                    allowLoopbackRpc
+                );
                 rpcServer.start();
 
                 if (cfg.isEnableUdpDiscovery()) {
@@ -279,7 +358,10 @@ public final class HiveHost implements AutoCloseable {
         }
 
         Thread.ofPlatform().daemon(true).name("hive-supervisor").start(this::supervisorLoop);
-        log("Host started (" + HiveCrypto.MAGIC + " ChaCha20-Poly1305 RPC:" + cfg.getRpcPort() + ")");
+        String bindNote = ("0.0.0.0".equals(bindHost) || "::".equals(bindHost))
+            ? "bind:" + bindHost + " (LAN-filtered; use --bind or firewall on shared Wi-Fi)"
+            : "bind:" + bindHost;
+        log("Host started (" + HiveCrypto.MAGIC + " ChaCha20-Poly1305 RPC:" + cfg.getRpcPort() + ", " + bindNote + ")");
         if (cfg.isTrustedAutoBoot() && !cfg.getPeerIp().isEmpty() && !cfg.getMacSshUser().isEmpty()) {
             Thread.ofPlatform().daemon(true).name("hive-autoboot").start(this::autoBootPeerAsync);
         }
@@ -453,8 +535,8 @@ public final class HiveHost implements AutoCloseable {
     }
 
     public Map<String, Object> handleRpc(String method, Map<String, Object> params, String peerIp) throws IOException {
+        String safeIp = Security.validateIpAddress(peerIp, false, true, allowLoopbackPeers);
         if ("hello".equals(method)) {
-            String safeIp = Security.validateIpAddress(peerIp, false, true, allowLoopbackPeers);
             HiveConfig cfg = currentConfig();
             PeerState.PeerSnapshot existing = peer.snapshot();
             String fallbackName = !existing.nodeName().isEmpty() ? existing.nodeName() : "MacBook";
@@ -549,7 +631,8 @@ public final class HiveHost implements AutoCloseable {
             return;
         }
         boolean shouldStayAwake = micController.isMicActive()
-            || workspaceController.getMode() == WorkspaceMode.EXTEND;
+            || (workspaceController.getMode() == WorkspaceMode.EXTEND
+                && workspaceController.getTransitionState() == WorkspaceTransitionState.OPERATIONAL);
         try {
             callSatellite("awake_set", Map.of("enabled", shouldStayAwake), 3.0);
         } catch (IOException | RuntimeException ignored) {
@@ -572,14 +655,16 @@ public final class HiveHost implements AutoCloseable {
                 } else if (!nowOnline) {
                     trustedConnectedOnce.set(false);
                 }
-                if (cfg.isAutoAttachMic() && micController.isMicActive() && cfg.getMicBackend() == MicBackend.LONGCABLE) {
+                if (cfg.isAutoAttachMic()
+                    && micController.shouldAutoAttachLongcable()
+                    && cfg.getMicBackend() == MicBackend.LONGCABLE) {
                     try {
                         micController.ensureLongcableMicAttached();
                     } catch (IOException | RuntimeException ignored) {
                         // Retry on next supervisor tick
                     }
                 }
-                if (cfg.isClipboardAutoSync() && nowOnline) {
+                if (cfg.isClipboardAutoSync() && !clipboardController.isPaused() && nowOnline) {
                     tickClipboardSync();
                 }
             }
@@ -644,12 +729,40 @@ public final class HiveHost implements AutoCloseable {
         return workspaceController.setMode(WorkspaceMode.STANDALONE);
     }
 
+    public Map<String, Object> recoverWorkspace() throws IOException {
+        return workspaceController.recover();
+    }
+
+    public MicUsbController.MicStatusSnapshot getMicStatusSnapshot() {
+        return micController.getStatusSnapshot();
+    }
+
+    public WorkspaceController.WorkspaceStatusSnapshot getWorkspaceStatusSnapshot() {
+        return workspaceController.getStatusSnapshot();
+    }
+
+    public ClipboardSyncController.ClipboardStatusSnapshot getClipboardStatusSnapshot() {
+        return clipboardController.getStatusSnapshot();
+    }
+
     public Map<String, Object> pushClipboardToMac(String text) throws IOException {
         return clipboardController.pushClipboardToMac(text);
     }
 
     public Map<String, Object> pullClipboardFromMac() throws IOException {
         return clipboardController.pullClipboardFromMac();
+    }
+
+    public Map<String, Object> pauseClipboardSync() {
+        return clipboardController.pauseSync();
+    }
+
+    public Map<String, Object> resumeClipboardSync() {
+        return clipboardController.resumeSync();
+    }
+
+    public boolean isClipboardSyncPaused() {
+        return clipboardController.isPaused();
     }
 
     public void tickClipboardSync() {
@@ -704,6 +817,7 @@ public final class HiveHost implements AutoCloseable {
         }
 
         boolean udpChanged;
+        boolean bindChanged;
         HiveConfig committed;
         configLock.lock();
         try {
@@ -712,6 +826,9 @@ public final class HiveHost implements AutoCloseable {
 
             if (updates.containsKey("peer_ip")) {
                 draft.setPeerIp(Json.asString(updates.get("peer_ip"), ""), allowLoopbackPeers);
+            }
+            if (updates.containsKey("bind_address")) {
+                draft.setBindAddress(Json.asString(updates.get("bind_address"), ""), allowLoopbackPeers);
             }
             if (updates.containsKey("mic_backend")) {
                 draft.setMicBackend(MicBackend.fromWire(Json.asString(updates.get("mic_backend"), "")));
@@ -761,6 +878,7 @@ public final class HiveHost implements AutoCloseable {
             this.config = draft;
             committed = draft;
             udpChanged = previous.isEnableUdpDiscovery() != draft.isEnableUdpDiscovery();
+            bindChanged = !previous.getBindAddress().equals(draft.getBindAddress());
             if (updates.containsKey("peer_ip")) {
                 peer.updateConfiguredIp(draft.getPeerIp());
             }
@@ -784,6 +902,9 @@ public final class HiveHost implements AutoCloseable {
         List<String> keys = new ArrayList<>(updates.keySet());
         Collections.sort(keys);
         log("Config updated: " + String.join(", ", keys));
+        if (bindChanged) {
+            log("bind_address updated to " + committed.effectiveBindAddress() + "; restart Hive host daemon to rebind sockets");
+        }
         return getStatus(false);
     }
 
@@ -805,8 +926,9 @@ public final class HiveHost implements AutoCloseable {
     public Map<String, Object> getStatus(boolean revealSensitive) {
         HiveConfig cfgSnap = currentConfig();
         PeerState.PeerSnapshot peerSnap = peer.snapshot();
-        WorkspaceMode modeSnap = workspaceController.getMode();
-        boolean micActiveSnap = micController.isMicActive();
+        WorkspaceController.WorkspaceStatusSnapshot wsSnap = workspaceController.getStatusSnapshot();
+        MicUsbController.MicStatusSnapshot micSnap = micController.getStatusSnapshot();
+        ClipboardSyncController.ClipboardStatusSnapshot clipSnap = clipboardController.getStatusSnapshot();
         boolean micbridgeSnap = micController.isMicbridgeRunning();
         boolean kvmSnap = workspaceController.isKvmRunning();
         boolean tunnelSnap = workspaceController.isKvmTunnelRunning();
@@ -816,8 +938,9 @@ public final class HiveHost implements AutoCloseable {
         return statusService.buildStatus(
             cfgSnap,
             peerSnap,
-            modeSnap,
-            micActiveSnap,
+            wsSnap,
+            micSnap,
+            clipSnap,
             micbridgeSnap,
             kvmSnap,
             tunnelSnap,

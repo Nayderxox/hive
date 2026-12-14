@@ -185,16 +185,77 @@ function render(s) {
   ap.className = "pill " + (awakeOn ? "ok" : "");
 
   const mp = document.getElementById("micPill");
-  mp.textContent = s.modules.mic_active ? `active (${s.modules.mic_backend})` : "off";
-  mp.className = "pill " + (s.modules.mic_active ? "ok" : "");
+  const micStatus = s.modules.mic_status || {};
+  const micState = s.modules.mic_state || (s.modules.mic_active ? "active" : "disconnected");
+  if (micState === "active") {
+    mp.textContent = `active (${s.modules.mic_backend})`;
+    mp.className = "pill ok";
+  } else if (micState === "failed") {
+    mp.textContent = "failed";
+    mp.className = "pill err";
+  } else if (micState === "disconnected") {
+    mp.textContent = "off";
+    mp.className = "pill";
+  } else {
+    mp.textContent = micState.replaceAll("_", " ");
+    mp.className = "pill warn";
+  }
 
   const mode = s.modules.workspace_mode || "standalone";
+  const wsTrans = s.modules.workspace_transition_state || (mode === "standalone" ? "idle" : "operational");
   const modePill = document.getElementById("modePill");
-  modePill.textContent = mode;
-  modePill.className = "pill " + (mode !== "standalone" ? "ok" : "");
-  document.getElementById("btnExtend").className = mode === "extend" ? "active" : "";
-  document.getElementById("btnKvm").className = mode === "kvm" ? "active" : "";
+  if (wsTrans === "failed") {
+    modePill.textContent = "failed (standalone)";
+    modePill.className = "pill err";
+  } else if (wsTrans === "transitioning" || wsTrans === "recovering") {
+    modePill.textContent = wsTrans;
+    modePill.className = "pill warn";
+  } else {
+    modePill.textContent = mode;
+    modePill.className = "pill " + (mode !== "standalone" ? "ok" : "");
+  }
+  document.getElementById("btnExtend").className = (mode === "extend" && wsTrans === "operational") ? "active" : "";
+  document.getElementById("btnKvm").className = (mode === "kvm" && wsTrans === "operational") ? "active" : "";
   document.getElementById("btnStandalone").className = mode === "standalone" ? "active" : "sec";
+
+  const clipAutoOn = Boolean(s.config.clipboard_auto_sync);
+  const clipPaused = Boolean(s.modules.clipboard_paused);
+  const clipSyncState = s.modules.clipboard_sync_state || (clipAutoOn ? (clipPaused ? "paused" : "active") : "disabled");
+  const chp = document.getElementById("clipHeaderPill");
+  const cp = document.getElementById("clipPill");
+  if (clipSyncState === "active") {
+    chp.textContent = "Clipboard Sync: ON";
+    chp.className = "pill ok";
+    cp.textContent = "Auto-sync: ON";
+    cp.className = "pill ok";
+  } else if (clipSyncState === "paused") {
+    chp.textContent = "Clipboard Sync: PAUSED";
+    chp.className = "pill warn";
+    cp.textContent = "Auto-sync: PAUSED";
+    cp.className = "pill warn";
+  } else if (clipSyncState === "waiting_for_peer") {
+    chp.textContent = "Clipboard Sync: waiting";
+    chp.className = "pill warn";
+    cp.textContent = "Auto-sync: waiting";
+    cp.className = "pill warn";
+  } else {
+    chp.textContent = "Clipboard Sync: off";
+    chp.className = "pill";
+    cp.textContent = "Auto-sync: off";
+    cp.className = "pill";
+  }
+  const btnClipPauseResume = document.getElementById("btnClipPauseResume");
+  btnClipPauseResume.textContent = clipPaused ? "Resume Sync" : "Pause Sync";
+  btnClipPauseResume.className = clipPaused ? "active" : "sec";
+
+  const skippedCount = Number(s.modules.clipboard_skipped_sensitive_count || 0);
+  const lastReason = s.modules.clipboard_last_skipped_reason || "";
+  const filterStatus = s.modules.clipboard_sensitive_filter !== false ? "ON" : "off";
+  let clipMsg = `Sync: ${clipSyncState} · Sensitive filter: ${filterStatus}`;
+  if (skippedCount > 0) {
+    clipMsg += ` · Blocked sensitive items: ${skippedCount}${lastReason ? " (last: " + lastReason + ")" : ""}`;
+  }
+  document.getElementById("clipStatus").textContent = clipMsg;
 
   document.getElementById("micBackend").value = s.config.mic_backend;
   document.getElementById("macEdge").value = s.config.mac_screen_edge;
@@ -221,12 +282,31 @@ function render(s) {
     `Windows: usbip-win2 ${s.host.tools.usbip ? "READY" : "missing"} | ` +
     `Mac: Longcable ${(sat.tools || {}).longcable ? "READY" : "install needed"}`;
 
+  let micDetailText = "";
+  if (s.modules.mic_backend === "longcable") {
+    micDetailText =
+      `Longcable: ${micStatus.longcable_installed ? "installed" : "missing"} · ` +
+      `Sharing: ${micStatus.mic_sharing_enabled ? "enabled" : "off/waiting"} · ` +
+      `USB Device: ${micStatus.usb_device_available ? "exported" : "not seen"} · ` +
+      `Attached: ${micStatus.usb_device_attached ? "yes" : "no"}`;
+  } else {
+    micDetailText = `MicBridge state: ${micState}`;
+  }
+  if (s.modules.mic_error) {
+    micDetailText += ` · Error: ${s.modules.mic_error}`;
+  }
+  document.getElementById("micDetails").textContent = micDetailText;
+
   renderUsbList(s.modules.usb_devices);
 
   const apolloState = s.host.tools.apollo.installed ? (s.host.tools.apollo.running ? "RUNNING" : "installed") : "missing";
   document.getElementById("displayTools").textContent =
     `Windows: Apollo ${apolloState} · Deskflow ${s.host.tools.deskflow ? "READY" : "missing"} | ` +
     `Mac: Moonlight ${(sat.tools || {}).moonlight ? "READY" : "missing"} · Deskflow ${(sat.tools || {}).deskflow ? "READY" : "missing"}`;
+
+  document.getElementById("modeDetails").textContent = s.modules.workspace_error
+    ? `Last transition error: ${s.modules.workspace_error} (recoverable via Stop or retry)`
+    : `Transition state: ${wsTrans}`;
 
   document.getElementById("pairHint").textContent =
     `Pair secret lives locally in ~/.hive/config.json (${tokenHint} — never sent over HTTP).`;
@@ -317,6 +397,10 @@ document.getElementById("btnSaveSsh").addEventListener("click", () => saveProtec
 document.getElementById("audioOnMac").addEventListener("change", (e) => saveCfg({ moonlight_audio_on_mac: e.target.checked }));
 document.getElementById("btnClipPush").addEventListener("click", () => post("/api/clipboard/push"));
 document.getElementById("btnClipPull").addEventListener("click", () => post("/api/clipboard/pull"));
+document.getElementById("btnClipPauseResume").addEventListener("click", () => {
+  const paused = Boolean(lastStatus && lastStatus.modules && lastStatus.modules.clipboard_paused);
+  post(paused ? "/api/clipboard/resume" : "/api/clipboard/pause");
+});
 document.getElementById("clipAuto").addEventListener("change", (e) => saveCfg({ clipboard_auto_sync: e.target.checked }));
 document.getElementById("btnSendFile").addEventListener("click", sendFile);
 document.getElementById("btnBench").addEventListener("click", runBench);

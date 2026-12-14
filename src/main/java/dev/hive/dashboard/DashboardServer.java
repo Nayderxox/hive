@@ -262,12 +262,15 @@ public final class DashboardServer implements AutoCloseable {
                 case "/api/usb/attach" -> responsePayload = host.attachUsbDevice(requireString(body, "busid"));
                 case "/api/usb/detach" -> responsePayload = host.detachUsbPort(requireInt(body, "port"));
                 case "/api/mode" -> responsePayload = host.setWorkspaceMode(requireString(body, "mode"));
+                case "/api/workspace/recover" -> responsePayload = host.recoverWorkspace();
                 case "/api/screen/start" -> responsePayload = host.startExtendedScreen();
                 case "/api/screen/stop" -> responsePayload = host.stopExtendedScreen();
                 case "/api/kvm/start" -> responsePayload = host.startKvm();
                 case "/api/kvm/stop" -> responsePayload = host.stopKvm();
                 case "/api/clipboard/push" -> responsePayload = host.pushClipboardToMac(optionalString(body, "text"));
                 case "/api/clipboard/pull" -> responsePayload = host.pullClipboardFromMac();
+                case "/api/clipboard/pause" -> responsePayload = host.pauseClipboardSync();
+                case "/api/clipboard/resume" -> responsePayload = host.resumeClipboardSync();
                 case "/api/file/send" -> responsePayload = host.sendFileToMac(
                     requireString(body, "filename"),
                     requireString(body, "content_b64")

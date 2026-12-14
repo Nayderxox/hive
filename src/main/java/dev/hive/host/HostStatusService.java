@@ -1,10 +1,12 @@
 package dev.hive.host;
 
 import dev.hive.config.HiveConfig;
+import dev.hive.config.MicBackend;
 import dev.hive.config.WorkspaceMode;
 import dev.hive.drivers.Drivers;
 import dev.hive.drivers.UsbIpDevice;
 import dev.hive.protocol.Protocol;
+import dev.hive.util.Json;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -16,7 +18,8 @@ import java.util.function.Supplier;
 
 /**
  * Lock-free status assembly service with cached local tool/service probes.
- * Ensures slow subprocess probes (usbip.exe, sc query) never block {@link HiveHost} state locks.
+ * Ensures slow subprocess probes (usbip.exe, sc query) never block {@link HiveHost} state locks
+ * while reporting honest microphone, workspace transition, and clipboard privacy state.
  */
 public final class HostStatusService {
     @FunctionalInterface
@@ -60,7 +63,7 @@ public final class HostStatusService {
         this.usbLister = Objects.requireNonNull(usbLister, "usbLister");
     }
 
-    /** Assembles the complete `/api/status` snapshot completely off any {@link HiveHost} state lock. */
+    /** Backwards-compatible status snapshot builder using default lifecycle wrappers. */
     public Map<String, Object> buildStatus(
         HiveConfig cfg,
         PeerState.PeerSnapshot peer,
@@ -73,22 +76,84 @@ public final class HostStatusService {
         List<String> recentLogs,
         boolean revealSensitive
     ) {
+        MicUsbController.MicStatusSnapshot micSnap = new MicUsbController.MicStatusSnapshot(
+            micActive ? MicState.ACTIVE : MicState.DISCONNECTED,
+            micActive,
+            false,
+            micActive,
+            micActive,
+            micActive,
+            "",
+            null,
+            ""
+        );
+        WorkspaceTransitionState transState = workspaceMode == WorkspaceMode.STANDALONE
+            ? WorkspaceTransitionState.IDLE
+            : WorkspaceTransitionState.OPERATIONAL;
+        WorkspaceController.WorkspaceStatusSnapshot wsSnap = new WorkspaceController.WorkspaceStatusSnapshot(
+            workspaceMode,
+            transState,
+            null,
+            ""
+        );
+        ClipboardSyncController.ClipboardStatusSnapshot clipSnap =
+            ClipboardSyncController.ClipboardStatusSnapshot.initial();
+        return buildStatus(
+            cfg,
+            peer,
+            wsSnap,
+            micSnap,
+            clipSnap,
+            micbridgeRunning,
+            kvmRunning,
+            kvmTunnelRunning,
+            lastBenchmark,
+            recentLogs,
+            revealSensitive
+        );
+    }
+
+    /** Assembles the complete `/api/status` snapshot completely off any {@link HiveHost} state lock. */
+    public Map<String, Object> buildStatus(
+        HiveConfig cfg,
+        PeerState.PeerSnapshot peer,
+        WorkspaceController.WorkspaceStatusSnapshot workspaceStatus,
+        MicUsbController.MicStatusSnapshot micStatus,
+        ClipboardSyncController.ClipboardStatusSnapshot clipboardStatus,
+        boolean micbridgeRunning,
+        boolean kvmRunning,
+        boolean kvmTunnelRunning,
+        Map<String, Object> lastBenchmark,
+        List<String> recentLogs,
+        boolean revealSensitive
+    ) {
         boolean hasUsbip = usbipFinder.get() != null;
-        List<Map<String, Object>> usbDevices = new ArrayList<>();
+        List<UsbIpDevice> liveUsbList = List.of();
+        boolean usbProbeSucceeded = false;
         if (peer.online() && hasUsbip) {
             try {
-                for (UsbIpDevice dev : usbLister.list()) {
-                    usbDevices.add(dev.toMap());
-                }
+                liveUsbList = usbLister.list();
+                usbProbeSucceeded = true;
             } catch (IOException | RuntimeException ignored) {
                 // USB/IP probe failures are non-fatal for status reporting
             }
+        }
+        List<Map<String, Object>> usbDevices = new ArrayList<>(liveUsbList.size());
+        for (UsbIpDevice dev : liveUsbList) {
+            usbDevices.add(dev.toMap());
         }
 
         String hostIp = revealSensitive ? Protocol.getPrimaryLanIp() : "[hidden]";
         String peerIpRaw = !peer.ip().isEmpty() ? peer.ip() : cfg.getPeerIp();
         String peerIp = revealSensitive ? peerIpRaw : (!peerIpRaw.isEmpty() ? "[hidden]" : "");
         String cfgPeerIp = revealSensitive ? cfg.getPeerIp() : "";
+        String cfgBind = cfg.getBindAddress();
+        String visibleBind = (revealSensitive || cfgBind.isEmpty() || "0.0.0.0".equals(cfgBind))
+            ? cfgBind
+            : "[hidden]";
+        String effectiveBind = (revealSensitive || "0.0.0.0".equals(cfg.effectiveBindAddress()))
+            ? cfg.effectiveBindAddress()
+            : "[hidden]";
         String cfgSshUser = revealSensitive ? cfg.getMacSshUser() : "";
         String tokenHint = revealSensitive ? maskToken(cfg.getPairToken()) : "[hidden]";
 
@@ -116,19 +181,116 @@ public final class HostStatusService {
         peerObj.put("last_seen_ago_s", peer.lastSeenAgoSeconds());
         peerObj.put("satellite_info", peer.satelliteInfo());
 
+        Map<String, Object> satTools = peer.satelliteInfo().get("tools") instanceof Map<?, ?>
+            ? Json.asMap(peer.satelliteInfo().get("tools"))
+            : Map.of();
+
+        boolean longcableInstalled = peer.online() && satTools.containsKey("longcable")
+            ? Json.asBoolean(satTools.get("longcable"), false)
+            : micStatus.longcableInstalled();
+        Boolean satSharing = peer.online() && satTools.get("mic_sharing_enabled") instanceof Boolean b
+            ? b
+            : null;
+
+        MicState effectiveMicState = micStatus.state();
+        boolean effectiveMicActive = micStatus.active();
+        boolean micSharingEnabled = micStatus.micSharingEnabled();
+        boolean usbAvailable = micStatus.usbDeviceAvailable();
+        boolean usbAttached = micStatus.usbDeviceAttached();
+        String attachedBusid = micStatus.attachedBusid();
+        Integer attachedPort = micStatus.attachedPort();
+
+        if (cfg.getMicBackend() == MicBackend.LONGCABLE) {
+            if (usbProbeSucceeded) {
+                UsbIpDevice liveMic = Drivers.pickMicDevice(liveUsbList, cfg.getMicMatchKeywords());
+                usbAvailable = liveMic != null;
+                usbAttached = liveMic != null && liveMic.attachedPort() != null;
+                attachedBusid = liveMic != null ? liveMic.busid() : "";
+                attachedPort = liveMic != null ? liveMic.attachedPort() : null;
+                if (Boolean.TRUE.equals(satSharing) || usbAvailable) {
+                    micSharingEnabled = true;
+                } else if (Boolean.FALSE.equals(satSharing)) {
+                    micSharingEnabled = false;
+                } else if (!liveUsbList.isEmpty()) {
+                    micSharingEnabled = true;
+                }
+                if (effectiveMicActive && !usbAttached) {
+                    effectiveMicActive = false;
+                    effectiveMicState = usbAvailable
+                        ? MicState.ATTACHING
+                        : (micSharingEnabled ? MicState.WAITING_FOR_DEVICE : MicState.WAITING_FOR_SHARING);
+                }
+            } else if (peer.online() && satTools.containsKey("longcable") && !longcableInstalled) {
+                effectiveMicActive = false;
+                micSharingEnabled = false;
+                usbAvailable = false;
+                usbAttached = false;
+            }
+        } else {
+            effectiveMicActive = micStatus.active() && micbridgeRunning;
+            if (micStatus.active() && !micbridgeRunning) {
+                effectiveMicState = MicState.FAILED;
+            }
+        }
+
+        Map<String, Object> micStatusMap = new LinkedHashMap<>();
+        micStatusMap.put("state", effectiveMicState.wireValue());
+        micStatusMap.put("active", effectiveMicActive);
+        micStatusMap.put("longcable_installed", longcableInstalled);
+        micStatusMap.put("mic_sharing_enabled", micSharingEnabled);
+        micStatusMap.put("usb_device_available", usbAvailable);
+        micStatusMap.put("usb_device_attached", usbAttached);
+        micStatusMap.put("attached_busid", attachedBusid);
+        micStatusMap.put("attached_port", attachedPort);
+        micStatusMap.put("last_error", micStatus.lastError());
+
+        boolean screenActive = workspaceStatus.mode() == WorkspaceMode.EXTEND
+            && workspaceStatus.transitionState() == WorkspaceTransitionState.OPERATIONAL;
+        boolean kvmActive = workspaceStatus.mode() == WorkspaceMode.KVM
+            && workspaceStatus.transitionState() == WorkspaceTransitionState.OPERATIONAL
+            && kvmRunning
+            && kvmTunnelRunning;
+
+        String clipState = clipboardStatus.paused()
+            ? "paused"
+            : (cfg.isClipboardAutoSync() ? (peer.online() ? "active" : "waiting_for_peer") : "off");
+        String clipSyncState = !cfg.isClipboardAutoSync()
+            ? (clipboardStatus.paused() ? "paused" : "disabled")
+            : clipState;
+
         Map<String, Object> modules = new LinkedHashMap<>();
-        modules.put("workspace_mode", workspaceMode.wireValue());
-        modules.put("mic_active", micActive);
+        modules.put("workspace_mode", workspaceStatus.mode().wireValue());
+        modules.put("workspace_transition_state", workspaceStatus.transitionState().wireValue());
+        modules.put(
+            "workspace_target_mode",
+            workspaceStatus.targetMode() != null ? workspaceStatus.targetMode().wireValue() : null
+        );
+        modules.put("workspace_error", workspaceStatus.lastError());
+        modules.put("mic_active", effectiveMicActive);
+        modules.put("mic_state", effectiveMicState.wireValue());
+        modules.put("mic_error", micStatus.lastError());
+        modules.put("mic_status", micStatusMap);
         modules.put("mic_backend", cfg.getMicBackend().wireValue());
         modules.put("micbridge_running", micbridgeRunning);
-        modules.put("screen_active", workspaceMode == WorkspaceMode.EXTEND);
+        modules.put("screen_active", screenActive);
+        modules.put("kvm_active", kvmActive);
         modules.put("kvm_running", kvmRunning);
         modules.put("kvm_ssh_tunnel_running", kvmTunnelRunning);
         modules.put("usb_devices", usbDevices);
+        modules.put("clipboard_auto_sync", cfg.isClipboardAutoSync());
+        modules.put("clipboard_paused", clipboardStatus.paused());
+        modules.put("clipboard_state", clipState);
+        modules.put("clipboard_sync_state", clipSyncState);
+        modules.put("clipboard_sensitive_filter", clipboardStatus.sensitiveFilterEnabled());
+        modules.put("clipboard_last_skip_reason", clipboardStatus.lastSkippedReason());
+        modules.put("clipboard_last_skipped_reason", clipboardStatus.lastSkippedReason());
+        modules.put("clipboard_skipped_sensitive_count", clipboardStatus.skippedSensitiveCount());
 
         Map<String, Object> cfgObj = new LinkedHashMap<>();
         cfgObj.put("peer_ip", cfgPeerIp);
         cfgObj.put("peer_ip_configured", !cfg.getPeerIp().isEmpty());
+        cfgObj.put("bind_address", visibleBind);
+        cfgObj.put("bind_address_effective", effectiveBind);
         cfgObj.put("mac_ssh_user", cfgSshUser);
         cfgObj.put("mac_ssh_user_configured", !cfg.getMacSshUser().isEmpty());
         cfgObj.put("mic_backend", cfg.getMicBackend().wireValue());

@@ -3,6 +3,7 @@ package dev.hive;
 import dev.hive.config.HiveConfig;
 import dev.hive.config.MicBackend;
 import dev.hive.config.NodeRole;
+import dev.hive.host.ClipboardSyncController;
 import dev.hive.host.HiveHost;
 import dev.hive.host.HostStatusService;
 import dev.hive.host.HostTestFactory;
@@ -20,6 +21,7 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -420,5 +422,155 @@ class HiveHostTest {
         PeerState.PeerSnapshot snap = host.getPeerSnapshot();
         assertTrue(snap.online());
         assertThrows(UnsupportedOperationException.class, () -> snap.satelliteInfo().put("hack", "yes"));
+    }
+
+    @Test
+    void handleRpcAndDiscoveryEnforcePrivateLanSourceIps(@TempDir Path tmp) throws IOException {
+        HiveConfig cfg = new HiveConfig();
+        cfg.setRole(NodeRole.HOST);
+        cfg.setPairToken(TEST_TOKEN);
+
+        HiveHost host = new HiveHost(cfg, tmp.resolve("lan-guard.json"));
+        assertThrows(IllegalArgumentException.class, () -> host.handleRpc("status", Map.of(), "8.8.8.8"));
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> host.handleRpc("file_receive", Map.of("filename", "a.txt", "content_b64", "YQ=="), "169.254.169.254")
+        );
+
+        // Discovery rejects public / link-local IPs but accepts valid private LAN satellites
+        HostTestFactory.triggerDiscovery(
+            host,
+            Map.of("role", "satellite", "node_name", "MacBook", "rpc_port", 47821L, "bench_port", 47823L),
+            "8.8.8.8"
+        );
+        HostTestFactory.triggerDiscovery(
+            host,
+            Map.of("role", "satellite", "node_name", "MacBook", "rpc_port", 47821L, "bench_port", 47823L),
+            "169.254.169.254"
+        );
+        assertFalse(host.getPeerSnapshot().online());
+
+        HostTestFactory.triggerDiscovery(
+            host,
+            Map.of("role", "satellite", "node_name", "MacBook", "rpc_port", 47821L, "bench_port", 47823L),
+            "10.0.0.55"
+        );
+        assertTrue(host.getPeerSnapshot().online());
+        assertEquals("10.0.0.55", host.getPeerSnapshot().ip());
+    }
+
+    @Test
+    void clipboardPauseResumeBlocksSensitiveContentAndNeverLogsContents(@TempDir Path tmp) throws IOException {
+        HiveConfig cfg = new HiveConfig();
+        cfg.setRole(NodeRole.HOST);
+        cfg.setPairToken(TEST_TOKEN);
+        cfg.setPeerIp("10.0.0.9");
+        cfg.setClipboardAutoSync(true);
+
+        AtomicReference<String> winClip = new AtomicReference<>("");
+        AtomicReference<String> writtenToWin = new AtomicReference<>("");
+        AtomicReference<String> macClip = new AtomicReference<>("");
+        List<String> pushedToMac = new ArrayList<>();
+        List<String> rpcCalls = new ArrayList<>();
+
+        HiveHost host = HostTestFactory.create(
+            cfg,
+            tmp.resolve("clip-privacy.json"),
+            winClip::get,
+            writtenToWin::set,
+            (method, params, timeout) -> {
+                rpcCalls.add(method);
+                if ("clipboard_set".equals(method)) {
+                    pushedToMac.add(Json.asString(params.get("text"), ""));
+                    return Map.of("ok", true);
+                }
+                if ("clipboard_get".equals(method)) {
+                    String m = macClip.get();
+                    if (m.isEmpty()) {
+                        return Map.of("unchanged", true);
+                    }
+                    return Map.of("text", m);
+                }
+                return Map.of("ok", true);
+            },
+            new FileTransferService(tmp.resolve("inbox")),
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            false,
+            0L,
+            0L
+        );
+
+        // 1. Pause stops auto-sync immediately and does not retroactively sync text copied while paused
+        Map<String, Object> pausedRes = host.pauseClipboardSync();
+        assertEquals(true, pausedRes.get("paused"));
+        assertTrue(host.isClipboardSyncPaused());
+        winClip.set("copied_while_paused_secret_value");
+        host.tickClipboardSync();
+        assertTrue(rpcCalls.isEmpty());
+
+        host.resumeClipboardSync();
+        assertFalse(host.isClipboardSyncPaused());
+        host.tickClipboardSync();
+        assertTrue(pushedToMac.isEmpty(), "Text copied while paused must NOT sync retroactively on resume");
+
+        // 2. Harmless text, URL, and Windows path sync normally
+        for (String safeText : List.of(
+            "Meeting at 3pm in room 4B",
+            "https://github.com/Nayderxox/hive",
+            "C:\\Users\\alice\\notes.txt"
+        )) {
+            winClip.set(safeText);
+            host.tickClipboardSync();
+            assertTrue(pushedToMac.contains(safeText), "Harmless text should sync: " + safeText);
+        }
+
+        // 3. Sensitive secrets blocked in BOTH Windows->Mac and Mac->Windows directions
+        List<String> sensitiveItems = List.of(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nabc123",
+            "ghp_1234567890abcdefghij1234567890",
+            "AKIAIOSFODNN7EXAMPLE",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+            TEST_TOKEN,
+            "API_KEY=super_secret_value_12345",
+            "4111 1111 1111 1111",
+            "Kx9!mP2#qR7@wL"
+        );
+        int pushedBefore = pushedToMac.size();
+        for (String secret : sensitiveItems) {
+            assertFalse(
+                ClipboardSyncController.detectSensitiveCategory(secret) == null,
+                "Expected sensitive classification for secret"
+            );
+            winClip.set(secret);
+            host.tickClipboardSync();
+            assertEquals(pushedBefore, pushedToMac.size(), "Win->Mac must block sensitive clipboard");
+
+            macClip.set(secret);
+            host.tickClipboardSync();
+            assertEquals("", writtenToWin.get(), "Mac->Win must block sensitive clipboard");
+        }
+        assertEquals(sensitiveItems.size() * 2L, host.getClipboardStatusSnapshot().skippedSensitiveCount());
+
+        // 4. Explicit manual push/pull never log clipboard contents either
+        String manualSecret = "MANUAL_SECRET_NEVER_LOGGED_98765";
+        host.pushClipboardToMac(manualSecret);
+        macClip.set("MAC_SECRET_NEVER_LOGGED_43210");
+        host.pullClipboardFromMac();
+
+        String allLogs = String.join("\n", host.getLogsSnapshot());
+        String statusJson = Json.stringify(host.getStatus(true));
+        for (String secret : sensitiveItems) {
+            assertFalse(allLogs.contains(secret), "Logs leaked sensitive clipboard text");
+            assertFalse(statusJson.contains(secret), "Status JSON leaked sensitive clipboard text");
+        }
+        assertFalse(allLogs.contains(manualSecret));
+        assertFalse(allLogs.contains("MAC_SECRET_NEVER_LOGGED_43210"));
+        assertFalse(allLogs.contains("copied_while_paused_secret_value"));
+        assertFalse(statusJson.contains(manualSecret));
     }
 }

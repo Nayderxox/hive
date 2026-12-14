@@ -16,6 +16,9 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -225,6 +228,96 @@ class ProtocolTest {
         try (ServerSocket blocker = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
              BenchServer conflicting = new BenchServer("127.0.0.1", blocker.getLocalPort(), TEST_TOKEN)) {
             assertThrows(IOException.class, conflicting::start);
+        }
+    }
+
+    @Test
+    void enforcesBindAddressValidationSourceAdmissionAndConnectionLimits() throws Exception {
+        assertEquals("0.0.0.0", Security.validateBindAddress("0.0.0.0", false, false));
+        assertEquals("::", Security.validateBindAddress("::", false, false));
+        assertEquals("10.0.0.5", Security.validateBindAddress("10.0.0.5", false, false));
+        assertEquals("192.168.1.10", Security.validateBindAddress("192.168.1.10", false, false));
+        assertEquals("100.64.0.1", Security.validateBindAddress("100.64.0.1", false, false));
+        assertEquals("fd00:0:0:0:0:0:0:1", Security.validateBindAddress("fd00::1", false, false));
+        assertEquals("127.0.0.1", Security.validateBindAddress("127.0.0.1", false, true));
+
+        for (String badBind : new String[] {
+            "8.8.8.8", "169.254.169.254", "fe80::1", "localhost", "example.com", "224.0.0.1"
+        }) {
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> Security.validateBindAddress(badBind, false, false),
+                "Expected rejection for bind address: " + badBind
+            );
+        }
+
+        // Loopback source rejected when allowLoopbackPeers=false before handler executes
+        AtomicInteger handledCount = new AtomicInteger(0);
+        try (RpcServer strictRpc = new RpcServer(
+            "127.0.0.1",
+            0,
+            TEST_TOKEN,
+            (m, p, ip) -> {
+                handledCount.incrementAndGet();
+                return Map.of("ok", true);
+            },
+            4,
+            2,
+            false
+        )) {
+            int port = strictRpc.start();
+            assertEquals("127.0.0.1", strictRpc.getBindHost());
+            try (Socket s = new Socket("127.0.0.1", port)) {
+                s.setSoTimeout(2000);
+                assertEquals(-1, s.getInputStream().read());
+            }
+            assertEquals(0, handledCount.get());
+        }
+
+        try (BenchServer strictBench = new BenchServer("127.0.0.1", 0, TEST_TOKEN, 4, 2000L, false)) {
+            int port = strictBench.start();
+            assertEquals("127.0.0.1", strictBench.getBindHost());
+            try (Socket s = new Socket("127.0.0.1", port)) {
+                s.setSoTimeout(2000);
+                assertEquals(-1, s.getInputStream().read());
+            }
+        }
+
+        // Per-IP concurrency limit + HIVE_V4 auth remain effective on admitted connections
+        CountDownLatch insideFirst = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        try (RpcServer limited = new RpcServer(
+            "127.0.0.1",
+            0,
+            TEST_TOKEN,
+            (m, p, ip) -> {
+                insideFirst.countDown();
+                releaseFirst.await(2L, TimeUnit.SECONDS);
+                return Map.of("ok", true);
+            },
+            4,
+            1,
+            true
+        )) {
+            int port = limited.start();
+            Thread holder = Thread.ofVirtual().start(() -> {
+                try {
+                    Protocol.rpcCall("127.0.0.1", port, TEST_TOKEN, "hold", Map.of(), 3.0, null);
+                } catch (IOException ignored) {
+                    // Closed on cleanup
+                }
+            });
+            assertTrue(insideFirst.await(2L, TimeUnit.SECONDS));
+            assertThrows(
+                IOException.class,
+                () -> Protocol.rpcCall("127.0.0.1", port, TEST_TOKEN, "second", Map.of(), 1.0, null)
+            );
+            releaseFirst.countDown();
+            holder.join(2000L);
+            assertThrows(
+                Exception.class,
+                () -> Protocol.rpcCall("127.0.0.1", port, WRONG_TOKEN, "bad", Map.of(), 2.0, null)
+            );
         }
     }
 }

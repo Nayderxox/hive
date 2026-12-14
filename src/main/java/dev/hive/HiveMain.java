@@ -20,6 +20,7 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -27,6 +28,7 @@ import java.util.OptionalLong;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 
 /** Thin CLI router (`java -jar target/hive.jar <app|pair|host|satellite|bench>`) with manifest-driven VERSION. */
 public final class HiveMain {
@@ -86,44 +88,103 @@ public final class HiveMain {
         };
     }
 
+    interface SecretConsole {
+        char[] readPassword(String fmt, Object... args);
+    }
+
     private static int cmdPair(String[] args) throws IOException {
+        Console console = System.console();
+        SecretConsole secretConsole = console != null ? console::readPassword : null;
+        BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+        return runPair(args, secretConsole, reader, System::getenv);
+    }
+
+    static int runPair(
+        String[] args,
+        SecretConsole secretConsole,
+        BufferedReader reader,
+        Function<String, String> envLookup
+    ) throws IOException {
         String roleArg = null;
         String configArg = null;
+        String hostArg = null;
+        String tokenFileArg = null;
+        boolean rotateToken = false;
+        boolean migrateToken = false;
+        boolean allowStdinToken = false;
         for (int i = 1; i < args.length; i++) {
             switch (args[i]) {
                 case "--role" -> roleArg = requireArgValue(args, ++i, "--role");
                 case "--config" -> configArg = requireArgValue(args, ++i, "--config");
+                case "--host" -> hostArg = requireArgValue(args, ++i, "--host");
+                case "--token-file" -> tokenFileArg = requireArgValue(args, ++i, "--token-file");
+                case "--rotate-token" -> rotateToken = true;
+                case "--migrate-token" -> migrateToken = true;
+                case "--token-stdin" -> allowStdinToken = true;
                 default -> throw new IllegalArgumentException("Unknown option for pair: " + args[i]);
             }
         }
         if (roleArg == null) {
             throw new IllegalArgumentException("pair requires --role host or --role satellite");
         }
+        if (allowStdinToken && tokenFileArg != null) {
+            throw new IllegalArgumentException("Cannot combine --token-stdin and --token-file");
+        }
         NodeRole role = NodeRole.fromWire(roleArg);
 
         Path cfgPath = configArg != null ? Path.of(configArg) : HiveConfig.defaultConfigPath();
-        boolean existedBefore = Files.exists(cfgPath);
-        HiveConfig cfg = HiveConfig.load(cfgPath, false);
+        HiveConfig.MigrationLoadResult loaded = HiveConfig.loadForMigration(cfgPath);
+        boolean existedBefore = loaded.existed();
+        HiveConfig cfg = loaded.config();
         cfg.setRole(role);
 
-        BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+        if (loaded.hadLegacyOrInvalidToken() && !migrateToken && !rotateToken) {
+            throw new IllegalStateException(
+                "Existing config at " + cfgPath + " contains a legacy or weak pair_token. "
+                    + "Run 'hive pair --role " + role.wireValue() + " --migrate-token' to upgrade explicitly "
+                    + "(or '--rotate-token' on host), then re-pair the satellite."
+            );
+        }
+
+        boolean tokenUpdated = false;
         if (role == NodeRole.SATELLITE) {
-            String hostIp = promptLine(reader, "Windows Host LAN IP [" + cfg.getPeerIp() + "]: ");
-            if (hostIp.isEmpty()) {
-                hostIp = cfg.getPeerIp();
+            if (hostArg != null) {
+                cfg.setPeerIp(Security.validateLanPeerIp(hostArg, false));
+            } else if (!allowStdinToken) {
+                String hostIp = promptLine(reader, "Windows Host LAN IP [" + cfg.getPeerIp() + "]: ");
+                if (hostIp.isEmpty()) {
+                    hostIp = cfg.getPeerIp();
+                }
+                if (!hostIp.isEmpty()) {
+                    cfg.setPeerIp(Security.validateLanPeerIp(hostIp, false));
+                }
             }
-            if (!hostIp.isEmpty()) {
-                cfg.setPeerIp(Security.validateLanPeerIp(hostIp, false));
-            }
-            String token = promptSecret(reader, "Paste pair_token from Windows ~/.hive/config.json (hidden): ");
+            boolean tokenRequired = !existedBefore || loaded.hadLegacyOrInvalidToken() || migrateToken || rotateToken;
+            String prompt = tokenRequired
+                ? "Paste 64-hex pair_token from Windows ~/.hive/config.json (hidden): "
+                : "Paste 64-hex pair_token to update (hidden, blank keeps current): ";
+            String token = readSecretToken(
+                secretConsole,
+                allowStdinToken,
+                tokenFileArg != null ? Path.of(tokenFileArg) : null,
+                reader,
+                envLookup,
+                prompt
+            );
             if (!token.isEmpty()) {
                 cfg.setPairToken(Security.validatePairToken(token));
-            } else if (!existedBefore) {
+                tokenUpdated = true;
+            } else if (tokenRequired) {
                 throw new IllegalArgumentException(
-                    "Satellite pairing requires pasting pair_token from Windows ~/.hive/config.json"
+                    "Satellite pairing requires a 64-character (256-bit) hexadecimal pair_token "
+                        + "from Windows ~/.hive/config.json"
                 );
             }
         } else {
+            if (rotateToken || (migrateToken && loaded.hadLegacyOrInvalidToken())) {
+                cfg.setPairToken(Security.randomHex(32));
+                tokenUpdated = true;
+            }
             String peerIp = promptLine(
                 reader,
                 "macOS Satellite LAN IP (optional, blank for auto) [" + cfg.getPeerIp() + "]: "
@@ -144,7 +205,66 @@ public final class HiveMain {
 
         Path saved = cfg.save(cfgPath);
         System.out.println("Saved paired configuration to " + saved + " (owner-only permissions).");
+        if (role == NodeRole.HOST && tokenUpdated) {
+            System.out.println(
+                "Generated a new 256-bit hexadecimal pair_token in " + saved
+                    + ". Re-pair macOS with: ./hive pair --role satellite --migrate-token"
+            );
+        }
         return 0;
+    }
+
+    static String readSecretToken(
+        SecretConsole secretConsole,
+        boolean allowStdinToken,
+        BufferedReader reader,
+        Function<String, String> envLookup,
+        String prompt
+    ) throws IOException {
+        return readSecretToken(secretConsole, allowStdinToken, null, reader, envLookup, prompt);
+    }
+
+    static String readSecretToken(
+        SecretConsole secretConsole,
+        boolean allowStdinToken,
+        Path tokenFile,
+        BufferedReader reader,
+        Function<String, String> envLookup,
+        String prompt
+    ) throws IOException {
+        if (tokenFile != null) {
+            if (Files.isSymbolicLink(tokenFile) || !Files.isRegularFile(tokenFile)) {
+                throw new IllegalArgumentException("token_file must be a regular non-symlink file");
+            }
+            if (Files.size(tokenFile) > 1024L) {
+                throw new IllegalArgumentException("token_file exceeds maximum expected size (1024 bytes)");
+            }
+            return Files.readString(tokenFile, StandardCharsets.UTF_8).trim();
+        }
+        if (secretConsole != null) {
+            char[] chars = secretConsole.readPassword("%s", prompt);
+            if (chars == null) {
+                return "";
+            }
+            try {
+                return new String(chars).trim();
+            } finally {
+                Arrays.fill(chars, '\0');
+            }
+        }
+        if (allowStdinToken) {
+            String line = reader != null ? reader.readLine() : null;
+            return line == null ? "" : line.trim();
+        }
+        String envTok = envLookup != null ? envLookup.apply("HIVE_PAIR_TOKEN") : null;
+        if (envTok != null && !envTok.trim().isEmpty()) {
+            return envTok.trim();
+        }
+        throw new IllegalStateException(
+            "Refusing visible pair_token entry because no interactive hidden console is available. "
+                + "Run 'hive pair' in an interactive terminal, set HIVE_PAIR_TOKEN, "
+                + "or pass --token-stdin / --token-file when piping from a secret manager."
+        );
     }
 
     private static int cmdApp(String[] args) throws IOException {
@@ -287,10 +407,25 @@ public final class HiveMain {
         Integer dashPortArg,
         boolean noBroadcast
     ) {
+        return applyHostCliOverrides(base, peerArg, null, tokenArg, dashPortArg, noBroadcast);
+    }
+
+    /** Applies runtime-only CLI overrides (including bind address) without persisting to disk. */
+    static HiveConfig applyHostCliOverrides(
+        HiveConfig base,
+        String peerArg,
+        String bindArg,
+        String tokenArg,
+        Integer dashPortArg,
+        boolean noBroadcast
+    ) {
         HiveConfig runtimeCfg = base.copy();
         runtimeCfg.setRole(NodeRole.HOST);
         if (peerArg != null) {
             runtimeCfg.setPeerIp(Security.validateLanPeerIp(peerArg, false));
+        }
+        if (bindArg != null) {
+            runtimeCfg.setBindAddress(bindArg);
         }
         String tok = resolveTokenArg(tokenArg);
         if (tok != null) {
@@ -313,6 +448,17 @@ public final class HiveMain {
         String tokenArg,
         boolean noBroadcast
     ) {
+        return applySatelliteCliOverrides(base, hostArg, null, tokenArg, noBroadcast);
+    }
+
+    /** Applies runtime-only CLI overrides (including bind address) without persisting to disk. */
+    static HiveConfig applySatelliteCliOverrides(
+        HiveConfig base,
+        String hostArg,
+        String bindArg,
+        String tokenArg,
+        boolean noBroadcast
+    ) {
         HiveConfig runtimeCfg = base.copy();
         runtimeCfg.setRole(NodeRole.SATELLITE);
         String tok = resolveTokenArg(tokenArg);
@@ -321,6 +467,9 @@ public final class HiveMain {
         }
         if (hostArg != null) {
             runtimeCfg.setPeerIp(Security.validateLanPeerIp(hostArg, false));
+        }
+        if (bindArg != null) {
+            runtimeCfg.setBindAddress(bindArg);
         }
         if (noBroadcast) {
             runtimeCfg.setEnableUdpDiscovery(false);
@@ -332,6 +481,7 @@ public final class HiveMain {
     private static int cmdHost(String[] args) throws IOException {
         String configArg = null;
         String peerArg = null;
+        String bindArg = null;
         String tokenArg = null;
         Integer dashPortArg = null;
         boolean noBrowser = false;
@@ -341,6 +491,7 @@ public final class HiveMain {
             switch (args[i]) {
                 case "--config" -> configArg = requireArgValue(args, ++i, "--config");
                 case "--peer" -> peerArg = requireArgValue(args, ++i, "--peer");
+                case "--bind" -> bindArg = requireArgValue(args, ++i, "--bind");
                 case "--token" -> tokenArg = requireArgValue(args, ++i, "--token");
                 case "--dashboard-port" -> dashPortArg = Integer.parseInt(requireArgValue(args, ++i, "--dashboard-port"));
                 case "--no-browser" -> noBrowser = true;
@@ -351,7 +502,7 @@ public final class HiveMain {
 
         Path cfgPath = configArg != null ? Path.of(configArg) : HiveConfig.defaultConfigPath();
         HiveConfig loaded = HiveConfig.load(cfgPath, true);
-        HiveConfig cfg = applyHostCliOverrides(loaded, peerArg, tokenArg, dashPortArg, noBroadcast);
+        HiveConfig cfg = applyHostCliOverrides(loaded, peerArg, bindArg, tokenArg, dashPortArg, noBroadcast);
 
         HiveHost host = new HiveHost(cfg, cfgPath);
         host.start();
@@ -435,6 +586,7 @@ public final class HiveMain {
     private static int cmdSatellite(String[] args) throws IOException {
         String configArg = null;
         String hostArg = null;
+        String bindArg = null;
         String tokenArg = null;
         boolean noBroadcast = false;
 
@@ -442,6 +594,7 @@ public final class HiveMain {
             switch (args[i]) {
                 case "--config" -> configArg = requireArgValue(args, ++i, "--config");
                 case "--host" -> hostArg = requireArgValue(args, ++i, "--host");
+                case "--bind" -> bindArg = requireArgValue(args, ++i, "--bind");
                 case "--token" -> tokenArg = requireArgValue(args, ++i, "--token");
                 case "--no-broadcast" -> noBroadcast = true;
                 default -> throw new IllegalArgumentException("Unknown option for satellite: " + args[i]);
@@ -450,7 +603,7 @@ public final class HiveMain {
 
         Path cfgPath = configArg != null ? Path.of(configArg) : HiveConfig.defaultConfigPath();
         HiveConfig loaded = HiveConfig.load(cfgPath, true);
-        HiveConfig cfg = applySatelliteCliOverrides(loaded, hostArg, tokenArg, noBroadcast);
+        HiveConfig cfg = applySatelliteCliOverrides(loaded, hostArg, bindArg, tokenArg, noBroadcast);
 
         HiveSatellite sat = new HiveSatellite(cfg);
         sat.start();
@@ -608,15 +761,6 @@ public final class HiveMain {
         return line == null ? "" : line.trim();
     }
 
-    private static String promptSecret(BufferedReader reader, String prompt) throws IOException {
-        Console console = System.console();
-        if (console != null) {
-            char[] chars = console.readPassword("%s", prompt);
-            return chars == null ? "" : new String(chars).trim();
-        }
-        return promptLine(reader, prompt);
-    }
-
     private static String requireArgValue(String[] args, int idx, String flag) {
         if (idx >= args.length) {
             throw new IllegalArgumentException("Missing value for " + flag);
@@ -654,12 +798,14 @@ public final class HiveMain {
     private static void printSubHelp(String cmd) {
         switch (cmd) {
             case "app" -> System.out.println("usage: hive app [--config PATH]");
-            case "pair" -> System.out.println("usage: hive pair --role {host,satellite} [--config PATH]");
+            case "pair" -> System.out.println(
+                "usage: hive pair --role {host,satellite} [--config PATH] [--host IP] [--migrate-token] [--rotate-token] [--token-stdin] [--token-file PATH]"
+            );
             case "host" -> System.out.println(
-                "usage: hive host [--config PATH] [--peer IP] [--token TOKEN] [--dashboard-port PORT] [--no-browser] [--no-broadcast]"
+                "usage: hive host [--config PATH] [--peer IP] [--bind IP] [--token TOKEN] [--dashboard-port PORT] [--no-browser] [--no-broadcast]"
             );
             case "satellite" -> System.out.println(
-                "usage: hive satellite [--config PATH] [--host IP] [--token TOKEN] [--no-broadcast]"
+                "usage: hive satellite [--config PATH] [--host IP] [--bind IP] [--token TOKEN] [--no-broadcast]"
             );
             case "bench" -> System.out.println(
                 "usage: hive bench <target_ip> [--config PATH] [--token TOKEN] [--port 47823] [--pings 12] [--mb 16]"

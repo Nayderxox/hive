@@ -27,6 +27,7 @@
       </label>
       <span class="pill" id="battPill">Battery: --</span>
       <span class="pill" id="awakePill">Awake Guard: off</span>
+      <span class="pill" id="clipHeaderPill">Clipboard Sync: off</span>
       <span class="pill" id="peerPill">macOS: offline</span>
       <button class="sec" id="btnBootPeer">Wake &amp; Connect Mac</button>
       <button class="sec" id="btnRefresh">Refresh</button>
@@ -54,6 +55,7 @@
         Keep Mac awake (caffeinate) while Mic or Extended Screen is active
       </label>
       <div class="kv" id="micTools"></div>
+      <div class="kv" id="micDetails"></div>
       <div id="usbList"></div>
     </div>
 
@@ -87,18 +89,21 @@
         Route Windows audio to Mac speakers/AirPods when screen is extended
       </label>
       <div class="kv" id="displayTools"></div>
+      <div class="kv" id="modeDetails"></div>
     </div>
 
     <div class="card">
-      <h2>3. Encrypted Clipboard &amp; LAN File Drop <span class="pill" id="clipPill">ChaCha20-Poly1305</span></h2>
+      <h2>3. Encrypted Clipboard &amp; LAN File Drop <span class="pill" id="clipPill">Auto-sync: off</span></h2>
       <div class="row">
         <button class="sec" id="btnClipPush">Windows &rarr; Mac Clipboard</button>
         <button class="sec" id="btnClipPull">Mac &rarr; Windows Clipboard</button>
+        <button class="sec" id="btnClipPauseResume">Pause Sync</button>
       </div>
       <label class="chk">
         <input type="checkbox" id="clipAuto">
-        Auto-sync text clipboard every 4s (caution: also syncs copied passwords)
+        Auto-sync text clipboard every 4s (sensitive secrets &amp; keys blocked automatically)
       </label>
+      <div class="kv" id="clipStatus"></div>
       <div class="row">
         <input type="file" id="fileDrop">
         <button id="btnSendFile">Send &rarr; Mac Inbox</button>

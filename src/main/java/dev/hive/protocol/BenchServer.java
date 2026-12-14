@@ -33,6 +33,24 @@ public final class BenchServer implements AutoCloseable {
     }
 
     public BenchServer(String bindHost, int port, String token, int maxConcurrent, long clientDeadlineMs) {
+        this(
+            bindHost,
+            port,
+            token,
+            maxConcurrent,
+            clientDeadlineMs,
+            Security.parseLiteralBindAddress(bindHost, true).isLoopbackAddress()
+        );
+    }
+
+    public BenchServer(
+        String bindHost,
+        int port,
+        String token,
+        int maxConcurrent,
+        long clientDeadlineMs,
+        boolean allowLoopbackPeers
+    ) {
         if (clientDeadlineMs < 50L) {
             throw new IllegalArgumentException("clientDeadlineMs must be >= 50ms");
         }
@@ -45,12 +63,18 @@ public final class BenchServer implements AutoCloseable {
             8,
             maxConcurrent,
             2,
-            this::handleClient
+            this::handleClient,
+            true,
+            allowLoopbackPeers
         );
     }
 
     public int getPort() {
         return transport.getPort();
+    }
+
+    public String getBindHost() {
+        return transport.getBindHost();
     }
 
     public byte[] getInstanceId() {

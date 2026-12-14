@@ -13,13 +13,18 @@ import java.util.regex.Pattern;
 
 /** Input validation, private-network enforcement, log sanitization, and crypto helpers for Hive. */
 public final class Security {
-    public static final int MIN_PAIR_TOKEN_LEN = 16;
+    public static final int PAIR_TOKEN_HEX_LEN = 64;
+    public static final int MIN_PAIR_TOKEN_LEN = PAIR_TOKEN_HEX_LEN;
+    public static final int LEGACY_MIN_PAIR_TOKEN_LEN = 16;
+    private static final int MIN_PAIR_TOKEN_DISTINCT_HEX = 8;
+    private static final int MIN_PAIR_TOKEN_DISTINCT_BYTES = 8;
     public static final int MAX_CLIPBOARD_BYTES = 2 * 1024 * 1024;
     public static final int MAX_FILE_BYTES = 15 * 1024 * 1024;
     public static final int MAX_FILE_B64_CHARS = 21 * 1024 * 1024;
     public static final long MAX_LOG_BYTES = 2L * 1024 * 1024;
     private static final int MAX_LOG_MESSAGE_LEN = 512;
 
+    private static final Pattern PAIR_TOKEN_HEX_RE = Pattern.compile("^[0-9a-fA-F]{64}$");
     private static final Pattern NODE_NAME_RE = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
     private static final Pattern SSH_USER_RE = Pattern.compile("^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$");
     private static final Pattern BUSID_RE = Pattern.compile("^[0-9]{1,3}-[0-9]{1,3}(?:\\.[0-9]{1,3}){0,6}$");
@@ -50,17 +55,89 @@ public final class Security {
         return System.getProperty("os.name", "Linux");
     }
 
+    /**
+     * Validates a 256-bit (64-character) hexadecimal pairing token and rejects degenerate or low-entropy patterns.
+     *
+     * @return canonical lowercase 64-character hexadecimal token
+     */
     public static String validatePairToken(String token) {
-        if (token == null || token.length() < MIN_PAIR_TOKEN_LEN) {
-            throw new IllegalArgumentException("pair_token must be at least " + MIN_PAIR_TOKEN_LEN + " characters");
+        if (token == null || !PAIR_TOKEN_HEX_RE.matcher(token).matches()) {
+            throw new IllegalArgumentException(
+                "pair_token must be a " + PAIR_TOKEN_HEX_LEN + "-character (256-bit) hexadecimal string"
+            );
+        }
+        String normalized = token.toLowerCase(Locale.ROOT);
+        int hexMask = 0;
+        boolean[] seenBytes = new boolean[256];
+        int distinctBytes = 0;
+        byte[] rawBytes = new byte[32];
+        for (int i = 0; i < 32; i++) {
+            int hi = asciiHexValue(normalized.charAt(i * 2));
+            int lo = asciiHexValue(normalized.charAt(i * 2 + 1));
+            hexMask |= 1 << hi;
+            hexMask |= 1 << lo;
+            int b = (hi << 4) | lo;
+            rawBytes[i] = (byte) b;
+            if (!seenBytes[b]) {
+                seenBytes[b] = true;
+                distinctBytes++;
+            }
+        }
+        int distinctHex = Integer.bitCount(hexMask);
+        if (distinctHex < MIN_PAIR_TOKEN_DISTINCT_HEX
+            || distinctBytes < MIN_PAIR_TOKEN_DISTINCT_BYTES
+            || isRepeatingBytePattern(rawBytes, 1)
+            || isRepeatingBytePattern(rawBytes, 2)
+            || isRepeatingBytePattern(rawBytes, 4)) {
+            throw new IllegalArgumentException(
+                "pair_token is too weak (low entropy or repeating pattern); generate a random 256-bit hex token"
+            );
+        }
+        return normalized;
+    }
+
+    /** Returns true iff {@code token} satisfies the 256-bit hex and entropy policy. */
+    public static boolean isValidPairToken(String token) {
+        if (token == null || !PAIR_TOKEN_HEX_RE.matcher(token).matches()) {
+            return false;
+        }
+        try {
+            validatePairToken(token);
+            return true;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    /** Returns true if {@code token} matches legacy pre-256-bit-hex format (>=16 chars without control/whitespace). */
+    public static boolean isLegacyPairToken(String token) {
+        if (token == null || token.length() < LEGACY_MIN_PAIR_TOKEN_LEN) {
+            return false;
         }
         for (int i = 0; i < token.length(); i++) {
             char ch = token.charAt(i);
             if (Character.isWhitespace(ch) || ch < 32 || ch == 127) {
-                throw new IllegalArgumentException("pair_token must not contain whitespace or control characters");
+                return false;
             }
         }
-        return token;
+        try {
+            validatePairToken(token);
+            return false;
+        } catch (IllegalArgumentException e) {
+            return true;
+        }
+    }
+
+    private static boolean isRepeatingBytePattern(byte[] data, int period) {
+        if (period <= 0 || data.length % period != 0) {
+            return false;
+        }
+        for (int i = period; i < data.length; i++) {
+            if (data[i] != data[i % period]) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public static String sanitizeNodeName(String value) {
@@ -146,6 +223,81 @@ public final class Security {
         return validateIpAddress(value, allowEmpty, true, false);
     }
 
+    /** Returns true iff {@code ip} is a literal private-LAN (or allowed loopback) peer IP address. */
+    public static boolean isAllowedPeerAddress(String ip, boolean allowLoopback) {
+        String text = ip == null ? "" : ip.trim();
+        if (text.isEmpty()) {
+            return false;
+        }
+        InetAddress addr = tryParseLiteralIp(text);
+        if (addr == null || addr.isLinkLocalAddress()) {
+            return false;
+        }
+        if (addr.isLoopbackAddress()) {
+            return allowLoopback;
+        }
+        if (addr.isMulticastAddress()
+            || addr.isAnyLocalAddress()
+            || isIpv4ThisNetwork(addr)
+            || isIpv4Broadcast(addr)) {
+            return false;
+        }
+        return isRfc1918(addr) || isTailscaleCgnat(addr) || isIpv6Ula(addr);
+    }
+
+    /**
+     * Validates a bind address string without DNS resolution.
+     * Permits wildcard ({@code 0.0.0.0} or {@code ::}), private LAN (RFC 1918 / Tailscale / IPv6 ULA),
+     * and loopback when {@code allowLoopback} is true.
+     */
+    public static String validateBindAddress(String value, boolean allowEmpty, boolean allowLoopback) {
+        String text = value == null ? "" : value.trim();
+        if (text.isEmpty()) {
+            if (allowEmpty) {
+                return "";
+            }
+            throw new IllegalArgumentException("Bind address cannot be empty");
+        }
+        InetAddress addr = parseLiteralBindAddress(text, allowLoopback);
+        if (addr.isAnyLocalAddress()) {
+            return (addr instanceof Inet6Address) ? "::" : "0.0.0.0";
+        }
+        return addr.getHostAddress();
+    }
+
+    /** Parses and validates a non-empty literal bind address without invoking DNS resolution. */
+    public static InetAddress parseLiteralBindAddress(String value, boolean allowLoopback) {
+        String text = value == null ? "" : value.trim();
+        if (text.isEmpty()) {
+            throw new IllegalArgumentException("Bind address cannot be empty");
+        }
+        InetAddress addr = parseLiteralIp(text);
+        if (addr.isAnyLocalAddress()) {
+            return addr;
+        }
+        if (addr.isLinkLocalAddress()) {
+            throw new IllegalArgumentException(
+                "Refusing link-local bind address (169.254.0.0/16 and fe80::/10 are disallowed)"
+            );
+        }
+        if (addr.isLoopbackAddress()) {
+            if (!allowLoopback) {
+                throw new IllegalArgumentException("Refusing loopback bind address");
+            }
+            return addr;
+        }
+        if (addr.isMulticastAddress() || isIpv4ThisNetwork(addr) || isIpv4Broadcast(addr)) {
+            throw new IllegalArgumentException("Refusing multicast, broadcast, or invalid bind address");
+        }
+        boolean allowed = isRfc1918(addr) || isTailscaleCgnat(addr) || isIpv6Ula(addr);
+        if (!allowed) {
+            throw new IllegalArgumentException(
+                "Refusing non-LAN / public bind address (use 0.0.0.0, ::, RFC 1918, IPv6 ULA, or Tailscale)"
+            );
+        }
+        return addr;
+    }
+
     private static boolean isRfc1918(InetAddress addr) {
         if (!(addr instanceof Inet4Address)) {
             return false;
@@ -185,6 +337,26 @@ public final class Security {
             && (b[1] & 0xFF) == 255
             && (b[2] & 0xFF) == 255
             && (b[3] & 0xFF) == 255;
+    }
+
+    private static InetAddress tryParseLiteralIp(String text) {
+        byte[] v4 = tryParseIpv4(text);
+        if (v4 != null) {
+            try {
+                return InetAddress.getByAddress(v4);
+            } catch (UnknownHostException e) {
+                return null;
+            }
+        }
+        byte[] v6 = tryParseIpv6(text);
+        if (v6 != null) {
+            try {
+                return InetAddress.getByAddress(v6);
+            } catch (UnknownHostException e) {
+                return null;
+            }
+        }
+        return null;
     }
 
     private static InetAddress parseLiteralIp(String text) {

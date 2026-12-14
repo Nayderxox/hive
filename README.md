@@ -54,11 +54,15 @@ flowchart LR
 - **Zero Runtime Dependencies (Pure Java 21):** Built solely with standard JDK 21 APIs (`javax.crypto.Cipher` ChaCha20-Poly1305, `HmacSHA256` RFC 5869 HKDF, `jdk.httpserver`, `java.net.http`, virtual threads, Java 21 `record`/`enum`). Only JUnit 5 is used in `test` scope.
 - **Why LAN instead of a USB-C cable?** Standard USB 3.2 Type-C ports on Windows laptops are host-to-device and cannot form a host-to-host data bridge without USB4/Thunderbolt networking. Over local 5 GHz Wi-Fi ↔ 1 Gbps Ethernet, real peer-to-peer latency is ~5 ms (300+ Mbps) — imperceptible for Discord voice, cursor KVM, and 60 Hz extended displays.
 - **Hardened `HIVE_V4` Wire Protocol (`ChaCha20-Poly1305` + `HKDF-SHA256`):** Uses RFC 8439 `ChaCha20-Poly1305`, RFC 5869 `HKDF-SHA256` with per-token `KeyRing` subkey caching, 64-bit `long` UTC epoch-ms timestamps, a 69-byte pre-body header MAC (blocks unauthenticated RAM amplification), direction + `senderId` reflection protection, a monotonic-clock **fail-closed `ReplayCache`** (never evicts active nonces under load), and a unified 76-byte MAC-authenticated `BenchV4` header with a write-side Slowloris watchdog.
+- **Strict 256-Bit Hex Pairing & Hidden Secret Entry:** Enforces 64-character (256-bit) hexadecimal `pair_token` values with low-entropy/repeating-pattern rejection, refuses silent fallback to visible token prompts when no hidden `Console` is available (supporting `HIVE_PAIR_TOKEN` or explicit `--token-stdin`), and provides explicit migration (`--migrate-token`) and rotation (`--rotate-token`).
+- **Explicit Microphone & Workspace State Machines:**
+  - **Microphone (`MicState`):** Transitions explicitly through `disconnected`, `connecting`, `waiting_for_sharing`, `waiting_for_device`, `attaching`, `active`, `disconnecting`, and `failed` — distinguishing Longcable installation, macOS sharing toggle, USB/IP device export, and verified local port attachment while propagating failed `mic_start` RPCs and cleaning up partial connections on failure, reconnect, or disconnect.
+  - **Workspace (`WorkspaceTransitionState`):** Transitions through `idle`, `transitioning`, `operational`, `failed`, and `recovering` — verifying Windows Apollo startup (`sc start` + `RUNNING` state) and macOS Moonlight/Deskflow post-launch health, tearing down both local and remote processes on failure, never reporting a failed mode as operational, and recovering cleanly via `Stop` or retry.
 - **SSH-Only Fail-Closed KVM (`127.0.0.1`-only bind):** Hive binds `deskflow-core` strictly to `127.0.0.1:24800` on Windows and forwards it over an authenticated OpenSSH reverse tunnel (`StrictHostKeyChecking=yes`, `IdentitiesOnly=yes`). Unverified LAN TLS fallback (`checkPeerFingerprints=false`) is completely removed; missing `mac_ssh_user` or failed tunnel/RPC startup fails closed and cleans up all subprocesses.
-- **Mutually-Aware Workspace Modes:** Cleanly switches between **`Mouse & Keyboard → Mac (KVM)`**, **`Extend Windows Screen`**, and **`Standalone`**, while keeping your mic, USB devices, and macOS `caffeinate -di` awake guard running uninterrupted.
-- **Single-Use Bootstrap Dashboard & Streamer-Safe Privacy:** Loopback-only (`127.0.0.1:47822`) UI exchanges a single-use 30-second bootstrap nonce (`GET /?auth=<nonce>`) into an independent `HttpOnly; SameSite=Strict` session cookie (burned immediately on first use; `POST /api/auth/bootstrap` supports single-instance re-attach), behind strict `Content-Security-Policy` (`script-src 'self'`, zero `'unsafe-inline'`), DNS-rebinding `Host` allowlist, `Origin`/`Sec-Fetch-Site`, `X-Hive-CSRF`, accurate `4xx`/`5xx` status codes, and **server-side Privacy Mode**.
+- **Network Exposure & Firewall Hardening:** RPC (`47821`) and Bench (`47823`) default to `0.0.0.0` (overridable via `--bind` or `bind_address`) with pre-auth private-LAN source-IP filtering and per-IP/global concurrency limits; UDP discovery (`47820`) remains wildcard-bound unless disabled with `--no-broadcast`; the dashboard (`127.0.0.1:47822`) and Deskflow (`127.0.0.1:24800`) bind strictly to loopback. See [SECURITY.md](SECURITY.md) and `./scripts/setup_macos.sh --firewall-guidance` for Windows and macOS firewall rules.
+- **Single-Use Bootstrap Dashboard, Clipboard Privacy & Streamer Safety:** Loopback-only (`127.0.0.1:47822`) UI exchanges a single-use 30-second bootstrap nonce (`GET /?auth=<nonce>`) into an independent `HttpOnly; SameSite=Strict` session cookie behind strict CSP, DNS-rebinding `Host` allowlist, `Origin`/`Sec-Fetch-Site`, `X-Hive-CSRF`, and **server-side Privacy Mode**. Clipboard auto-sync includes an immediate **Pause/Resume** control, header/card visibility, automatic sensitive-content blocking (keys, tokens, JWTs, credentials, cards, probable passwords), and zero clipboard content logging.
 - **Atomic Owner-Only Persistence & Hardened Inbox:** Secrets (`config.json`, `runtime.json`) are written atomically via temp file + rename with owner-only creation permissions (`0600` POSIX attributes / Windows `AclFileAttributeView` NTFS ACLs). Incoming files use atomic `CREATE_NEW` writes in `FileInbox`, blocking path traversal, symlinks, trailing dots/spaces, and Windows reserved device names (`CON`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`).
-- **Strict IP Allowlist & Runtime-Only CLI Overrides:** Rejects public IPs, hostnames, and link-local addresses (`169.254.0.0/16`, `fe80::/10`), keeping loopback disabled for LAN peers/SSH/USBIP. CLI overrides (`--peer`, `--host`, `--token`, `--dashboard-port`, `--no-broadcast`) apply only to the current process without mutating `config.json`.
+- **Strict IP Allowlist & Runtime-Only CLI Overrides:** Rejects public IPs, hostnames, and link-local addresses (`169.254.0.0/16`, `fe80::/10`), keeping loopback disabled for LAN peers/SSH/USBIP. CLI overrides (`--peer`, `--host`, `--bind`, `--token`, `--dashboard-port`, `--no-broadcast`) apply only to the current process without mutating `config.json`.
 - **Pinned Supply Chain & Build Quality Gates:** Setup scripts pin SHA-256 digests, verify `usbip-win2` Authenticode publisher (`Cloudyne Systems`), verify macOS `Deskflow.app` `codesign --verify --deep --strict` + Team ID (`5QCJCX8C37`) **before** copying via `ditto`, and scope Windows Firewall rules strictly to Hive's ports + Java binaries on the **`Private`** profile by default. Builds enforce `-Xlint:all -Werror`, Maven Enforcer (Java 21+, Maven 3.9+), Checkstyle, SpotBugs, JaCoCo, reproducible builds, and SHA-pinned GitHub Actions with `shellcheck`, `PSScriptAnalyzer`, and `node --check`.
 
 See [SECURITY.md](SECURITY.md) for the complete threat model, trust boundaries, and the **"Why `HIVE_V4` instead of TLS 1.3 / mTLS?"** architecture decision record.
@@ -120,14 +124,14 @@ Open **Hive** from Spotlight or `/Applications/Hive.app` anytime (or let the Lau
 
 ## CLI Reference
 
-> CLI flags (`--peer`, `--host`, `--token`, `--dashboard-port`, `--no-broadcast`) are **runtime-only overrides** and never overwrite `~/.hive/config.json`. Only `hive pair` and dashboard `/api/config` persist settings.
+> CLI flags (`--peer`, `--host`, `--bind`, `--token`, `--dashboard-port`, `--no-broadcast`) are **runtime-only overrides** and never overwrite `~/.hive/config.json`. Only `hive pair` and dashboard `/api/config` persist settings.
 
 | Command | Platform | Purpose |
 | :--- | :--- | :--- |
 | `app [--config PATH]` | Windows / macOS | Single-instance desktop launcher (starts/attaches daemon via single-use bootstrap URL or kickstarts Mac LaunchAgent) |
-| `pair --role <host\|satellite>` | Both | Interactive pairing wizard with hidden `pair_token` input |
-| `host [--peer IP] [--dashboard-port P] [--no-browser] [--no-broadcast]` | Windows | Runs primary host daemon, `HIVE_V4` RPC/Bench servers, and loopback web dashboard (`127.0.0.1:47822`) |
-| `satellite [--host IP] [--no-broadcast]` | macOS | Runs satellite daemon, `caffeinate` awake guard, and SSRF-locked device handlers |
+| `pair --role <host\|satellite> [--migrate-token] [--rotate-token] [--token-stdin]` | Both | Interactive pairing wizard (strict 256-bit hex `pair_token`, hidden `Console` or explicit `HIVE_PAIR_TOKEN` / `--token-stdin`) |
+| `host [--peer IP] [--bind IP] [--dashboard-port P] [--no-browser] [--no-broadcast]` | Windows | Runs primary host daemon, `HIVE_V4` RPC/Bench servers, and loopback web dashboard (`127.0.0.1:47822`) |
+| `satellite [--host IP] [--bind IP] [--no-broadcast]` | macOS | Runs satellite daemon, `caffeinate` awake guard, and SSRF-locked device handlers |
 | `bench <target_ip> [--pings N] [--mb M]` | Both | Runs `HIVE_V4` MAC-authenticated LAN RTT, jitter, and TCP bulk throughput benchmark |
 | `--version` / `--help` | Both | Prints manifest-driven version (`hive 2.0.0`) or CLI usage |
 
@@ -149,7 +153,7 @@ hive/
 │   ├── protocol/                                  # HIVE_V4 HiveCrypto/KeyRing, fail-closed ReplayCache, TcpServerSupport, RpcServer, BenchServer, DiscoveryBeacon
 │   ├── drivers/                                   # Cached tool discovery, immutable UsbIpDevice record, SSH-only Deskflow INI generators
 │   ├── transfer/                                  # Shared FileTransferService (Base64 cap + FileInbox)
-│   ├── host/                                      # HiveHost + PeerState, MicUsbController, WorkspaceController, ClipboardSyncController, HostStatusService
+│   ├── host/                                      # HiveHost + PeerState, MicUsbController/MicState, WorkspaceController/WorkspaceTransitionState, ClipboardSyncController, HostStatusService
 │   ├── satellite/                                 # HiveSatellite + MacOsTelemetry, SatelliteMediaController
 │   ├── launcher/                                  # Atomic runtime.json, allowlisted single-quoted SSH boot, argv osascript, shell-free browser launch
 │   └── dashboard/                                 # BootstrapTokenStore (30s single-use) + hardened loopback DashboardServer
@@ -158,10 +162,10 @@ hive/
 │   └── web/                                       # Static frontend (index.html, styles.css, app.js — zero inline JS/XSS)
 ├── scripts/
 │   ├── setup_windows.ps1                          # Pinned SHA-256 + Authenticode setup, Private-profile port/program Firewall rules
-│   ├── setup_macos.sh                             # Pinned SHA-256 + pre-copy codesign Team ID verification via ditto
+│   ├── setup_macos.sh                             # Pinned SHA-256 + pre-copy codesign Team ID verification via ditto + macOS firewall guidance
 │   ├── install_windows_app.ps1                    # Desktop/Start Menu shortcuts + user-level Hive-Windows-Host logon task
 │   └── install_macos_app.sh                       # /Applications/Hive.app + XML-escaped Aqua LaunchAgent
-├── src/test/java/dev/hive/                        # 10 focused JUnit 5 unit & adversarial security test suites
+├── src/test/java/dev/hive/                        # 13 focused JUnit 5 unit, lifecycle & adversarial security test suites
 ├── .github/workflows/ci.yml                       # SHA-pinned cross-OS CI + shellcheck, PSScriptAnalyzer, node --check
 ├── SECURITY.md
 └── LICENSE
