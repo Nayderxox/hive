@@ -15,18 +15,21 @@ import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
  * Hardened loopback-only web dashboard for Hive.
- * Enforces session auth cookies/Bearer tokens, strict Host allowlist, Origin/Sec-Fetch-Site checks,
- * JSON Content-Type validation, per-boot CSRF token, strict CSP, and server-side privacy masking.
+ * Exchanges single-use 30s bootstrap nonces for independent {@code HttpOnly; SameSite=Strict} session cookies,
+ * enforces strict Host/Origin/Sec-Fetch-Site/CSRF/CSP/Content-Type checks, maps 4xx/5xx errors accurately,
+ * and serves deduplicated icons directly from {@code /assets/}.
  */
-public final class DashboardServer {
+public final class DashboardServer implements AutoCloseable {
     public static final int MAX_HTTP_BODY_BYTES = 24 * 1024 * 1024;
     public static final String SESSION_COOKIE_NAME = "hive_session";
     public static final String CSRF_HEADER_NAME = "X-Hive-CSRF";
@@ -34,10 +37,23 @@ public final class DashboardServer {
         "default-src 'none'; script-src 'self'; style-src 'self'; "
             + "connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
+    static {
+        configureHttpTimeoutsIfUnset();
+    }
+
+    private static final class PayloadTooLargeException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        PayloadTooLargeException(String message) {
+            super(message);
+        }
+    }
+
     private final HiveHost host;
+    private final BootstrapTokenStore bootstrapTokens;
+    private final String sessionToken = Security.randomHex(32);
+    private final String csrfToken = Security.randomHex(32);
     private volatile int port;
-    public final String sessionToken = Security.randomHex(32);
-    public final String csrfToken = Security.randomHex(32);
 
     private HttpServer server;
     private ExecutorService executor;
@@ -49,24 +65,40 @@ public final class DashboardServer {
     private final byte[] faviconIco;
 
     public DashboardServer(HiveHost host, int port) throws IOException {
-        this.host = host;
+        this(host, port, new BootstrapTokenStore());
+    }
+
+    public DashboardServer(HiveHost host, int port, BootstrapTokenStore bootstrapTokens) throws IOException {
+        this.host = Objects.requireNonNull(host, "host");
         this.port = port;
+        this.bootstrapTokens = Objects.requireNonNull(bootstrapTokens, "bootstrapTokens");
         this.indexHtmlTemplate = new String(loadResource("/web/index.html", true), StandardCharsets.UTF_8);
         this.stylesCss = loadResource("/web/styles.css", true);
         this.appJs = loadResource("/web/app.js", true);
-        this.iconPng = loadResource("/web/icon.png", false);
-        this.faviconIco = loadResource("/web/favicon.ico", false);
+        this.iconPng = loadResource("/assets/hive.png", false);
+        this.faviconIco = loadResource("/assets/hive.ico", false);
     }
 
     public int getPort() {
         return port;
     }
 
-    public String getAuthUrl() {
-        return "http://127.0.0.1:" + port + "/?auth=" + sessionToken;
+    public String getSessionToken() {
+        return sessionToken;
     }
 
-    public int start() throws IOException {
+    public String getCsrfToken() {
+        return csrfToken;
+    }
+
+    /** Mints a single-use 30-second bootstrap URL that exchanges into the HttpOnly session cookie. */
+    public String createBootstrapAuthUrl() {
+        String nonce = bootstrapTokens.issue();
+        return "http://127.0.0.1:" + port + "/?auth=" + nonce;
+    }
+
+    public synchronized int start() throws IOException {
+        configureHttpTimeoutsIfUnset();
         HttpServer http = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0);
         this.executor = Executors.newVirtualThreadPerTaskExecutor();
         http.setExecutor(executor);
@@ -77,14 +109,32 @@ public final class DashboardServer {
         return this.port;
     }
 
-    public void stop() {
+    public synchronized void stop() {
         if (server != null) {
             server.stop(0);
             server = null;
         }
         if (executor != null) {
-            executor.close();
+            executor.shutdownNow();
             executor = null;
+        }
+    }
+
+    @Override
+    public void close() {
+        stop();
+    }
+
+    private static void configureHttpTimeoutsIfUnset() {
+        setPropIfAbsent("sun.net.httpserver.maxReqTime", "15");
+        setPropIfAbsent("sun.net.httpserver.maxRspTime", "30");
+        setPropIfAbsent("sun.net.httpserver.drainAmount", "0");
+        setPropIfAbsent("sun.net.httpserver.nodelay", "true");
+    }
+
+    private static void setPropIfAbsent(String key, String value) {
+        if (System.getProperty(key) == null) {
+            System.setProperty(key, value);
         }
     }
 
@@ -98,10 +148,16 @@ public final class DashboardServer {
             } else {
                 sendJson(exchange, Map.of("error", "Method not allowed"), 405);
             }
+        } catch (PayloadTooLargeException e) {
+            sendJson(exchange, Map.of("error", e.getMessage()), 413);
+        } catch (IllegalArgumentException e) {
+            sendJson(exchange, Map.of("error", safeMessage(e, "Bad request")), 400);
+        } catch (IllegalStateException e) {
+            sendJson(exchange, Map.of("error", safeMessage(e, "Precondition failed")), 409);
         } catch (IOException e) {
             throw e;
         } catch (RuntimeException e) {
-            sendJson(exchange, Map.of("error", e.getMessage() != null ? e.getMessage() : "Bad request"), 400);
+            sendJson(exchange, Map.of("error", "Internal server error"), 500);
         } finally {
             exchange.close();
         }
@@ -117,13 +173,16 @@ public final class DashboardServer {
                 return;
             }
             String candidate = query.getOrDefault("auth", "");
-            if (!constantTimeEquals(sessionToken, candidate)) {
-                sendJson(exchange, Map.of("error", "Invalid session auth token"), 401);
+            if (!bootstrapTokens.consume(candidate)) {
+                sendJson(exchange, Map.of("error", "Invalid, expired, or already-used bootstrap token"), 401);
                 return;
             }
             Headers respHeaders = exchange.getResponseHeaders();
             addSecurityHeaders(respHeaders);
-            respHeaders.set("Set-Cookie", SESSION_COOKIE_NAME + "=" + sessionToken + "; HttpOnly; SameSite=Strict; Path=/");
+            respHeaders.set(
+                "Set-Cookie",
+                SESSION_COOKIE_NAME + "=" + sessionToken + "; HttpOnly; SameSite=Strict; Path=/"
+            );
             respHeaders.set("Location", "/");
             exchange.sendResponseHeaders(302, -1);
             return;
@@ -184,41 +243,67 @@ public final class DashboardServer {
         if (route == null) {
             route = "/";
         }
+        Map<String, Object> body = readJsonBody(exchange);
+        Map<String, Object> responsePayload;
+        boolean triggerShutdown = false;
         try {
-            Map<String, Object> body = readJsonBody(exchange);
             switch (route) {
-                case "/api/mic/connect" -> sendJson(exchange, host.connectMic(), 200);
-                case "/api/mic/reconnect" -> sendJson(exchange, host.reconnectMic(), 200);
-                case "/api/mic/disconnect" -> sendJson(exchange, host.disconnectMic(), 200);
-                case "/api/usb/attach" -> sendJson(exchange, host.attachUsbDevice(requireString(body, "busid")), 200);
-                case "/api/usb/detach" -> sendJson(exchange, host.detachUsbPort(requireInt(body, "port")), 200);
-                case "/api/mode" -> sendJson(exchange, host.setWorkspaceMode(requireString(body, "mode")), 200);
-                case "/api/screen/start" -> sendJson(exchange, host.startExtendedScreen(), 200);
-                case "/api/screen/stop" -> sendJson(exchange, host.stopExtendedScreen(), 200);
-                case "/api/kvm/start" -> sendJson(exchange, host.startKvm(), 200);
-                case "/api/kvm/stop" -> sendJson(exchange, host.stopKvm(), 200);
-                case "/api/clipboard/push" -> {
-                    Object txt = body.get("text");
-                    sendJson(exchange, host.pushClipboardToMac(txt != null ? String.valueOf(txt) : null), 200);
+                case "/api/auth/bootstrap" -> {
+                    String nonce = bootstrapTokens.issue();
+                    Map<String, Object> resp = new LinkedHashMap<>();
+                    resp.put("nonce", nonce);
+                    resp.put("auth_url", "http://127.0.0.1:" + port + "/?auth=" + nonce);
+                    resp.put("expires_in_s", bootstrapTokens.getTtlSeconds());
+                    responsePayload = resp;
                 }
-                case "/api/clipboard/pull" -> sendJson(exchange, host.pullClipboardFromMac(), 200);
-                case "/api/file/send" -> sendJson(
-                    exchange,
-                    host.sendFileToMac(requireString(body, "filename"), requireString(body, "content_b64")),
-                    200
+                case "/api/mic/connect" -> responsePayload = host.connectMic();
+                case "/api/mic/reconnect" -> responsePayload = host.reconnectMic();
+                case "/api/mic/disconnect" -> responsePayload = host.disconnectMic();
+                case "/api/usb/attach" -> responsePayload = host.attachUsbDevice(requireString(body, "busid"));
+                case "/api/usb/detach" -> responsePayload = host.detachUsbPort(requireInt(body, "port"));
+                case "/api/mode" -> responsePayload = host.setWorkspaceMode(requireString(body, "mode"));
+                case "/api/screen/start" -> responsePayload = host.startExtendedScreen();
+                case "/api/screen/stop" -> responsePayload = host.stopExtendedScreen();
+                case "/api/kvm/start" -> responsePayload = host.startKvm();
+                case "/api/kvm/stop" -> responsePayload = host.stopKvm();
+                case "/api/clipboard/push" -> responsePayload = host.pushClipboardToMac(optionalString(body, "text"));
+                case "/api/clipboard/pull" -> responsePayload = host.pullClipboardFromMac();
+                case "/api/file/send" -> responsePayload = host.sendFileToMac(
+                    requireString(body, "filename"),
+                    requireString(body, "content_b64")
                 );
-                case "/api/bench" -> sendJson(exchange, host.runBenchmark(), 200);
-                case "/api/peer/boot" -> sendJson(exchange, host.bootPairedPeer(), 200);
+                case "/api/bench" -> responsePayload = host.runBenchmark();
+                case "/api/peer/boot" -> responsePayload = host.bootPairedPeer();
                 case "/api/daemon/shutdown" -> {
-                    sendJson(exchange, Map.of("stopping", true), 200);
-                    host.triggerShutdown();
+                    responsePayload = Map.of("stopping", true);
+                    triggerShutdown = true;
                 }
-                case "/api/config" -> sendJson(exchange, host.updateConfig(body), 200);
-                default -> sendJson(exchange, Map.of("error", "Not found"), 404);
+                case "/api/config" -> responsePayload = host.updateConfig(body);
+                default -> {
+                    sendJson(exchange, Map.of("error", "Not found"), 404);
+                    return;
+                }
             }
-        } catch (IOException | RuntimeException exc) {
-            String msg = exc.getMessage() != null ? exc.getMessage() : exc.getClass().getSimpleName();
-            sendJson(exchange, Map.of("error", msg), 400);
+        } catch (IOException exc) {
+            sendJson(exchange, Map.of("error", safeMessage(exc, "Peer communication failed")), 502);
+            return;
+        } catch (PayloadTooLargeException exc) {
+            sendJson(exchange, Map.of("error", safeMessage(exc, "Payload too large")), 413);
+            return;
+        } catch (IllegalArgumentException exc) {
+            sendJson(exchange, Map.of("error", safeMessage(exc, "Invalid request")), 400);
+            return;
+        } catch (IllegalStateException exc) {
+            sendJson(exchange, Map.of("error", safeMessage(exc, "Operation conflict")), 409);
+            return;
+        } catch (RuntimeException exc) {
+            sendJson(exchange, Map.of("error", "Internal server error"), 500);
+            return;
+        }
+
+        sendJson(exchange, responsePayload, 200);
+        if (triggerShutdown) {
+            host.triggerShutdown();
         }
     }
 
@@ -260,7 +345,7 @@ public final class DashboardServer {
         if (requireSession && !isSessionAuthenticated(req)) {
             sendJson(
                 exchange,
-                Map.of("error", "Authentication required — open the tokenized URL printed in your Hive terminal."),
+                Map.of("error", "Authentication required — launch Hive or open a valid single-use bootstrap URL."),
                 401
             );
             return false;
@@ -322,9 +407,17 @@ public final class DashboardServer {
     private static Map<String, Object> readJsonBody(HttpExchange exchange) throws IOException {
         String lenHdr = exchange.getRequestHeaders().getFirst("Content-Length");
         if (lenHdr != null && !lenHdr.isBlank()) {
-            long declared = Long.parseLong(lenHdr.trim());
-            if (declared < 0L || declared > MAX_HTTP_BODY_BYTES) {
-                throw new IllegalArgumentException("Request body too large (max " + MAX_HTTP_BODY_BYTES + " bytes)");
+            long declared;
+            try {
+                declared = Long.parseLong(lenHdr.trim());
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("Invalid Content-Length header", e);
+            }
+            if (declared < 0L) {
+                throw new IllegalArgumentException("Negative Content-Length header");
+            }
+            if (declared > MAX_HTTP_BODY_BYTES) {
+                throw new PayloadTooLargeException("Request body too large (max " + MAX_HTTP_BODY_BYTES + " bytes)");
             }
             if (declared == 0L) {
                 return Map.of();
@@ -338,7 +431,7 @@ public final class DashboardServer {
             while ((n = in.read(buf)) >= 0) {
                 total += n;
                 if (total > MAX_HTTP_BODY_BYTES) {
-                    throw new IllegalArgumentException("Request body too large (max " + MAX_HTTP_BODY_BYTES + " bytes)");
+                    throw new PayloadTooLargeException("Request body too large (max " + MAX_HTTP_BODY_BYTES + " bytes)");
                 }
                 out.write(buf, 0, n);
             }
@@ -354,7 +447,22 @@ public final class DashboardServer {
         if (!body.containsKey(key) || body.get(key) == null) {
             throw new IllegalArgumentException("Missing required field: " + key);
         }
-        return String.valueOf(body.get(key));
+        Object val = body.get(key);
+        if (!(val instanceof String s)) {
+            throw new IllegalArgumentException("Field '" + key + "' must be a JSON string");
+        }
+        return s;
+    }
+
+    private static String optionalString(Map<String, Object> body, String key) {
+        if (!body.containsKey(key) || body.get(key) == null) {
+            return null;
+        }
+        Object val = body.get(key);
+        if (!(val instanceof String s)) {
+            throw new IllegalArgumentException("Field '" + key + "' must be a JSON string");
+        }
+        return s;
     }
 
     private static int requireInt(Map<String, Object> body, String key) {
@@ -362,6 +470,11 @@ public final class DashboardServer {
             throw new IllegalArgumentException("Missing required field: " + key);
         }
         return Json.asInt(body.get(key), 0);
+    }
+
+    private static String safeMessage(Throwable t, String fallback) {
+        String msg = t.getMessage();
+        return (msg != null && !msg.isBlank()) ? Security.sanitizeLogMessage(msg) : fallback;
     }
 
     private static void addSecurityHeaders(Headers headers) {
@@ -378,6 +491,9 @@ public final class DashboardServer {
         Headers headers = exchange.getResponseHeaders();
         addSecurityHeaders(headers);
         headers.set("Content-Type", contentType);
+        if (status >= 400) {
+            headers.set("Connection", "close");
+        }
         exchange.sendResponseHeaders(status, content.length);
         try (OutputStream os = exchange.getResponseBody()) {
             os.write(content);

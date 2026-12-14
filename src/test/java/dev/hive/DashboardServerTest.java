@@ -1,0 +1,335 @@
+package dev.hive;
+
+import dev.hive.config.HiveConfig;
+import dev.hive.config.NodeRole;
+import dev.hive.dashboard.BootstrapTokenStore;
+import dev.hive.dashboard.DashboardServer;
+import dev.hive.host.HiveHost;
+import dev.hive.host.HostTestFactory;
+import dev.hive.transfer.FileTransferService;
+import dev.hive.util.Json;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.Socket;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/** Adversarial & functional HTTP tests for {@link DashboardServer} and {@link BootstrapTokenStore}. */
+class DashboardServerTest {
+    private static final String TEST_TOKEN = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    @Test
+    void enforcesSingleUseBootstrapNoncesExpiryAuthBootstrapAndSecurityHeaders(@TempDir Path tmp) throws Exception {
+        AtomicLong clock = new AtomicLong(1_000_000_000L);
+        BootstrapTokenStore store = new BootstrapTokenStore(30_000L, 16, clock::get);
+
+        HiveConfig cfg = new HiveConfig();
+        cfg.setRole(NodeRole.HOST);
+        cfg.setNodeName("WinHost");
+        cfg.setPairToken(TEST_TOKEN);
+        cfg.setPeerIp("10.0.0.22");
+        cfg.setMacSshUser("demo_user");
+
+        HiveHost host = HostTestFactory.create(
+            cfg,
+            tmp.resolve("host.json"),
+            () -> "",
+            s -> { },
+            (method, params, timeout) -> {
+                if ("clipboard_get".equals(method)) {
+                    throw new IOException("Peer connection refused");
+                }
+                return Map.of("ok", true);
+            },
+            new FileTransferService(tmp.resolve("inbox")),
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            false,
+            10L,
+            10L
+        );
+
+        try (DashboardServer dash = new DashboardServer(host, 0, store)) {
+            int port = dash.start();
+            String authCookie = DashboardServer.SESSION_COOKIE_NAME + "=" + dash.getSessionToken();
+            HttpClient http = HttpClient.newBuilder()
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .connectTimeout(Duration.ofSeconds(5))
+                .build();
+
+            // 1. Unauthenticated GET / -> 401
+            HttpResponse<String> unauth = http.send(
+                HttpRequest.newBuilder().uri(URI.create("http://127.0.0.1:" + port + "/")).GET().build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(401, unauth.statusCode());
+
+            // 2. Passing raw sessionToken in ?auth= MUST fail (401) — only single-use bootstrap nonces allowed
+            HttpResponse<String> rawTokLogin = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/?auth=" + dash.getSessionToken()))
+                    .GET()
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(401, rawTokLogin.statusCode());
+
+            // 3. Valid single-use bootstrap nonce works ONCE -> 302 + HttpOnly; SameSite=Strict cookie
+            String bootUrl = dash.createBootstrapAuthUrl();
+            HttpResponse<String> firstUse = http.send(
+                HttpRequest.newBuilder().uri(URI.create(bootUrl)).GET().build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(302, firstUse.statusCode());
+            String setCookie = firstUse.headers().firstValue("Set-Cookie").orElse("");
+            assertTrue(setCookie.contains("HttpOnly"));
+            assertTrue(setCookie.contains("SameSite=Strict"));
+            assertTrue(setCookie.contains(DashboardServer.SESSION_COOKIE_NAME + "=" + dash.getSessionToken()));
+
+            // 4. Second use of the SAME bootstrap nonce is burned -> 401
+            HttpResponse<String> replayUse = http.send(
+                HttpRequest.newBuilder().uri(URI.create(bootUrl)).GET().build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(401, replayUse.statusCode());
+
+            // 5. Expired bootstrap nonce (>30s monotonic clock) -> 401
+            String expiringUrl = dash.createBootstrapAuthUrl();
+            clock.addAndGet(31_000_000_000L);
+            HttpResponse<String> expiredUse = http.send(
+                HttpRequest.newBuilder().uri(URI.create(expiringUrl)).GET().build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(401, expiredUse.statusCode());
+
+            // 6. POST /api/auth/bootstrap mints a fresh working single-use URL via Bearer + CSRF
+            HttpResponse<String> mintResp = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/auth/bootstrap"))
+                    .header("Content-Type", "application/json")
+                    .header("Authorization", "Bearer " + dash.getSessionToken())
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .POST(HttpRequest.BodyPublishers.ofString("{}"))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, mintResp.statusCode());
+            String mintedUrl = Json.asString(Json.parseObject(mintResp.body()).get("auth_url"), "");
+            HttpResponse<String> mintedLogin = http.send(
+                HttpRequest.newBuilder().uri(URI.create(mintedUrl)).GET().build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(302, mintedLogin.statusCode());
+
+            // 7. Strict CSP without unsafe-inline
+            HttpResponse<String> idx = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/"))
+                    .header("Cookie", authCookie)
+                    .GET()
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, idx.statusCode());
+            String csp = idx.headers().firstValue("Content-Security-Policy").orElse("");
+            assertTrue(csp.contains("script-src 'self'"));
+            assertFalse(csp.contains("unsafe-inline"));
+
+            // 8. Missing CSRF -> 403
+            HttpResponse<String> noCsrf = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/status"))
+                    .header("Cookie", authCookie)
+                    .GET()
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(403, noCsrf.statusCode());
+
+            // 9. DNS rebinding (Host header) -> 403
+            try (Socket raw = new Socket("127.0.0.1", port)) {
+                OutputStream out = raw.getOutputStream();
+                String req = "GET / HTTP/1.1\r\n"
+                    + "Host: attacker.example:47822\r\n"
+                    + "Cookie: " + authCookie + "\r\n"
+                    + "Connection: close\r\n\r\n";
+                out.write(req.getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                String resp = readUpTo(raw.getInputStream(), 4096);
+                assertTrue(resp.startsWith("HTTP/1.1 403"), "Expected 403 for bad Host, got: " + resp);
+            }
+
+            // 10. Cross-origin Origin and Sec-Fetch-Site -> 403
+            HttpResponse<String> xorigin = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/mode"))
+                    .header("Content-Type", "application/json")
+                    .header("Origin", "https://evil.example")
+                    .header("Cookie", authCookie)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"mode\":\"standalone\"}"))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(403, xorigin.statusCode());
+
+            HttpResponse<String> xsite = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/status"))
+                    .header("Sec-Fetch-Site", "cross-site")
+                    .header("Cookie", authCookie)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .GET()
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(403, xsite.statusCode());
+
+            // 11. Non-JSON Content-Type -> 415
+            HttpResponse<String> badCt = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/mode"))
+                    .header("Content-Type", "text/plain")
+                    .header("Cookie", authCookie)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .POST(HttpRequest.BodyPublishers.ofString("mode=standalone"))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(415, badCt.statusCode());
+
+            // 12. Oversized Content-Length -> 413 Payload Too Large
+            try (Socket raw = new Socket("127.0.0.1", port)) {
+                OutputStream out = raw.getOutputStream();
+                String req = "POST /api/config HTTP/1.1\r\n"
+                    + "Host: 127.0.0.1:" + port + "\r\n"
+                    + "Content-Type: application/json\r\n"
+                    + "Cookie: " + authCookie + "\r\n"
+                    + "X-Hive-CSRF: " + dash.getCsrfToken() + "\r\n"
+                    + "Content-Length: " + (DashboardServer.MAX_HTTP_BODY_BYTES + 1) + "\r\n"
+                    + "Connection: close\r\n\r\n";
+                out.write(req.getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                String resp = readUpTo(raw.getInputStream(), 4096);
+                assertTrue(resp.startsWith("HTTP/1.1 413"), "Expected 413 for oversized body, got: " + resp);
+            }
+
+            // 13. Strict string field checks (rejects non-strings instead of String.valueOf coercion) -> 400
+            HttpResponse<String> nonStrMode = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/mode"))
+                    .header("Content-Type", "application/json")
+                    .header("Cookie", authCookie)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"mode\":123}"))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(400, nonStrMode.statusCode());
+
+            HttpResponse<String> nonStrClip = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/clipboard/push"))
+                    .header("Content-Type", "application/json")
+                    .header("Cookie", authCookie)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"text\":{\"nested\":true}}"))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(400, nonStrClip.statusCode());
+
+            // 14. Upstream IOException from peer RPC -> 502 Bad Gateway
+            HttpResponse<String> peerErr = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/clipboard/pull"))
+                    .header("Content-Type", "application/json")
+                    .header("Cookie", authCookie)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .POST(HttpRequest.BodyPublishers.ofString("{}"))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(502, peerErr.statusCode());
+
+            // 15. Server-side Privacy Mode default vs ?reveal=1 (raw pair_token never returned)
+            HttpResponse<String> privResp = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/status"))
+                    .header("Cookie", authCookie)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .GET()
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, privResp.statusCode());
+            assertFalse(privResp.body().contains(TEST_TOKEN));
+            assertFalse(privResp.body().contains("demo_user"));
+            Map<String, Object> privJson = Json.parseObject(privResp.body());
+            assertEquals("[hidden]", Json.asMap(privJson.get("host")).get("ip"));
+            assertEquals("[hidden]", Json.asMap(privJson.get("peer")).get("ip"));
+
+            HttpResponse<String> revResp = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/status?reveal=1"))
+                    .header("Cookie", authCookie)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .GET()
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, revResp.statusCode());
+            assertFalse(revResp.body().contains(TEST_TOKEN));
+            assertEquals("demo_user", Json.asMap(Json.parseObject(revResp.body()).get("config")).get("mac_ssh_user"));
+
+            // 16. Deduplicated icons served directly from /assets/
+            HttpResponse<byte[]> pngResp = http.send(
+                HttpRequest.newBuilder().uri(URI.create("http://127.0.0.1:" + port + "/icon.png")).GET().build(),
+                HttpResponse.BodyHandlers.ofByteArray()
+            );
+            assertEquals(200, pngResp.statusCode());
+            try (InputStream expectedPng = DashboardServer.class.getResourceAsStream("/assets/hive.png")) {
+                assertArrayEquals(expectedPng.readAllBytes(), pngResp.body());
+            }
+
+            HttpResponse<byte[]> icoResp = http.send(
+                HttpRequest.newBuilder().uri(URI.create("http://127.0.0.1:" + port + "/favicon.ico")).GET().build(),
+                HttpResponse.BodyHandlers.ofByteArray()
+            );
+            assertEquals(200, icoResp.statusCode());
+            try (InputStream expectedIco = DashboardServer.class.getResourceAsStream("/assets/hive.ico")) {
+                assertArrayEquals(expectedIco.readAllBytes(), icoResp.body());
+            }
+        }
+    }
+
+    private static String readUpTo(InputStream in, int maxBytes) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[1024];
+        int n;
+        while (out.size() < maxBytes && (n = in.read(buf)) >= 0) {
+            out.write(buf, 0, n);
+        }
+        return out.toString(StandardCharsets.UTF_8);
+    }
+}

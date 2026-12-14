@@ -1,13 +1,18 @@
 package dev.hive.util;
 
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Strict RFC 8259 JSON parser and serializer with bounded nesting depth. */
+/**
+ * Strict RFC 8259 JSON parser and serializer with bounded nesting depth,
+ * ASCII-only numeric lexing, strict typed extractors, and serialization cycle detection.
+ */
 public final class Json {
-    private static final int MAX_DEPTH = 64;
+    public static final int MAX_DEPTH = 64;
+    private static final char[] HEX = "0123456789abcdef".toCharArray();
 
     private Json() {}
 
@@ -35,13 +40,15 @@ public final class Json {
 
     public static String stringify(Object value) {
         StringBuilder sb = new StringBuilder();
-        writeValue(sb, value, false, 0);
+        IdentityHashMap<Object, Boolean> visiting = new IdentityHashMap<>();
+        writeValue(sb, value, false, 0, 0, visiting);
         return sb.toString();
     }
 
     public static String stringifyPretty(Object value) {
         StringBuilder sb = new StringBuilder();
-        writeValue(sb, value, true, 0);
+        IdentityHashMap<Object, Boolean> visiting = new IdentityHashMap<>();
+        writeValue(sb, value, true, 0, 0, visiting);
         return sb.toString();
     }
 
@@ -49,7 +56,10 @@ public final class Json {
         if (value == null) {
             return defaultValue;
         }
-        return String.valueOf(value);
+        if (value instanceof String s) {
+            return s;
+        }
+        throw new IllegalArgumentException("Expected JSON string, got: " + value.getClass().getSimpleName());
     }
 
     public static boolean asBoolean(Object value, boolean defaultValue) {
@@ -59,53 +69,48 @@ public final class Json {
         if (value instanceof Boolean b) {
             return b;
         }
-        if (value instanceof Number n) {
-            return n.doubleValue() != 0.0;
-        }
-        if (value instanceof String s) {
-            if (s.isEmpty() || "false".equalsIgnoreCase(s) || "0".equals(s)) {
-                return false;
-            }
-            if ("true".equalsIgnoreCase(s) || "1".equals(s)) {
-                return true;
-            }
-            return true;
-        }
-        return true;
+        throw new IllegalArgumentException("Expected JSON boolean, got: " + value.getClass().getSimpleName());
     }
 
     public static int asInt(Object value, int defaultValue) {
         if (value == null) {
             return defaultValue;
         }
-        if (value instanceof Number n) {
-            return n.intValue();
+        if (value instanceof Integer i) {
+            return i;
         }
-        if (value instanceof String s) {
-            try {
-                return Integer.parseInt(s.trim());
-            } catch (NumberFormatException e) {
-                throw new IllegalArgumentException("Invalid integer value: " + s, e);
+        if (value instanceof Short s) {
+            return s.intValue();
+        }
+        if (value instanceof Byte b) {
+            return b.intValue();
+        }
+        if (value instanceof Long l) {
+            if (l < Integer.MIN_VALUE || l > Integer.MAX_VALUE) {
+                throw new IllegalArgumentException("Integer overflow: " + l);
             }
+            return l.intValue();
         }
-        throw new IllegalArgumentException("Expected integer, got: " + value.getClass().getSimpleName());
+        throw new IllegalArgumentException("Expected exact JSON integer, got: " + value.getClass().getSimpleName());
     }
 
     public static long asLong(Object value, long defaultValue) {
         if (value == null) {
             return defaultValue;
         }
-        if (value instanceof Number n) {
-            return n.longValue();
+        if (value instanceof Long l) {
+            return l;
         }
-        if (value instanceof String s) {
-            try {
-                return Long.parseLong(s.trim());
-            } catch (NumberFormatException e) {
-                throw new IllegalArgumentException("Invalid long value: " + s, e);
-            }
+        if (value instanceof Integer i) {
+            return i.longValue();
         }
-        throw new IllegalArgumentException("Expected long, got: " + value.getClass().getSimpleName());
+        if (value instanceof Short s) {
+            return s.longValue();
+        }
+        if (value instanceof Byte b) {
+            return b.longValue();
+        }
+        throw new IllegalArgumentException("Expected exact JSON long, got: " + value.getClass().getSimpleName());
     }
 
     public static double asDouble(Object value, double defaultValue) {
@@ -113,16 +118,13 @@ public final class Json {
             return defaultValue;
         }
         if (value instanceof Number n) {
-            return n.doubleValue();
-        }
-        if (value instanceof String s) {
-            try {
-                return Double.parseDouble(s.trim());
-            } catch (NumberFormatException e) {
-                throw new IllegalArgumentException("Invalid number value: " + s, e);
+            double d = n.doubleValue();
+            if (!Double.isFinite(d)) {
+                throw new IllegalArgumentException("Non-finite number not allowed");
             }
+            return d;
         }
-        throw new IllegalArgumentException("Expected number, got: " + value.getClass().getSimpleName());
+        throw new IllegalArgumentException("Expected JSON number, got: " + value.getClass().getSimpleName());
     }
 
     @SuppressWarnings("unchecked")
@@ -145,14 +147,25 @@ public final class Json {
         }
         List<String> out = new ArrayList<>(list.size());
         for (Object item : list) {
-            if (item != null) {
-                out.add(String.valueOf(item));
+            if (!(item instanceof String s)) {
+                throw new IllegalArgumentException("Expected string element in JSON array");
             }
+            out.add(s);
         }
         return out;
     }
 
-    private static void writeValue(StringBuilder sb, Object value, boolean pretty, int indent) {
+    private static void writeValue(
+        StringBuilder sb,
+        Object value,
+        boolean pretty,
+        int indent,
+        int depth,
+        IdentityHashMap<Object, Boolean> visiting
+    ) {
+        if (depth > MAX_DEPTH) {
+            throw new IllegalArgumentException("JSON serialization exceeds max depth (" + MAX_DEPTH + ")");
+        }
         if (value == null) {
             sb.append("null");
             return;
@@ -184,17 +197,41 @@ public final class Json {
             return;
         }
         if (value instanceof Map<?, ?> map) {
-            writeObject(sb, map, pretty, indent);
+            if (visiting.put(map, Boolean.TRUE) != null) {
+                throw new IllegalArgumentException("Cyclic reference detected during JSON serialization");
+            }
+            try {
+                writeObject(sb, map, pretty, indent, depth + 1, visiting);
+            } finally {
+                visiting.remove(map);
+            }
             return;
         }
         if (value instanceof List<?> list) {
-            writeArray(sb, list, pretty, indent);
+            if (visiting.put(list, Boolean.TRUE) != null) {
+                throw new IllegalArgumentException("Cyclic reference detected during JSON serialization");
+            }
+            try {
+                writeArray(sb, list, pretty, indent, depth + 1, visiting);
+            } finally {
+                visiting.remove(list);
+            }
             return;
         }
         writeString(sb, String.valueOf(value));
     }
 
-    private static void writeObject(StringBuilder sb, Map<?, ?> map, boolean pretty, int indent) {
+    private static void writeObject(
+        StringBuilder sb,
+        Map<?, ?> map,
+        boolean pretty,
+        int indent,
+        int depth,
+        IdentityHashMap<Object, Boolean> visiting
+    ) {
+        if (depth > MAX_DEPTH) {
+            throw new IllegalArgumentException("JSON serialization exceeds max depth (" + MAX_DEPTH + ")");
+        }
         sb.append('{');
         if (!map.isEmpty()) {
             boolean first = true;
@@ -209,7 +246,7 @@ public final class Json {
                 }
                 writeString(sb, String.valueOf(entry.getKey()));
                 sb.append(pretty ? ": " : ":");
-                writeValue(sb, entry.getValue(), pretty, indent + 2);
+                writeValue(sb, entry.getValue(), pretty, indent + 2, depth, visiting);
             }
             if (pretty) {
                 sb.append('\n');
@@ -219,7 +256,17 @@ public final class Json {
         sb.append('}');
     }
 
-    private static void writeArray(StringBuilder sb, List<?> list, boolean pretty, int indent) {
+    private static void writeArray(
+        StringBuilder sb,
+        List<?> list,
+        boolean pretty,
+        int indent,
+        int depth,
+        IdentityHashMap<Object, Boolean> visiting
+    ) {
+        if (depth > MAX_DEPTH) {
+            throw new IllegalArgumentException("JSON serialization exceeds max depth (" + MAX_DEPTH + ")");
+        }
         sb.append('[');
         if (!list.isEmpty()) {
             boolean first = true;
@@ -232,7 +279,7 @@ public final class Json {
                     sb.append('\n');
                     appendIndent(sb, indent + 2);
                 }
-                writeValue(sb, item, pretty, indent + 2);
+                writeValue(sb, item, pretty, indent + 2, depth, visiting);
             }
             if (pretty) {
                 sb.append('\n');
@@ -262,7 +309,9 @@ public final class Json {
                 case '\t' -> sb.append("\\t");
                 default -> {
                     if (ch < 0x20) {
-                        sb.append(String.format("\\u%04x", (int) ch));
+                        sb.append("\\u00");
+                        sb.append(HEX[(ch >>> 4) & 0xF]);
+                        sb.append(HEX[ch & 0xF]);
                     } else {
                         sb.append(ch);
                     }
@@ -270,6 +319,23 @@ public final class Json {
             }
         }
         sb.append('"');
+    }
+
+    private static boolean isAsciiDigit(char ch) {
+        return ch >= '0' && ch <= '9';
+    }
+
+    private static int asciiHexValue(char ch) {
+        if (ch >= '0' && ch <= '9') {
+            return ch - '0';
+        }
+        if (ch >= 'a' && ch <= 'f') {
+            return 10 + (ch - 'a');
+        }
+        if (ch >= 'A' && ch <= 'F') {
+            return 10 + (ch - 'A');
+        }
+        return -1;
     }
 
     private static final class Parser {
@@ -312,7 +378,7 @@ public final class Json {
                 case 'f' -> parseLiteral("false", Boolean.FALSE);
                 case 'n' -> parseLiteral("null", null);
                 default -> {
-                    if (c == '-' || (c >= '0' && c <= '9')) {
+                    if (c == '-' || isAsciiDigit(c)) {
                         yield parseNumber();
                     }
                     throw new IllegalArgumentException("Unexpected token '" + c + "' at index " + pos);
@@ -412,13 +478,16 @@ public final class Json {
                             if (pos + 4 > src.length()) {
                                 throw new IllegalArgumentException("Invalid \\u escape at index " + pos);
                             }
-                            String hex = src.substring(pos, pos + 4);
-                            pos += 4;
-                            try {
-                                sb.append((char) Integer.parseInt(hex, 16));
-                            } catch (NumberFormatException e) {
-                                throw new IllegalArgumentException("Invalid hex in \\u escape: " + hex, e);
+                            int codePoint = 0;
+                            for (int i = 0; i < 4; i++) {
+                                int hv = asciiHexValue(src.charAt(pos + i));
+                                if (hv < 0) {
+                                    throw new IllegalArgumentException("Invalid hex in \\u escape at index " + pos);
+                                }
+                                codePoint = (codePoint << 4) | hv;
                             }
+                            pos += 4;
+                            sb.append((char) codePoint);
                         }
                         default -> throw new IllegalArgumentException("Invalid JSON escape '\\" + esc + "'");
                     }
@@ -447,11 +516,11 @@ public final class Json {
             }
             if (src.charAt(pos) == '0') {
                 pos++;
-                if (!isAtEnd() && Character.isDigit(src.charAt(pos))) {
+                if (!isAtEnd() && isAsciiDigit(src.charAt(pos))) {
                     throw new IllegalArgumentException("Leading zeros disallowed in JSON number");
                 }
             } else if (src.charAt(pos) >= '1' && src.charAt(pos) <= '9') {
-                while (!isAtEnd() && Character.isDigit(src.charAt(pos))) {
+                while (!isAtEnd() && isAsciiDigit(src.charAt(pos))) {
                     pos++;
                 }
             } else {
@@ -462,10 +531,10 @@ public final class Json {
             if (!isAtEnd() && src.charAt(pos) == '.') {
                 isFloat = true;
                 pos++;
-                if (isAtEnd() || !Character.isDigit(src.charAt(pos))) {
+                if (isAtEnd() || !isAsciiDigit(src.charAt(pos))) {
                     throw new IllegalArgumentException("Expected digit after '.' in JSON number");
                 }
-                while (!isAtEnd() && Character.isDigit(src.charAt(pos))) {
+                while (!isAtEnd() && isAsciiDigit(src.charAt(pos))) {
                     pos++;
                 }
             }
@@ -475,10 +544,10 @@ public final class Json {
                 if (!isAtEnd() && (src.charAt(pos) == '+' || src.charAt(pos) == '-')) {
                     pos++;
                 }
-                if (isAtEnd() || !Character.isDigit(src.charAt(pos))) {
+                if (isAtEnd() || !isAsciiDigit(src.charAt(pos))) {
                     throw new IllegalArgumentException("Expected exponent digits in JSON number");
                 }
-                while (!isAtEnd() && Character.isDigit(src.charAt(pos))) {
+                while (!isAtEnd() && isAsciiDigit(src.charAt(pos))) {
                     pos++;
                 }
             }
@@ -494,7 +563,11 @@ public final class Json {
                 return Long.parseLong(token);
             } catch (NumberFormatException e) {
                 if (!isFloat) {
-                    return Double.parseDouble(token);
+                    double d = Double.parseDouble(token);
+                    if (!Double.isFinite(d)) {
+                        throw new IllegalArgumentException("Non-finite JSON number: " + token, e);
+                    }
+                    return d;
                 }
                 throw new IllegalArgumentException("Invalid JSON number: " + token, e);
             }

@@ -1,14 +1,12 @@
 package dev.hive.drivers;
 
+import dev.hive.config.ScreenEdge;
 import dev.hive.security.Security;
-import java.io.ByteArrayOutputStream;
+import dev.hive.util.ProcessUtil;
 import java.io.File;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
 import java.net.URISyntaxException;
 import java.net.URL;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.CodeSource;
@@ -18,13 +16,21 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
-/** Tool discovery, parsers, and sanitized config generators for underlying open-source drivers. */
+/**
+ * Cached tool discovery, USB/IP parsers, and SSH-only loopback Deskflow INI generators
+ * for underlying open-source drivers.
+ */
 public final class Drivers {
+    private static final long TOOL_CACHE_TTL_NANOS = 15_000_000_000L;
+    private static final int DESKFLOW_WALK_MAX_DEPTH = 4;
+
     private static final Pattern ENV_VAR_RE = Pattern.compile("%([A-Za-z0-9_]+)%");
     private static final Pattern BUSID_LINE_RE = Pattern.compile("^\\s*([0-9]+-[0-9]+(?:\\.[0-9]+)*)\\s*:\\s*(.+)$");
     private static final Pattern CONT_LINE_RE = Pattern.compile("^\\s+:\\s*(.+)$");
@@ -33,9 +39,26 @@ public final class Drivers {
     private static final Pattern PORT_BUSID_RE = Pattern.compile("->\\s*usbip://[^/]+/([0-9]+-[0-9]+(?:\\.[0-9]+)*)");
     private static final Pattern ALT_BUSID_RE = Pattern.compile("busid\\s+([0-9]+-[0-9]+(?:\\.[0-9]+)*)", Pattern.CASE_INSENSITIVE);
 
-    public record CommandResult(int exitCode, String stdout, String stderr) {}
+    private record CachedTool(Optional<String> path, long expiresAtNanos) {}
+
+    private static final ConcurrentHashMap<String, CachedTool> TOOL_CACHE = new ConcurrentHashMap<>();
 
     private Drivers() {}
+
+    public static void clearToolCache() {
+        TOOL_CACHE.clear();
+    }
+
+    private static String cachedLookup(String key, Supplier<String> probe) {
+        long now = System.nanoTime();
+        CachedTool existing = TOOL_CACHE.get(key);
+        if (existing != null && (existing.expiresAtNanos() - now) > 0L) {
+            return existing.path().orElse(null);
+        }
+        String found = probe.get();
+        TOOL_CACHE.put(key, new CachedTool(Optional.ofNullable(found), now + TOOL_CACHE_TTL_NANOS));
+        return found;
+    }
 
     public static Path resolveRepoRoot() {
         try {
@@ -43,25 +66,34 @@ public final class Drivers {
             if (cs != null && cs.getLocation() != null) {
                 URL url = cs.getLocation();
                 Path loc = Path.of(url.toURI()).toAbsolutePath();
-                if (Files.isRegularFile(loc) && loc.getFileName().toString().endsWith(".jar")) {
+                Path fileName = loc.getFileName();
+                if (Files.isRegularFile(loc) && fileName != null && fileName.toString().endsWith(".jar")) {
                     Path parent = loc.getParent();
-                    if (parent != null && "target".equals(parent.getFileName().toString()) && parent.getParent() != null) {
-                        return parent.getParent();
-                    }
                     if (parent != null) {
+                        Path parentName = parent.getFileName();
+                        Path grandParent = parent.getParent();
+                        if (parentName != null && "target".equals(parentName.toString()) && grandParent != null) {
+                            return grandParent;
+                        }
                         return parent;
                     }
                 } else if (Files.isDirectory(loc)) {
                     Path p = loc;
-                    if (p.getFileName() != null && ("classes".equals(p.getFileName().toString()) || "test-classes".equals(p.getFileName().toString()))) {
+                    Path pName = p.getFileName();
+                    if (pName != null && ("classes".equals(pName.toString()) || "test-classes".equals(pName.toString()))) {
                         p = p.getParent();
                     }
-                    if (p != null && p.getFileName() != null && "target".equals(p.getFileName().toString()) && p.getParent() != null) {
-                        return p.getParent();
+                    if (p != null) {
+                        Path dirName = p.getFileName();
+                        Path grandParent = p.getParent();
+                        if (dirName != null && "target".equals(dirName.toString()) && grandParent != null) {
+                            return grandParent;
+                        }
                     }
                 }
             }
         } catch (URISyntaxException | IllegalArgumentException ignored) {
+            // Fall back to user.dir
         }
         return Path.of(System.getProperty("user.dir", ".")).toAbsolutePath();
     }
@@ -130,76 +162,85 @@ public final class Drivers {
     }
 
     public static String findUsbipExe() {
-        return findExecutable(
+        return cachedLookup("usbip", () -> findExecutable(
             List.of("usbip", "usbip.exe"),
             List.of(
                 "C:\\Program Files\\USBip\\usbip.exe",
                 "C:\\Program Files\\usbip-win2\\usbip.exe",
                 "C:\\Program Files (x86)\\USBip\\usbip.exe"
             )
-        );
+        ));
     }
 
     public static String findMicbridgeExe() {
-        if (Security.isMac()) {
+        return cachedLookup("micbridge", () -> {
+            if (Security.isMac()) {
+                return findExecutable(
+                    List.of("micbridge"),
+                    List.of(
+                        "/Applications/MicBridge.app/Contents/MacOS/micbridge",
+                        "~/Applications/MicBridge.app/Contents/MacOS/micbridge",
+                        "/usr/local/bin/micbridge",
+                        "/opt/homebrew/bin/micbridge"
+                    )
+                );
+            }
             return findExecutable(
-                List.of("micbridge"),
+                List.of("micbridge", "micbridge.exe"),
                 List.of(
-                    "/Applications/MicBridge.app/Contents/MacOS/micbridge",
-                    "~/Applications/MicBridge.app/Contents/MacOS/micbridge",
-                    "/usr/local/bin/micbridge",
-                    "/opt/homebrew/bin/micbridge"
+                    "%LOCALAPPDATA%\\Programs\\micbridge\\micbridge.exe",
+                    "%LOCALAPPDATA%\\micbridge\\micbridge.exe",
+                    "C:\\Program Files\\micbridge\\micbridge.exe"
                 )
             );
-        }
-        return findExecutable(
-            List.of("micbridge", "micbridge.exe"),
-            List.of(
-                "%LOCALAPPDATA%\\Programs\\micbridge\\micbridge.exe",
-                "%LOCALAPPDATA%\\micbridge\\micbridge.exe",
-                "C:\\Program Files\\micbridge\\micbridge.exe"
-            )
-        );
+        });
     }
 
     public static String findDeskflowCore() {
-        if (Security.isMac()) {
-            return findExecutable(
-                List.of("deskflow-core", "deskflow-client"),
-                List.of(
-                    "/Applications/Deskflow.app/Contents/MacOS/deskflow-core",
-                    "/Applications/Deskflow.app/Contents/MacOS/deskflow-client"
-                )
-            );
-        }
-        List<String> extra = new ArrayList<>();
-        Path deskflowBinDir = resolveRepoRoot().resolve("bin").resolve("deskflow");
-        if (Files.isDirectory(deskflowBinDir)) {
-            try (Stream<Path> walk = Files.walk(deskflowBinDir)) {
-                walk.filter(p -> Files.isRegularFile(p) && "deskflow-core.exe".equalsIgnoreCase(p.getFileName().toString()))
-                    .map(Path::toString)
-                    .sorted()
-                    .forEach(extra::add);
-            } catch (IOException ignored) {
+        return cachedLookup("deskflow", () -> {
+            if (Security.isMac()) {
+                return findExecutable(
+                    List.of("deskflow-core", "deskflow-client"),
+                    List.of(
+                        "/Applications/Deskflow.app/Contents/MacOS/deskflow-core",
+                        "/Applications/Deskflow.app/Contents/MacOS/deskflow-client"
+                    )
+                );
             }
-        }
-        extra.add("C:\\Program Files\\Deskflow\\deskflow-core.exe");
-        extra.add("C:\\Program Files\\Deskflow\\deskflow-server.exe");
-        return findExecutable(List.of("deskflow-core", "deskflow-core.exe", "deskflow-server.exe"), extra);
+            List<String> extra = new ArrayList<>();
+            Path deskflowBinDir = resolveRepoRoot().resolve("bin").resolve("deskflow");
+            if (Files.isDirectory(deskflowBinDir)) {
+                try (Stream<Path> walk = Files.walk(deskflowBinDir, DESKFLOW_WALK_MAX_DEPTH)) {
+                    walk.filter(p -> {
+                        Path fn = p.getFileName();
+                        return Files.isRegularFile(p) && fn != null
+                            && "deskflow-core.exe".equalsIgnoreCase(fn.toString());
+                    })
+                        .map(Path::toString)
+                        .sorted()
+                        .forEach(extra::add);
+                } catch (IOException ignored) {
+                    // Directory unreadable
+                }
+            }
+            extra.add("C:\\Program Files\\Deskflow\\deskflow-core.exe");
+            extra.add("C:\\Program Files\\Deskflow\\deskflow-server.exe");
+            return findExecutable(List.of("deskflow-core", "deskflow-core.exe", "deskflow-server.exe"), extra);
+        });
     }
 
     public static String findMoonlightMac() {
-        return findExecutable(
+        return cachedLookup("moonlight", () -> findExecutable(
             List.of("moonlight", "Moonlight"),
             List.of(
                 "/Applications/Moonlight.app/Contents/MacOS/Moonlight",
                 "~/Applications/Moonlight.app/Contents/MacOS/Moonlight"
             )
-        );
+        ));
     }
 
     public static String findLongcableMac() {
-        return findExecutable(
+        return cachedLookup("longcable", () -> findExecutable(
             List.of("longcable-server", "longcable"),
             List.of(
                 "/Library/Application Support/Longcable/longcable-server",
@@ -208,7 +249,23 @@ public final class Drivers {
                 "/opt/homebrew/bin/longcable-server",
                 "~/.local/bin/longcable-server"
             )
-        );
+        ));
+    }
+
+    /** Returns the macOS Longcable.app bundle directory if installed in /Applications or ~/Applications. */
+    public static Path findLongcableAppBundle() {
+        if (!Security.isMac()) {
+            return null;
+        }
+        Path systemBundle = Path.of(File.separator, "Applications", "Longcable.app");
+        if (Files.isDirectory(systemBundle)) {
+            return systemBundle;
+        }
+        Path userBundle = Path.of(System.getProperty("user.home", ""), "Applications", "Longcable.app");
+        if (Files.isDirectory(userBundle)) {
+            return userBundle;
+        }
+        return null;
     }
 
     public static List<UsbIpDevice> parseUsbipList(String output) {
@@ -216,7 +273,7 @@ public final class Drivers {
         if (output == null || output.isEmpty()) {
             return devices;
         }
-        UsbIpDevice current = null;
+        int currentIdx = -1;
         String[] lines = output.split("\\R");
         for (String line : lines) {
             Matcher m = BUSID_LINE_RE.matcher(line);
@@ -230,16 +287,17 @@ public final class Drivers {
                 Matcher vp = VIDPID_RE.matcher(rest);
                 String vidPid = vp.find() ? vp.group(1).toLowerCase(Locale.ROOT) : "";
                 String desc = rest.length() > 256 ? rest.substring(0, 256) : rest;
-                current = new UsbIpDevice(busid, desc, vidPid, null);
-                devices.add(current);
+                devices.add(new UsbIpDevice(busid, desc, vidPid, null));
+                currentIdx = devices.size() - 1;
                 continue;
             }
             Matcher cm = CONT_LINE_RE.matcher(line);
-            if (cm.matches() && current != null) {
+            if (cm.matches() && currentIdx >= 0) {
                 String detail = cm.group(1).trim();
                 if (!detail.isEmpty() && !detail.startsWith("(Defined at") && !detail.startsWith("/sys/")) {
-                    if (!current.description.contains(detail) && current.description.length() < 384) {
-                        current.description = current.description + " | " + detail;
+                    UsbIpDevice cur = devices.get(currentIdx);
+                    if (!cur.description().contains(detail) && cur.description().length() < 384) {
+                        devices.set(currentIdx, cur.withDescription(cur.description() + " | " + detail));
                     }
                 }
             }
@@ -283,7 +341,7 @@ public final class Drivers {
         for (String rawKw : keywords) {
             String kw = rawKw.toLowerCase(Locale.ROOT);
             for (UsbIpDevice dev : devices) {
-                if (dev.description.toLowerCase(Locale.ROOT).contains(kw)) {
+                if (dev.description().toLowerCase(Locale.ROOT).contains(kw)) {
                     return dev;
                 }
             }
@@ -291,30 +349,16 @@ public final class Drivers {
         return null;
     }
 
-    public static String generateDeskflowConf(String hostName, String macName, String macEdge) {
+    public static String generateDeskflowConf(String hostName, String macName, ScreenEdge macEdge) {
         String safeHost = Security.validateNodeName(hostName);
         String safeMac = Security.validateNodeName(macName);
-        String edge = macEdge == null ? "left" : macEdge.toLowerCase(Locale.ROOT).trim();
-        if ("top".equals(edge)) {
-            edge = "up";
-        } else if ("bottom".equals(edge)) {
-            edge = "down";
-        }
-        String back = switch (edge) {
-            case "left" -> "right";
-            case "right" -> "left";
-            case "up" -> "down";
-            case "down" -> "up";
-            default -> {
-                edge = "left";
-                yield "right";
-            }
-        };
+        ScreenEdge edge = macEdge != null ? macEdge : ScreenEdge.LEFT;
+        ScreenEdge back = edge.opposite();
         return "section: links\n"
             + "\t" + safeHost + ":\n"
-            + "\t\t" + edge + " = " + safeMac + "\n"
+            + "\t\t" + edge.wireValue() + " = " + safeMac + "\n"
             + "\t" + safeMac + ":\n"
-            + "\t\t" + back + " = " + safeHost + "\n"
+            + "\t\t" + back.wireValue() + " = " + safeHost + "\n"
             + "end\n\n"
             + "section: options\n"
             + "\trelativeMouseMoves = false\n"
@@ -322,31 +366,35 @@ public final class Drivers {
             + "end\n";
     }
 
+    public static String generateDeskflowConf(String hostName, String macName, String macEdge) {
+        return generateDeskflowConf(hostName, macName, ScreenEdge.fromWire(macEdge));
+    }
+
+    /**
+     * Generates SSH-only loopback Deskflow server settings strictly bound to {@code 127.0.0.1}.
+     * Unverified LAN TLS fallback ({@code checkPeerFingerprints=false}) is intentionally removed in HIVE_V4.
+     */
     public static String generateDeskflowServerSettings(
         String hostName,
         String macName,
         String layoutConfPath,
-        int port,
-        boolean tlsEnabled,
-        String bindInterface
+        int port
     ) {
         String safeHost = Security.validateNodeName(hostName);
         String safeMac = Security.validateNodeName(macName);
         int safePort = Security.validateTcpPort(port);
-        String safeIface = Security.validateIpAddress(bindInterface, false, false);
         String safePath = layoutConfPath == null ? "" : layoutConfPath.replace('\\', '/');
         if (safePath.indexOf('\r') >= 0 || safePath.indexOf('\n') >= 0) {
             throw new IllegalArgumentException("Invalid layout path");
         }
-        String tls = tlsEnabled ? "true" : "false";
         return "[core]\n"
             + "computerName=" + safeHost + "\n"
             + "port=" + safePort + "\n"
-            + "interface=" + safeIface + "\n"
+            + "interface=127.0.0.1\n"
             + "preventSleep=false\n\n"
             + "[security]\n"
-            + "tlsEnabled=" + tls + "\n"
-            + "checkPeerFingerprints=false\n\n"
+            + "tlsEnabled=false\n"
+            + "checkPeerFingerprints=true\n\n"
             + "[server]\n"
             + "externalConfig=true\n"
             + "externalConfigFile=" + safePath + "\n"
@@ -357,30 +405,30 @@ public final class Drivers {
             + "name=" + safeMac + "\n";
     }
 
-    public static String generateDeskflowClientSettings(
-        String macName,
-        String serverIp,
-        int port,
-        boolean tlsEnabled
-    ) {
+    /**
+     * Generates SSH-only loopback Deskflow client settings strictly connecting to {@code 127.0.0.1}.
+     */
+    public static String generateDeskflowClientSettings(String macName, int port) {
         String safeMac = Security.validateNodeName(macName);
-        String safeIp = Security.validateIpAddress(serverIp, false, false);
         int safePort = Security.validateTcpPort(port);
-        String tls = tlsEnabled ? "true" : "false";
         return "[core]\n"
             + "computerName=" + safeMac + "\n"
             + "screenName=" + safeMac + "\n"
             + "port=" + safePort + "\n"
             + "preventSleep=false\n\n"
             + "[security]\n"
-            + "tlsEnabled=" + tls + "\n"
-            + "checkPeerFingerprints=false\n\n"
+            + "tlsEnabled=false\n"
+            + "checkPeerFingerprints=true\n\n"
             + "[client]\n"
-            + "remoteHost=" + safeIp + "\n"
+            + "remoteHost=127.0.0.1\n"
             + "languageSync=false\n";
     }
 
     public static Map<String, Object> checkWindowsService(List<String> names) {
+        return checkWindowsService(names, ProcessUtil::runCommandCapture);
+    }
+
+    public static Map<String, Object> checkWindowsService(List<String> names, ProcessUtil.ProcessRunner runner) {
         Map<String, Object> res = new LinkedHashMap<>();
         if (!Security.isWindows()) {
             res.put("installed", false);
@@ -390,7 +438,7 @@ public final class Drivers {
         }
         for (String svc : names) {
             try {
-                CommandResult proc = runCommandCapture(List.of("sc", "query", svc), null, 3);
+                ProcessUtil.CommandResult proc = runner.run(List.of("sc", "query", svc), null, 3);
                 if (proc.exitCode() == 0) {
                     boolean running = proc.stdout().toUpperCase(Locale.ROOT).contains("RUNNING");
                     res.put("installed", true);
@@ -415,7 +463,7 @@ public final class Drivers {
             return List.of();
         }
         try {
-            CommandResult proc = runCommandCapture(
+            ProcessUtil.CommandResult proc = ProcessUtil.runCommandCapture(
                 List.of(
                     "powershell",
                     "-NoProfile",
@@ -437,51 +485,10 @@ public final class Drivers {
             }
             return out;
         } catch (IOException | InterruptedException e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
             return List.of();
-        }
-    }
-
-    public static CommandResult runCommandCapture(List<String> cmd, String stdinText, long timeoutSeconds)
-        throws IOException, InterruptedException {
-        ProcessBuilder pb = new ProcessBuilder(cmd);
-        Process proc = pb.start();
-        if (stdinText != null) {
-            try (OutputStream os = proc.getOutputStream()) {
-                os.write(stdinText.getBytes(StandardCharsets.UTF_8));
-                os.flush();
-            }
-        } else {
-            proc.getOutputStream().close();
-        }
-
-        ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
-        ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
-        Thread tOut = Thread.ofVirtual().start(() -> drainStream(proc.getInputStream(), outBuf));
-        Thread tErr = Thread.ofVirtual().start(() -> drainStream(proc.getErrorStream(), errBuf));
-
-        boolean finished = proc.waitFor(timeoutSeconds, TimeUnit.SECONDS);
-        if (!finished) {
-            proc.destroyForcibly();
-            proc.waitFor(2, TimeUnit.SECONDS);
-        }
-        tOut.join(1000);
-        tErr.join(1000);
-        int code = finished ? proc.exitValue() : -1;
-        return new CommandResult(
-            code,
-            outBuf.toString(StandardCharsets.UTF_8),
-            errBuf.toString(StandardCharsets.UTF_8)
-        );
-    }
-
-    private static void drainStream(InputStream in, ByteArrayOutputStream dst) {
-        byte[] buf = new byte[4096];
-        try {
-            int n;
-            while ((n = in.read(buf)) >= 0) {
-                dst.write(buf, 0, n);
-            }
-        } catch (IOException ignored) {
         }
     }
 }
