@@ -55,8 +55,14 @@ $dlDir = Join-Path $env:TEMP "hive-installers"
 New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
 
 function Get-JavaMajorVersion([string]$JavaExePath) {
-    $verLines = & $JavaExePath -version 2>&1 | Out-String
-    if ($verLines -match 'version "(\d+)') {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $verLines = & $JavaExePath -version 2>&1 | ForEach-Object { $_.ToString() } | Out-String
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($verLines -match '(?m)^(?!Picked up )[^\r\n"]+\bversion "(\d+)') {
         return [int]$Matches[1]
     }
     return 0
