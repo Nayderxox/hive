@@ -45,7 +45,7 @@ fi
 java_major_version() {
   local java_bin="$1"
   local raw
-  raw="$("$java_bin" -version 2>&1 | awk -F'"' '/version "/{print $2; exit}')"
+  raw="$("$java_bin" -version 2>&1 | awk -F'"' '!/^Picked up / && /^[A-Za-z0-9_.-]+[ \t]+version "/{print $2; exit}')"
   if [ -z "$raw" ]; then
     return 1
   fi
@@ -55,7 +55,7 @@ java_major_version() {
 resolve_java_home() {
   local java_bin="$1"
   local home
-  home="$("$java_bin" -XshowSettings:properties -version 2>&1 | awk '/^[[:space:]]*java\.home = /{sub(/^[[:space:]]*java\.home = /, ""); print; exit}')"
+  home="$("$java_bin" -XshowSettings:properties -version 2>&1 | awk '/^[ \t]*java\.home = /{sub(/^[ \t]*java\.home = /, ""); print; exit}')"
   if [ -n "$home" ] && [ -d "$home" ]; then
     printf '%s\n' "$home"
     return 0
@@ -73,13 +73,18 @@ xml_escape() {
 }
 
 JAVA_BIN=""
-for candidate in \
-  "${JAVA_HOME:-}/bin/java" \
-  /opt/homebrew/opt/openjdk@21/bin/java \
-  /opt/homebrew/opt/openjdk/bin/java \
-  /usr/local/opt/openjdk@21/bin/java \
-  /usr/local/opt/openjdk/bin/java \
-  "$(command -v java || true)"; do
+JAVA_CANDIDATES=()
+if [ -n "${JAVA_HOME:-}" ]; then
+  JAVA_CANDIDATES+=("${JAVA_HOME%/}/bin/java")
+fi
+JAVA_CANDIDATES+=(
+  /opt/homebrew/opt/openjdk@21/bin/java
+  /opt/homebrew/opt/openjdk/bin/java
+  /usr/local/opt/openjdk@21/bin/java
+  /usr/local/opt/openjdk/bin/java
+  "$(command -v java || true)"
+)
+for candidate in "${JAVA_CANDIDATES[@]}"; do
   if [ -n "$candidate" ] && [ -x "$candidate" ] && "$candidate" -version >/dev/null 2>&1; then
     ver="$(java_major_version "$candidate" || true)"
     if [[ "$ver" =~ ^[0-9]+$ ]] && [ "$ver" -ge 21 ]; then
