@@ -2,13 +2,26 @@
 # Thin CLI launcher for Hive (Java 21+, zero runtime dependencies).
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1; pwd)"
+resolve_script_dir() {
+  local src="$1"
+  local dir
+  while [ -L "$src" ]; do
+    dir="$(cd -P "$(dirname "$src")" >/dev/null 2>&1 && pwd)"
+    src="$(readlink "$src")"
+    if [[ "$src" != /* ]]; then
+      src="${dir}/${src}"
+    fi
+  done
+  cd -P "$(dirname "$src")" >/dev/null 2>&1 && pwd
+}
+
+REPO_ROOT="$(resolve_script_dir "${BASH_SOURCE[0]}")"
 JAR_PATH="${REPO_ROOT}/target/hive.jar"
 
 java_major_version() {
   local java_bin="$1"
   local raw
-  raw="$("$java_bin" -version 2>&1 | awk -F'"' '/version "/{print $2; exit}')"
+  raw="$("$java_bin" -version 2>&1 | awk -F'"' '!/^Picked up / && /^[A-Za-z0-9_.-]+[ \t]+version "/{print $2; exit}')"
   if [ -z "$raw" ]; then
     return 1
   fi
@@ -16,8 +29,11 @@ java_major_version() {
 }
 
 find_java() {
-  local candidates=(
-    "${JAVA_HOME:-}/bin/java"
+  local candidates=()
+  if [ -n "${JAVA_HOME:-}" ]; then
+    candidates+=("${JAVA_HOME%/}/bin/java")
+  fi
+  candidates+=(
     "/opt/homebrew/opt/openjdk@21/bin/java"
     "/opt/homebrew/opt/openjdk/bin/java"
     "/usr/local/opt/openjdk@21/bin/java"
@@ -40,7 +56,7 @@ find_java() {
 resolve_java_home() {
   local java_bin="$1"
   local home
-  home="$("$java_bin" -XshowSettings:properties -version 2>&1 | awk '/^[[:space:]]*java\.home = /{sub(/^[[:space:]]*java\.home = /, ""); print; exit}')"
+  home="$("$java_bin" -XshowSettings:properties -version 2>&1 | awk '/^[ \t]*java\.home = /{sub(/^[ \t]*java\.home = /, ""); print; exit}')"
   if [ -n "$home" ] && [ -d "$home" ]; then
     printf '%s\n' "$home"
     return 0

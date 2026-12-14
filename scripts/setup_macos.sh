@@ -51,7 +51,7 @@ trap cleanup EXIT
 java_major_version() {
   local java_bin="$1"
   local raw
-  raw="$("$java_bin" -version 2>&1 | awk -F'"' '/version "/{print $2; exit}')"
+  raw="$("$java_bin" -version 2>&1 | awk -F'"' '!/^Picked up / && /^[A-Za-z0-9_.-]+[ \t]+version "/{print $2; exit}')"
   if [ -z "$raw" ]; then
     return 1
   fi
@@ -59,8 +59,11 @@ java_major_version() {
 }
 
 find_java21() {
-  local candidates=(
-    "${JAVA_HOME:-}/bin/java"
+  local candidates=()
+  if [ -n "${JAVA_HOME:-}" ]; then
+    candidates+=("${JAVA_HOME%/}/bin/java")
+  fi
+  candidates+=(
     "/opt/homebrew/opt/openjdk@21/bin/java"
     "/opt/homebrew/opt/openjdk/bin/java"
     "/usr/local/opt/openjdk@21/bin/java"
@@ -83,7 +86,7 @@ find_java21() {
 resolve_java_home() {
   local java_bin="$1"
   local home
-  home="$("$java_bin" -XshowSettings:properties -version 2>&1 | awk '/^[[:space:]]*java\.home = /{sub(/^[[:space:]]*java\.home = /, ""); print; exit}')"
+  home="$("$java_bin" -XshowSettings:properties -version 2>&1 | awk '/^[ \t]*java\.home = /{sub(/^[ \t]*java\.home = /, ""); print; exit}')"
   if [ -n "$home" ] && [ -d "$home" ]; then
     printf '%s\n' "$home"
     return 0
