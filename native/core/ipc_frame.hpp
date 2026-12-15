@@ -54,6 +54,15 @@ inline constexpr uint16_t kMsgProxyWindowListResp = 0x006CU;
 inline constexpr uint16_t kMsgPopupSync = 0x006DU;
 inline constexpr uint16_t kMsgDrmGuardCheckReq = 0x006EU;
 inline constexpr uint16_t kMsgDrmGuardCheckResp = 0x006FU;
+inline constexpr uint16_t kMsgLayoutConfigLoad = 0x0070U;
+inline constexpr uint16_t kMsgLayoutMonitorSet = 0x0071U;
+inline constexpr uint16_t kMsgLayoutWindowSync = 0x0072U;
+inline constexpr uint16_t kMsgLayoutDispatch = 0x0073U;
+inline constexpr uint16_t kMsgLayoutStateReq = 0x0074U;
+inline constexpr uint16_t kMsgLayoutStateResp = 0x0075U;
+inline constexpr uint16_t kMsgLayoutBezierEvalReq = 0x0076U;
+inline constexpr uint16_t kMsgLayoutBezierEvalResp = 0x0077U;
+inline constexpr uint16_t kMsgLayoutAck = 0x0078U;
 inline constexpr uint16_t kMsgError = 0x00FFU;
 
 inline constexpr uint16_t kFlagAckRequired = 0x0001U;

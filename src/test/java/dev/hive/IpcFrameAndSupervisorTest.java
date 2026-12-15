@@ -1149,6 +1149,24 @@ final class IpcFrameAndSupervisorTest {
             assertEquals(425, ((Number) upserted.get("screen_x")).intValue());
             assertEquals(235, ((Number) upserted.get("screen_y")).intValue());
 
+            java.io.IOException ownerMismatchErr = assertThrows(java.io.IOException.class, () -> sup.upsertPopupWindow(
+                new dev.hive.ipc.PopupWindowSpec(
+                    "pop-e2e-bad-owner",
+                    "pw-pop-parent",
+                    "cccc3333dddd4444",
+                    "dropdown",
+                    10,
+                    10,
+                    120,
+                    80,
+                    2,
+                    true,
+                    true,
+                    true
+                )
+            ));
+            assertTrue(ownerMismatchErr.getMessage().contains("owner_node_id"));
+
             @SuppressWarnings("unchecked")
             java.util.List<Map<String, Object>> popups =
                 (java.util.List<Map<String, Object>>) sup.listPopupWindows("pw-pop-parent", 1000L).get("popups");

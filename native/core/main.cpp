@@ -1,12 +1,16 @@
 #include "audio_pipeline.hpp"
+#include "bezier_curve.hpp"
 #include "dirty_tile_snap.hpp"
 #include "drm_guard.hpp"
+#include "hive_conf.hpp"
 #include "hmac_sha256.hpp"
 #include "input_capture.hpp"
 #include "input_event.hpp"
 #include "input_sink.hpp"
 #include "ipc_frame.hpp"
+#include "layout_engine.hpp"
 #include "nal_format.hpp"
+#include "platform_tiler.hpp"
 #include "popup_tree.hpp"
 #include "proxy_window.hpp"
 #include "qoi_codec.hpp"
@@ -19,11 +23,15 @@
 
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <csignal>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <iomanip>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -245,6 +253,94 @@ int64_t extract_json_int64(std::string_view json, std::string_view key, int64_t 
         return std::numeric_limits<int64_t>::min();
     }
     return -static_cast<int64_t>(mag);
+}
+
+double extract_json_double(std::string_view json, std::string_view key, double fallback) {
+    size_t colon = find_json_key_colon(json, key);
+    if (colon == std::string_view::npos) {
+        return fallback;
+    }
+    size_t pos = colon + 1;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) {
+        ++pos;
+    }
+    if (pos >= json.size()) {
+        return fallback;
+    }
+    const size_t start = pos;
+    size_t len = 0;
+    while (pos < json.size() && len < 64U) {
+        const char ch = json[pos];
+        const bool num_char = std::isdigit(static_cast<unsigned char>(ch))
+            || ch == '-' || ch == '+' || ch == '.' || ch == 'e' || ch == 'E';
+        if (!num_char) {
+            break;
+        }
+        ++pos;
+        ++len;
+    }
+    if (len == 0U || len >= 64U) {
+        return fallback;
+    }
+    const std::string token(json.substr(start, len));
+    char* end_ptr = nullptr;
+    const double val = std::strtod(token.c_str(), &end_ptr);
+    if (end_ptr != token.c_str() + token.size() || !std::isfinite(val)) {
+        return fallback;
+    }
+    return val;
+}
+
+std::string format_double_json(double v) {
+    std::ostringstream oss;
+    oss << std::setprecision(12) << v;
+    return oss.str();
+}
+
+std::string format_rect_json(const hive::layout::Rect& r) {
+    return "{\"x\":" + std::to_string(r.x)
+        + ",\"y\":" + std::to_string(r.y)
+        + ",\"width\":" + std::to_string(r.width)
+        + ",\"height\":" + std::to_string(r.height) + "}";
+}
+
+std::string format_active_border_json(const hive::layout::ActiveBorderSpec& b) {
+    return "{\"visible\":" + std::string(b.visible ? "true" : "false")
+        + ",\"window_id\":\"" + escape_json_string(b.window_id)
+        + "\",\"rect\":" + format_rect_json(b.rect)
+        + ",\"border_size\":" + std::to_string(b.border_size)
+        + ",\"color_rgba\":" + std::to_string(b.color_rgba) + "}";
+}
+
+std::string format_placement_json(const hive::layout::WindowPlacement& p) {
+    return "{\"window_id\":\"" + escape_json_string(p.window_id)
+        + "\",\"owner_node_id\":\"" + escape_json_string(p.owner_node_id)
+        + "\",\"monitor_id\":\"" + escape_json_string(p.monitor_id)
+        + "\",\"workspace_id\":" + std::to_string(p.workspace_id)
+        + ",\"native_handle\":" + std::to_string(p.native_handle)
+        + ",\"target_rect\":" + format_rect_json(p.target_rect)
+        + ",\"visible\":" + std::string(p.visible ? "true" : "false")
+        + ",\"focused\":" + std::string(p.focused ? "true" : "false")
+        + ",\"is_proxy\":" + std::string(p.is_proxy ? "true" : "false")
+        + ",\"floating\":" + std::string(p.floating ? "true" : "false")
+        + ",\"fullscreen\":" + std::string(p.fullscreen ? "true" : "false")
+        + ",\"animate\":" + std::string(p.animate ? "true" : "false")
+        + ",\"anim_duration_ms\":" + std::to_string(p.anim_duration_ms)
+        + ",\"anim_curve\":\"" + escape_json_string(p.anim_curve)
+        + "\",\"border_size\":" + std::to_string(p.border_size)
+        + ",\"border_color_rgba\":" + std::to_string(p.border_color_rgba) + "}";
+}
+
+std::string format_placements_array_json(const std::vector<hive::layout::WindowPlacement>& placements) {
+    std::string out = "[";
+    for (size_t i = 0; i < placements.size(); ++i) {
+        if (i > 0U) {
+            out += ",";
+        }
+        out += format_placement_json(placements[i]);
+    }
+    out += "]";
+    return out;
 }
 
 std::string format_vdisplay_json(const hive::proxy::VirtualDisplayInfo& info) {
@@ -524,6 +620,8 @@ int main(int argc, char** argv) {
     hive::proxy::TeleportStateMachine teleport_sm;
     hive::proxy::ProxyWindowManager proxy_windows;
     hive::proxy::PopupTreeManager popup_tree;
+    hive::layout::LayoutEngine layout_engine;
+    hive::layout::PlatformTiler platform_tiler;
     SessionKeyStore key_store;
     uint64_t qoi_tiles_decoded = 0;
     uint64_t qoi_tile_errors = 0;
@@ -1718,6 +1816,12 @@ int main(int argc, char** argv) {
                     }
                     continue;
                 }
+                if (parent_info.owner_node_id != spec.owner_node_id) {
+                    if (!send_error(client, "POPUP_SYNC owner_node_id does not match parent proxy window")) {
+                        break;
+                    }
+                    continue;
+                }
 
                 hive::proxy::PopupWindowInfo popup_info{};
                 std::string err;
@@ -1824,6 +1928,339 @@ int main(int argc, char** argv) {
             const std::string body = format_drm_guard_json(res);
             hive::ipc::IpcFrame resp;
             resp.type = hive::ipc::kMsgDrmGuardCheckResp;
+            resp.flags = 0;
+            resp.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(resp, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgLayoutConfigLoad) {
+            std::string_view json(reinterpret_cast<const char*>(req.payload.data()), req.payload.size());
+            const std::string conf_text = extract_json_string(json, "conf_text");
+            const bool dry_run = extract_json_bool(json, "dry_run", true);
+            std::vector<std::string> warnings;
+            std::string err;
+            if (!layout_engine.load_config_text(conf_text, warnings, err)) {
+                if (!send_error(client, err.empty() ? "Invalid hive.conf" : err)) {
+                    break;
+                }
+                continue;
+            }
+            const hive::layout::LayoutApplyPlan plan = layout_engine.recalculate_plan();
+            size_t applied_count = 0;
+            if (!platform_tiler.apply_plan(plan, dry_run, applied_count, err)) {
+                if (!send_error(client, err.empty() ? "Failed to apply layout plan" : err)) {
+                    break;
+                }
+                continue;
+            }
+            std::string warnings_json = "[";
+            for (size_t i = 0; i < warnings.size(); ++i) {
+                if (i > 0U) {
+                    warnings_json += ",";
+                }
+                warnings_json += "\"" + escape_json_string(warnings[i]) + "\"";
+            }
+            warnings_json += "]";
+            const auto& cfg = layout_engine.config();
+            const std::string body = "{\"ok\":true,\"layout\":\""
+                + std::string(hive::layout::layout_mode_to_string(cfg.general.layout))
+                + "\",\"gaps_in\":" + std::to_string(cfg.general.gaps_in)
+                + ",\"gaps_out\":" + std::to_string(cfg.general.gaps_out)
+                + ",\"border_size\":" + std::to_string(cfg.general.border_size)
+                + ",\"applied_count\":" + std::to_string(applied_count)
+                + ",\"warnings\":" + warnings_json
+                + ",\"active_border\":" + format_active_border_json(plan.active_border)
+                + ",\"placements\":" + format_placements_array_json(plan.placements) + "}";
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgLayoutAck;
+            ack.flags = 0;
+            ack.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgLayoutMonitorSet) {
+            std::string_view json(reinterpret_cast<const char*>(req.payload.data()), req.payload.size());
+            const std::string op = extract_json_string(json, "op");
+            const std::string monitor_id = extract_json_string(json, "monitor_id");
+            if (op == "remove") {
+                if (!hive::layout::is_valid_layout_label(monitor_id)) {
+                    if (!send_error(client, "Invalid LAYOUT_MONITOR_SET monitor_id")) {
+                        break;
+                    }
+                    continue;
+                }
+                const bool removed = layout_engine.remove_monitor(monitor_id);
+                const hive::layout::LayoutApplyPlan plan = layout_engine.recalculate_plan();
+                const std::string body = "{\"ok\":true,\"op\":\"remove\",\"monitor_id\":\""
+                    + escape_json_string(monitor_id)
+                    + "\",\"removed\":" + std::string(removed ? "true" : "false")
+                    + ",\"monitor_count\":" + std::to_string(layout_engine.monitors().size())
+                    + ",\"placements\":" + format_placements_array_json(plan.placements) + "}";
+                hive::ipc::IpcFrame ack;
+                ack.type = hive::ipc::kMsgLayoutAck;
+                ack.flags = 0;
+                ack.payload.assign(body.begin(), body.end());
+                if (!client.send_frame(ack, 2000)) {
+                    break;
+                }
+                continue;
+            }
+            if (op != "upsert") {
+                if (!send_error(client, "Unsupported LAYOUT_MONITOR_SET op")) {
+                    break;
+                }
+                continue;
+            }
+            const int64_t x_raw = extract_json_int64(json, "x", 0LL);
+            const int64_t y_raw = extract_json_int64(json, "y", 0LL);
+            const uint64_t w_raw = extract_json_uint64(json, "width", 0ULL);
+            const uint64_t h_raw = extract_json_uint64(json, "height", 0ULL);
+            const uint64_t dpi_raw = extract_json_uint64(json, "dpi_scale_milli", 1000ULL);
+            const uint64_t hz_raw = extract_json_uint64(json, "refresh_hz", 60ULL);
+            const int64_t ws_raw = extract_json_int64(json, "active_workspace", 1LL);
+            if (x_raw < -65536LL || x_raw > 65536LL || y_raw < -65536LL || y_raw > 65536LL
+                || w_raw == 0ULL || w_raw > 16384ULL || h_raw == 0ULL || h_raw > 16384ULL
+                || dpi_raw < 500ULL || dpi_raw > 4000ULL || hz_raw == 0ULL || hz_raw > 480ULL) {
+                if (!send_error(client, "LAYOUT_MONITOR_SET dimensions out of bounds")) {
+                    break;
+                }
+                continue;
+            }
+            hive::layout::MonitorArea mon{};
+            mon.monitor_id = monitor_id;
+            mon.node_id = extract_json_string(json, "node_id");
+            mon.work_area = hive::layout::Rect{
+                static_cast<int32_t>(x_raw),
+                static_cast<int32_t>(y_raw),
+                static_cast<uint32_t>(w_raw),
+                static_cast<uint32_t>(h_raw)
+            };
+            mon.dpi_scale_milli = static_cast<uint32_t>(dpi_raw);
+            mon.refresh_hz = static_cast<uint32_t>(hz_raw);
+            mon.active_workspace = static_cast<int32_t>(ws_raw);
+            std::string err;
+            if (!layout_engine.upsert_monitor(mon, err)) {
+                if (!send_error(client, err.empty() ? "Failed to upsert monitor" : err)) {
+                    break;
+                }
+                continue;
+            }
+            const hive::layout::LayoutApplyPlan plan = layout_engine.recalculate_plan();
+            const std::string body = "{\"ok\":true,\"op\":\"upsert\",\"monitor_id\":\""
+                + escape_json_string(mon.monitor_id)
+                + "\",\"monitor_count\":" + std::to_string(layout_engine.monitors().size())
+                + ",\"active_border\":" + format_active_border_json(plan.active_border)
+                + ",\"placements\":" + format_placements_array_json(plan.placements) + "}";
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgLayoutAck;
+            ack.flags = 0;
+            ack.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgLayoutWindowSync) {
+            std::string_view json(reinterpret_cast<const char*>(req.payload.data()), req.payload.size());
+            const std::string op = extract_json_string(json, "op");
+            const std::string window_id = extract_json_string(json, "window_id");
+            const bool dry_run = extract_json_bool(json, "dry_run", true);
+            std::string err;
+            if (op == "remove") {
+                if (!hive::layout::is_valid_layout_label(window_id)) {
+                    if (!send_error(client, "Invalid LAYOUT_WINDOW_SYNC window_id")) {
+                        break;
+                    }
+                    continue;
+                }
+                const bool removed = layout_engine.remove_window(window_id);
+                const hive::layout::LayoutApplyPlan plan = layout_engine.recalculate_plan();
+                size_t applied_count = 0;
+                if (!platform_tiler.apply_plan(plan, dry_run, applied_count, err)) {
+                    if (!send_error(client, err.empty() ? "Failed to apply layout plan" : err)) {
+                        break;
+                    }
+                    continue;
+                }
+                const std::string body = "{\"ok\":true,\"op\":\"remove\",\"window_id\":\""
+                    + escape_json_string(window_id)
+                    + "\",\"removed\":" + std::string(removed ? "true" : "false")
+                    + ",\"focused_window_id\":\"" + escape_json_string(layout_engine.focused_window_id())
+                    + "\",\"applied_count\":" + std::to_string(applied_count)
+                    + ",\"active_border\":" + format_active_border_json(plan.active_border)
+                    + ",\"placements\":" + format_placements_array_json(plan.placements) + "}";
+                hive::ipc::IpcFrame ack;
+                ack.type = hive::ipc::kMsgLayoutAck;
+                ack.flags = 0;
+                ack.payload.assign(body.begin(), body.end());
+                if (!client.send_frame(ack, 2000)) {
+                    break;
+                }
+                continue;
+            }
+            if (op != "add" && op != "update") {
+                if (!send_error(client, "Unsupported LAYOUT_WINDOW_SYNC op")) {
+                    break;
+                }
+                continue;
+            }
+            const int64_t ws_raw = extract_json_int64(json, "workspace_id", 1LL);
+            if (ws_raw < hive::layout::kMinWorkspaceId || ws_raw > hive::layout::kMaxWorkspaceId) {
+                if (!send_error(client, "LAYOUT_WINDOW_SYNC workspace_id must be in 1..99")) {
+                    break;
+                }
+                continue;
+            }
+            hive::layout::LayoutWindow win{};
+            win.window_id = window_id;
+            win.owner_node_id = extract_json_string(json, "owner_node_id");
+            win.monitor_id = extract_json_string(json, "monitor_id");
+            win.workspace_id = static_cast<int32_t>(ws_raw);
+            win.is_proxy = extract_json_bool(json, "is_proxy", false);
+            win.floating = extract_json_bool(json, "floating", false);
+            win.fullscreen = extract_json_bool(json, "fullscreen", false);
+            win.native_handle = extract_json_uint64(json, "native_handle", 0ULL);
+            const bool ok = (op == "add")
+                ? layout_engine.add_window(win, err)
+                : layout_engine.update_window(win, err);
+            if (!ok) {
+                if (!send_error(client, err.empty() ? "Failed to sync layout window" : err)) {
+                    break;
+                }
+                continue;
+            }
+            const hive::layout::LayoutApplyPlan plan = layout_engine.recalculate_plan();
+            size_t applied_count = 0;
+            if (!platform_tiler.apply_plan(plan, dry_run, applied_count, err)) {
+                if (!send_error(client, err.empty() ? "Failed to apply layout plan" : err)) {
+                    break;
+                }
+                continue;
+            }
+            const std::string body = "{\"ok\":true,\"op\":\"" + escape_json_string(op)
+                + "\",\"window_id\":\"" + escape_json_string(win.window_id)
+                + "\",\"focused_window_id\":\"" + escape_json_string(layout_engine.focused_window_id())
+                + "\",\"active_workspace\":" + std::to_string(layout_engine.active_workspace())
+                + ",\"applied_count\":" + std::to_string(applied_count)
+                + ",\"active_border\":" + format_active_border_json(plan.active_border)
+                + ",\"placements\":" + format_placements_array_json(plan.placements) + "}";
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgLayoutAck;
+            ack.flags = 0;
+            ack.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgLayoutDispatch) {
+            std::string_view json(reinterpret_cast<const char*>(req.payload.data()), req.payload.size());
+            const std::string dispatcher = extract_json_string(json, "dispatcher");
+            const std::string arg = extract_json_string(json, "arg");
+            const bool dry_run = extract_json_bool(json, "dry_run", true);
+            const hive::layout::DispatchResult d_res = layout_engine.dispatch(dispatcher, arg, dry_run);
+            if (!d_res.ok) {
+                if (!send_error(client, d_res.error.empty() ? "Layout dispatch failed" : d_res.error)) {
+                    break;
+                }
+                continue;
+            }
+            size_t applied_count = 0;
+            std::string err;
+            if (!platform_tiler.apply_plan(d_res.plan, dry_run, applied_count, err)) {
+                if (!send_error(client, err.empty() ? "Failed to apply layout plan" : err)) {
+                    break;
+                }
+                continue;
+            }
+            const std::string body = "{\"ok\":true,\"dispatcher\":\"" + escape_json_string(dispatcher)
+                + "\",\"focused_window_id\":\"" + escape_json_string(d_res.focused_window_id)
+                + "\",\"active_monitor_id\":\"" + escape_json_string(d_res.active_monitor_id)
+                + "\",\"active_workspace\":" + std::to_string(d_res.active_workspace)
+                + ",\"edge_escape_dir\":\"" + escape_json_string(d_res.edge_escape_dir)
+                + "\",\"layout\":\"" + std::string(hive::layout::layout_mode_to_string(layout_engine.config().general.layout))
+                + "\",\"applied_count\":" + std::to_string(applied_count)
+                + ",\"active_border\":" + format_active_border_json(d_res.plan.active_border)
+                + ",\"placements\":" + format_placements_array_json(d_res.plan.placements) + "}";
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgLayoutAck;
+            ack.flags = 0;
+            ack.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgLayoutStateReq) {
+            const hive::layout::TilerCapabilities caps = platform_tiler.probe_capabilities();
+            const hive::layout::LayoutApplyPlan plan = layout_engine.recalculate_plan();
+            const auto mons = layout_engine.monitors();
+            std::string mons_json = "[";
+            for (size_t i = 0; i < mons.size(); ++i) {
+                if (i > 0U) {
+                    mons_json += ",";
+                }
+                mons_json += "{\"monitor_id\":\"" + escape_json_string(mons[i].monitor_id)
+                    + "\",\"node_id\":\"" + escape_json_string(mons[i].node_id)
+                    + "\",\"work_area\":" + format_rect_json(mons[i].work_area)
+                    + ",\"dpi_scale_milli\":" + std::to_string(mons[i].dpi_scale_milli)
+                    + ",\"refresh_hz\":" + std::to_string(mons[i].refresh_hz)
+                    + ",\"active_workspace\":" + std::to_string(mons[i].active_workspace) + "}";
+            }
+            mons_json += "]";
+            const std::string caps_json = "{\"platform\":\"" + escape_json_string(caps.platform)
+                + "\",\"backend\":\"" + escape_json_string(caps.backend)
+                + "\",\"sip_safe\":" + std::string(caps.sip_safe ? "true" : "false")
+                + ",\"snap_native_windows\":" + std::string(caps.snap_native_windows ? "true" : "false")
+                + ",\"instant_virtual_workspaces\":" + std::string(caps.instant_virtual_workspaces ? "true" : "false")
+                + ",\"supports_active_border_overlay\":" + std::string(caps.supports_active_border_overlay ? "true" : "false")
+                + ",\"accessibility_trusted\":" + std::string(caps.accessibility_trusted ? "true" : "false")
+                + ",\"notes\":\"" + escape_json_string(caps.notes) + "\"}";
+            const std::string body = "{\"layout\":\""
+                + std::string(hive::layout::layout_mode_to_string(layout_engine.config().general.layout))
+                + "\",\"focused_window_id\":\"" + escape_json_string(layout_engine.focused_window_id())
+                + "\",\"active_monitor_id\":\"" + escape_json_string(layout_engine.active_monitor_id())
+                + "\",\"active_workspace\":" + std::to_string(layout_engine.active_workspace())
+                + ",\"capabilities\":" + caps_json
+                + ",\"monitors\":" + mons_json
+                + ",\"active_border\":" + format_active_border_json(plan.active_border)
+                + ",\"placements\":" + format_placements_array_json(plan.placements) + "}";
+            hive::ipc::IpcFrame resp;
+            resp.type = hive::ipc::kMsgLayoutStateResp;
+            resp.flags = 0;
+            resp.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(resp, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgLayoutBezierEvalReq) {
+            std::string_view json(reinterpret_cast<const char*>(req.payload.data()), req.payload.size());
+            const std::string curve = extract_json_string(json, "curve");
+            const double x = extract_json_double(json, "x", std::numeric_limits<double>::quiet_NaN());
+            double y = 0.0;
+            std::string err;
+            if (!layout_engine.config().beziers.try_eval(curve, x, y, err)) {
+                if (!send_error(client, err.empty() ? "Bezier eval failed" : err)) {
+                    break;
+                }
+                continue;
+            }
+            const std::string body = "{\"curve\":\"" + escape_json_string(curve)
+                + "\",\"x\":" + format_double_json(x)
+                + ",\"y\":" + format_double_json(y) + "}";
+            hive::ipc::IpcFrame resp;
+            resp.type = hive::ipc::kMsgLayoutBezierEvalResp;
             resp.flags = 0;
             resp.payload.assign(body.begin(), body.end());
             if (!client.send_frame(resp, 2000)) {

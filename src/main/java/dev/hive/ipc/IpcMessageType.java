@@ -48,6 +48,15 @@ public final class IpcMessageType {
     public static final int POPUP_SYNC = 0x006D;
     public static final int DRM_GUARD_CHECK_REQ = 0x006E;
     public static final int DRM_GUARD_CHECK_RESP = 0x006F;
+    public static final int LAYOUT_CONFIG_LOAD = 0x0070;
+    public static final int LAYOUT_MONITOR_SET = 0x0071;
+    public static final int LAYOUT_WINDOW_SYNC = 0x0072;
+    public static final int LAYOUT_DISPATCH = 0x0073;
+    public static final int LAYOUT_STATE_REQ = 0x0074;
+    public static final int LAYOUT_STATE_RESP = 0x0075;
+    public static final int LAYOUT_BEZIER_EVAL_REQ = 0x0076;
+    public static final int LAYOUT_BEZIER_EVAL_RESP = 0x0077;
+    public static final int LAYOUT_ACK = 0x0078;
     public static final int ERROR = 0x00FF;
 
     public static final int FLAG_ACK_REQUIRED = 0x0001;

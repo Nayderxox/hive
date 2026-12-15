@@ -550,6 +550,13 @@ public final class WindowTeleportCoordinator {
             existingProxy.height = proxyH;
             existingProxy.visible = true;
             existingProxy.focused = true;
+            for (TrackedPopupWindow pop : popupsById.values()) {
+                if (validWinId.equals(pop.parentWindowId)) {
+                    pop.screenX = clamp(crossing.targetXPx() + pop.offsetX, ProxyWindowSpec.MIN_COORD, ProxyWindowSpec.MAX_COORD);
+                    pop.screenY = clamp(crossing.targetYPx() + pop.offsetY, ProxyWindowSpec.MIN_COORD, ProxyWindowSpec.MAX_COORD);
+                    pop.generation++;
+                }
+            }
         } else {
             ProxyWindowSpec spec = new ProxyWindowSpec(
                 validWinId,

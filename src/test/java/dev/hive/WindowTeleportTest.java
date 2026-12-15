@@ -494,6 +494,26 @@ final class WindowTeleportTest {
             assertEquals(590, ((Number) enginePopups.get(1).get("screen_x")).intValue());
             assertEquals(335, ((Number) enginePopups.get(1).get("screen_y")).intValue());
 
+            // Repositioning an already-existing proxy window via teleportWindowByEdgeDrag cascades to cached popups
+            Optional<Map<String, Object>> reDragged = coordinator.teleportWindowByEdgeDrag(
+                "win-pop-1",
+                WIN_NODE,
+                WIN_NODE,
+                "win-1440p",
+                ScreenEdge.LEFT,
+                0.25,
+                "Menu Host",
+                4100L,
+                800,
+                600
+            );
+            assertTrue(reDragged.isPresent());
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> snapPopupsMoved =
+                (List<Map<String, Object>>) coordinator.snapshot().get("popups");
+            assertEquals(2, snapPopupsMoved.size());
+            assertTrue(440 != ((Number) snapPopupsMoved.get(0).get("screen_y")).intValue());
+
             coordinator.returnWindowHome("win-pop-1", WIN_NODE);
             @SuppressWarnings("unchecked")
             List<Map<String, Object>> enginePopupsAfter =

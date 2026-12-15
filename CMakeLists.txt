@@ -155,10 +155,41 @@ elseif(WIN32)
     target_link_libraries(hive_proxy PUBLIC user32)
 endif()
 
+set(HIVE_LAYOUT_SOURCES
+    native/layout/bezier_curve.cpp
+    native/layout/hive_conf.cpp
+    native/layout/layout_engine.cpp
+    native/layout/platform_tiler.cpp
+)
+if(APPLE)
+    list(APPEND HIVE_LAYOUT_SOURCES native/platform/mac/mac_tiler.mm)
+elseif(WIN32)
+    list(APPEND HIVE_LAYOUT_SOURCES native/platform/win/win_tiler.cpp)
+else()
+    list(APPEND HIVE_LAYOUT_SOURCES native/platform/linux/linux_tiler.cpp)
+endif()
+
+add_library(hive_layout STATIC
+    ${HIVE_LAYOUT_SOURCES}
+)
+target_include_directories(hive_layout PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/native/layout)
+target_link_libraries(hive_layout PUBLIC hive_core)
+hive_apply_warnings(hive_layout)
+if(APPLE)
+    target_link_libraries(hive_layout PUBLIC
+        "-framework ApplicationServices"
+        "-framework CoreGraphics"
+        "-framework AppKit"
+        "-framework Foundation"
+    )
+elseif(WIN32)
+    target_link_libraries(hive_layout PUBLIC user32)
+endif()
+
 add_executable(hive-engine
     native/core/main.cpp
 )
-target_link_libraries(hive-engine PRIVATE hive_input hive_stream hive_proxy)
+target_link_libraries(hive-engine PRIVATE hive_input hive_stream hive_proxy hive_layout)
 hive_apply_warnings(hive-engine)
 
 enable_testing()
@@ -189,3 +220,10 @@ add_executable(hive_proxy_tests
 target_link_libraries(hive_proxy_tests PRIVATE hive_proxy)
 hive_apply_warnings(hive_proxy_tests)
 add_test(NAME hive_proxy_tests COMMAND hive_proxy_tests)
+
+add_executable(hive_layout_tests
+    native/tests/test_layout.cpp
+)
+target_link_libraries(hive_layout_tests PRIVATE hive_layout)
+hive_apply_warnings(hive_layout_tests)
+add_test(NAME hive_layout_tests COMMAND hive_layout_tests)

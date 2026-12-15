@@ -838,6 +838,90 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         );
     }
 
+    public Map<String, Object> loadLayoutConfig(String confText, boolean dryRun) throws IOException {
+        Objects.requireNonNull(confText, "confText");
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("conf_text", confText);
+        body.put("dry_run", dryRun);
+        return sendLayoutJsonExpectAck(IpcMessageType.LAYOUT_CONFIG_LOAD, body, HANDSHAKE_TIMEOUT_MS);
+    }
+
+    public Map<String, Object> upsertLayoutMonitor(
+        String monitorId,
+        String nodeId,
+        int x,
+        int y,
+        int width,
+        int height,
+        int dpiScaleMilli,
+        int refreshHz
+    ) throws IOException {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("op", "upsert");
+        body.put("monitor_id", TeleportCommand.validateRequiredLabel(monitorId, "monitorId"));
+        body.put("node_id", TeleportCommand.validateRequiredLabel(nodeId, "nodeId"));
+        body.put("x", x);
+        body.put("y", y);
+        body.put("width", width);
+        body.put("height", height);
+        body.put("dpi_scale_milli", dpiScaleMilli);
+        body.put("refresh_hz", refreshHz);
+        return sendLayoutJsonExpectAck(IpcMessageType.LAYOUT_MONITOR_SET, body, HANDSHAKE_TIMEOUT_MS);
+    }
+
+    public Map<String, Object> removeLayoutMonitor(String monitorId) throws IOException {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("op", "remove");
+        body.put("monitor_id", TeleportCommand.validateRequiredLabel(monitorId, "monitorId"));
+        return sendLayoutJsonExpectAck(IpcMessageType.LAYOUT_MONITOR_SET, body, HANDSHAKE_TIMEOUT_MS);
+    }
+
+    public Map<String, Object> syncLayoutWindow(String op, LayoutWindowSpec spec) throws IOException {
+        Objects.requireNonNull(op, "op");
+        Objects.requireNonNull(spec, "spec");
+        Map<String, Object> body = new LinkedHashMap<>(spec.toMap());
+        body.put("op", op);
+        return sendLayoutJsonExpectAck(IpcMessageType.LAYOUT_WINDOW_SYNC, body, HANDSHAKE_TIMEOUT_MS);
+    }
+
+    public Map<String, Object> dispatchLayout(String dispatcher, String arg, boolean dryRun) throws IOException {
+        Objects.requireNonNull(dispatcher, "dispatcher");
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("dispatcher", dispatcher);
+        body.put("arg", arg == null ? "" : arg);
+        body.put("dry_run", dryRun);
+        return sendLayoutJsonExpectAck(IpcMessageType.LAYOUT_DISPATCH, body, HANDSHAKE_TIMEOUT_MS);
+    }
+
+    public Map<String, Object> getLayoutState(long timeoutMs) throws IOException {
+        return sendProxyEmptyExpectType(
+            IpcMessageType.LAYOUT_STATE_REQ,
+            IpcMessageType.LAYOUT_STATE_RESP,
+            timeoutMs
+        );
+    }
+
+    public Map<String, Object> evalLayoutBezier(String curveName, double x, long timeoutMs) throws IOException {
+        Objects.requireNonNull(curveName, "curveName");
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("curve", curveName);
+        body.put("x", x);
+        return sendProxyJsonExpectType(
+            IpcMessageType.LAYOUT_BEZIER_EVAL_REQ,
+            IpcMessageType.LAYOUT_BEZIER_EVAL_RESP,
+            body,
+            timeoutMs
+        );
+    }
+
+    private Map<String, Object> sendLayoutJsonExpectAck(
+        int msgType,
+        Map<String, Object> body,
+        long timeoutMs
+    ) throws IOException {
+        return sendProxyJsonExpectType(msgType, IpcMessageType.LAYOUT_ACK, body, timeoutMs);
+    }
+
     private Map<String, Object> sendProxyJsonExpectAck(
         int msgType,
         Map<String, Object> body,
