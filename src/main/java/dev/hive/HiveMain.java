@@ -6,6 +6,7 @@ import dev.hive.dashboard.DashboardServer;
 import dev.hive.drivers.Drivers;
 import dev.hive.host.HiveHost;
 import dev.hive.launcher.Launcher;
+import dev.hive.mesh.HiveNode;
 import dev.hive.protocol.LanBenchmarkResult;
 import dev.hive.protocol.Protocol;
 import dev.hive.satellite.HiveSatellite;
@@ -20,6 +21,7 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -79,6 +81,7 @@ public final class HiveMain {
             case "pair" -> cmdPair(args);
             case "host" -> cmdHost(args);
             case "satellite" -> cmdSatellite(args);
+            case "mesh" -> cmdMesh(args);
             case "bench" -> cmdBench(args);
             default -> {
                 System.err.println("Unknown command: " + cmd);
@@ -147,7 +150,34 @@ public final class HiveMain {
         }
 
         boolean tokenUpdated = false;
-        if (role == NodeRole.SATELLITE) {
+        if (role == NodeRole.PEER) {
+            if (hostArg != null) {
+                String validPeer = Security.validateLanPeerIp(hostArg, false);
+                cfg.setPeerIp(validPeer);
+                List<String> peers = new ArrayList<>(cfg.getKnownPeers());
+                if (!peers.contains(validPeer)) {
+                    peers.add(validPeer);
+                }
+                cfg.setKnownPeers(peers);
+            }
+            if (rotateToken || (migrateToken && loaded.hadLegacyOrInvalidToken())) {
+                cfg.setPairToken(Security.randomHex(32));
+                tokenUpdated = true;
+            } else {
+                String token = readSecretToken(
+                    secretConsole,
+                    allowStdinToken,
+                    tokenFileArg != null ? Path.of(tokenFileArg) : null,
+                    reader,
+                    envLookup,
+                    "Paste 64-hex pair_token to join an existing mesh (hidden, blank keeps/generates local): "
+                );
+                if (!token.isEmpty()) {
+                    cfg.setPairToken(Security.validatePairToken(token));
+                    tokenUpdated = true;
+                }
+            }
+        } else if (role == NodeRole.SATELLITE) {
             if (hostArg != null) {
                 cfg.setPeerIp(Security.validateLanPeerIp(hostArg, false));
             } else if (!allowStdinToken) {
@@ -645,6 +675,89 @@ public final class HiveMain {
         return 0;
     }
 
+    private static int cmdMesh(String[] args) throws IOException {
+        String configArg = null;
+        String bindArg = null;
+        List<String> peerArgs = new ArrayList<>();
+        boolean noBroadcast = false;
+
+        for (int i = 1; i < args.length; i++) {
+            switch (args[i]) {
+                case "--config" -> configArg = requireArgValue(args, ++i, "--config");
+                case "--bind" -> bindArg = requireArgValue(args, ++i, "--bind");
+                case "--peer" -> peerArgs.add(requireArgValue(args, ++i, "--peer"));
+                case "--no-broadcast" -> noBroadcast = true;
+                default -> throw new IllegalArgumentException("Unknown option for mesh: " + args[i]);
+            }
+        }
+
+        Path cfgPath = configArg != null ? Path.of(configArg) : HiveConfig.defaultConfigPath();
+        HiveConfig cfg = HiveConfig.load(cfgPath, true).copy();
+        cfg.setRole(NodeRole.PEER);
+        if (bindArg != null) {
+            cfg.setBindAddress(bindArg);
+        }
+        if (noBroadcast) {
+            cfg.setEnableUdpDiscovery(false);
+        }
+        if (!peerArgs.isEmpty()) {
+            List<String> merged = new ArrayList<>(cfg.getKnownPeers());
+            for (String p : peerArgs) {
+                String valid = Security.validateLanPeerIp(p, false);
+                if (!merged.contains(valid)) {
+                    merged.add(valid);
+                }
+            }
+            cfg.setKnownPeers(merged);
+        }
+
+        HiveNode node = new HiveNode(cfg);
+        node.start();
+        for (String peerIp : cfg.getKnownPeers()) {
+            try {
+                node.connectPeer(peerIp, cfg.getRpcPort());
+            } catch (IOException ignored) {
+                // Peer may come online later via discovery or retry
+            }
+        }
+
+        CountDownLatch stopLatch = new CountDownLatch(1);
+        CountDownLatch cleanupDone = new CountDownLatch(1);
+        AtomicBoolean cleanedUp = new AtomicBoolean(false);
+        Runnable cleanup = () -> {
+            if (cleanedUp.compareAndSet(false, true)) {
+                try {
+                    node.close();
+                } finally {
+                    cleanupDone.countDown();
+                }
+            }
+        };
+
+        Thread hook = new Thread(() -> {
+            stopLatch.countDown();
+            try {
+                if (!cleanupDone.await(5L, TimeUnit.SECONDS)) {
+                    cleanup.run();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                cleanup.run();
+            }
+        }, "hive-mesh-sig");
+        Runtime.getRuntime().addShutdownHook(hook);
+
+        try {
+            stopLatch.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            cleanup.run();
+            removeShutdownHookQuietly(hook);
+        }
+        return 0;
+    }
+
     private static int cmdBench(String[] args) throws IOException {
         String target = null;
         String configArg = null;
@@ -788,6 +901,7 @@ public final class HiveMain {
               pair       Interactive pairing wizard (hidden token input via Console)
               host       Run Windows primary host daemon + desktop UI
               satellite  Run macOS satellite daemon
+              mesh       Run symmetric N-node Hive Fabric mesh daemon
               bench      Run authenticated LAN latency + throughput test against a Hive peer
 
             options:
@@ -799,13 +913,16 @@ public final class HiveMain {
         switch (cmd) {
             case "app" -> System.out.println("usage: hive app [--config PATH]");
             case "pair" -> System.out.println(
-                "usage: hive pair --role {host,satellite} [--config PATH] [--host IP] [--migrate-token] [--rotate-token] [--token-stdin] [--token-file PATH]"
+                "usage: hive pair --role {host,satellite,peer} [--config PATH] [--host IP] [--migrate-token] [--rotate-token] [--token-stdin] [--token-file PATH]"
             );
             case "host" -> System.out.println(
                 "usage: hive host [--config PATH] [--peer IP] [--bind IP] [--token TOKEN] [--dashboard-port PORT] [--no-browser] [--no-broadcast]"
             );
             case "satellite" -> System.out.println(
                 "usage: hive satellite [--config PATH] [--host IP] [--bind IP] [--token TOKEN] [--no-broadcast]"
+            );
+            case "mesh" -> System.out.println(
+                "usage: hive mesh [--config PATH] [--bind IP] [--peer IP] [--no-broadcast]"
             );
             case "bench" -> System.out.println(
                 "usage: hive bench <target_ip> [--config PATH] [--token TOKEN] [--port 47823] [--pings 12] [--mb 16]"

@@ -1,0 +1,144 @@
+package dev.hive;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import dev.hive.config.HiveConfig;
+import dev.hive.config.NodeRole;
+import dev.hive.mesh.HiveNode;
+import dev.hive.mesh.LeaderElection;
+import dev.hive.mesh.MonitorRect;
+import dev.hive.mesh.NodeInfo;
+import dev.hive.protocol.SessionKeyExchange;
+import java.io.IOException;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
+import org.junit.jupiter.api.Test;
+
+final class HiveNodeIntegrationTest {
+    private static final String TOKEN = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    @Test
+    void threeLoopbackMeshNodesConnectExchangeKeysElectLeaderAndReplicateTopology() throws Exception {
+        AtomicLong clock = new AtomicLong(1_000_000_000L);
+
+        HiveConfig cfgA = new HiveConfig();
+        cfgA.setRole(NodeRole.PEER);
+        cfgA.setNodeId("0000000000000001");
+        cfgA.setNodeName("Node-A");
+        cfgA.setPairToken(TOKEN);
+
+        HiveConfig cfgB = new HiveConfig();
+        cfgB.setRole(NodeRole.PEER);
+        cfgB.setNodeId("0000000000000002");
+        cfgB.setNodeName("Node-B");
+        cfgB.setPairToken(TOKEN);
+
+        HiveConfig cfgC = new HiveConfig();
+        cfgC.setRole(NodeRole.PEER);
+        cfgC.setNodeId("0000000000000003");
+        cfgC.setNodeName("Node-C");
+        cfgC.setPairToken(TOKEN);
+
+        try (
+            HiveNode nodeA = new HiveNode(cfgA, true, clock::get, false);
+            HiveNode nodeB = new HiveNode(cfgB, true, clock::get, false);
+            HiveNode nodeC = new HiveNode(cfgC, true, clock::get, false)
+        ) {
+            int[] portsA = nodeA.startLoopbackServers();
+            int[] portsB = nodeB.startLoopbackServers();
+            int[] portsC = nodeC.startLoopbackServers();
+
+            SessionKeyExchange.SessionKeys kAb = nodeA.connectPeer("127.0.0.1", portsB[0]);
+            SessionKeyExchange.SessionKeys kAc = nodeA.connectPeer("127.0.0.1", portsC[0]);
+            SessionKeyExchange.SessionKeys kBc = nodeB.connectPeer("127.0.0.1", portsC[0]);
+
+            assertTrue(SessionKeyExchange.verifySessionId(
+                kAb.sessionIdHex(),
+                nodeB.getSessionKeys("0000000000000001").orElseThrow().sessionIdHex()
+            ));
+            assertTrue(SessionKeyExchange.verifySessionId(
+                kAc.sessionIdHex(),
+                nodeC.getSessionKeys("0000000000000001").orElseThrow().sessionIdHex()
+            ));
+            assertTrue(SessionKeyExchange.verifySessionId(
+                kBc.sessionIdHex(),
+                nodeC.getSessionKeys("0000000000000002").orElseThrow().sessionIdHex()
+            ));
+
+            LeaderElection.ElectionSnapshot snapA = nodeA.tickElection();
+            assertTrue(snapA.localLeader());
+            assertEquals("0000000000000001", snapA.leaderNodeId());
+
+            MonitorRect monA = new MonitorRect(
+                "0000000000000001", "disp-1", "Main", 0, 0, 2560, 1440,
+                0.0, 0.0, 597.0, 336.0, 1.0, 144, true, false
+            );
+            nodeA.updateLocalMonitors(List.of(monA));
+            long revB = nodeA.pushTopologyToPeer("127.0.0.1", portsB[0]);
+            long revC = nodeA.pushTopologyToPeer("127.0.0.1", portsC[0]);
+
+            assertEquals(1L, revB);
+            assertEquals(1L, revC);
+            assertEquals(1, nodeB.allMonitorsSnapshot().size());
+            assertEquals(1, nodeC.allMonitorsSnapshot().size());
+        }
+    }
+
+    @Test
+    void enforcesPeerIpValidationHelloFilteringAndAntiReflection() throws Exception {
+        AtomicLong clock = new AtomicLong(1_000_000_000L);
+        HiveConfig cfgA = new HiveConfig();
+        cfgA.setRole(NodeRole.PEER);
+        cfgA.setNodeId("0000000000000001");
+        cfgA.setNodeName("Node-A");
+        cfgA.setPairToken(TOKEN);
+
+        try (HiveNode nodeA = new HiveNode(cfgA, true, clock::get, false)) {
+            int[] portsA = nodeA.startLoopbackServers();
+
+            // Disallowed public IP rejected at top of handleRpc
+            assertThrows(IllegalArgumentException.class, () -> nodeA.handleRpc("status", Map.of(), "8.8.8.8"));
+            assertThrows(IllegalArgumentException.class, () -> nodeA.handleRpc("status", Map.of(), "169.254.169.254"));
+
+            // handleMeshHello uses validated peerIp as primaryIp and filters disallowed candidate_ips
+            nodeA.handleRpc(
+                "mesh_hello",
+                Map.of(
+                    "node_id", "0000000000000002",
+                    "node_name", "Peer-2",
+                    "primary_ip", "8.8.8.8",
+                    "candidate_ips", List.of("8.8.8.8", "10.0.0.5", "127.0.0.1"),
+                    "rpc_port", 47821,
+                    "bench_port", 47823,
+                    "udp_media_port", 0,
+                    "udp_input_port", 48001
+                ),
+                "127.0.0.1"
+            );
+            NodeInfo peer2 = nodeA.getOnlinePeers().stream()
+                .filter(p -> p.nodeId().equals("0000000000000002"))
+                .findFirst()
+                .orElseThrow();
+            assertEquals("127.0.0.1", peer2.primaryIp());
+            assertEquals(List.of("10.0.0.5", "127.0.0.1"), peer2.candidateIps());
+
+            // Invalid ports in mesh_hello are rejected
+            assertThrows(IllegalArgumentException.class, () -> nodeA.handleRpc(
+                "mesh_hello",
+                Map.of("node_id", "0000000000000003", "rpc_port", 0, "bench_port", 47823),
+                "127.0.0.1"
+            ));
+            assertThrows(IllegalArgumentException.class, () -> nodeA.handleRpc(
+                "mesh_hello",
+                Map.of("node_id", "0000000000000003", "rpc_port", 47821, "bench_port", 47823, "udp_media_port", 70000),
+                "127.0.0.1"
+            ));
+
+            // Anti-reflection: calling our own RpcServer uses rpcServer.getInstanceId() and is rejected
+            assertThrows(IOException.class, () -> nodeA.connectPeer("127.0.0.1", portsA[0]));
+        }
+    }
+}

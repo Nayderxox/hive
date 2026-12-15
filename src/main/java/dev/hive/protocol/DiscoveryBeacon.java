@@ -36,9 +36,11 @@ public final class DiscoveryBeacon implements AutoCloseable {
     private final int port;
     private final String role;
     private final String nodeName;
+    private final String nodeId;
     private final HiveCrypto.KeyRing keyRing;
     private final int rpcPort;
     private final int benchPort;
+    private final boolean allowSameRole;
     private final PeerListener onPeer;
     private final byte[] instanceId = Security.randomBytes(8);
     private final CountDownLatch stopLatch = new CountDownLatch(1);
@@ -55,12 +57,28 @@ public final class DiscoveryBeacon implements AutoCloseable {
         int benchPort,
         PeerListener onPeer
     ) {
+        this(port, role, nodeName, "", token, rpcPort, benchPort, false, onPeer);
+    }
+
+    public DiscoveryBeacon(
+        int port,
+        String role,
+        String nodeName,
+        String nodeId,
+        String token,
+        int rpcPort,
+        int benchPort,
+        boolean allowSameRole,
+        PeerListener onPeer
+    ) {
         this.keyRing = HiveCrypto.KeyRing.forToken(token);
         this.port = Security.validateTcpPort(port);
         this.role = Objects.requireNonNull(role, "role");
         this.nodeName = Security.sanitizeNodeName(nodeName);
+        this.nodeId = (nodeId == null || nodeId.isEmpty()) ? "" : Security.validateNodeId(nodeId);
         this.rpcPort = Security.validateTcpPort(rpcPort);
         this.benchPort = Security.validateTcpPort(benchPort);
+        this.allowSameRole = allowSameRole;
         this.onPeer = Objects.requireNonNull(onPeer, "onPeer");
     }
 
@@ -106,7 +124,8 @@ public final class DiscoveryBeacon implements AutoCloseable {
                     replayCache,
                     "disc"
                 );
-                if (!HiveCrypto.MAGIC.equals(body.get("magic")) || role.equals(body.get("role"))) {
+                if (!HiveCrypto.MAGIC.equals(body.get("magic"))
+                    || (!allowSameRole && role.equals(body.get("role")))) {
                     continue;
                 }
                 int discoveredRpc = Json.asInt(body.get("rpc_port"), -1);
@@ -129,6 +148,10 @@ public final class DiscoveryBeacon implements AutoCloseable {
                 body.put("magic", HiveCrypto.MAGIC);
                 body.put("role", role);
                 body.put("node_name", nodeName);
+                if (!nodeId.isEmpty()) {
+                    body.put("node_id", nodeId);
+                    body.put("protocol_version", allowSameRole ? HiveCrypto.MAGIC_V5 : HiveCrypto.MAGIC);
+                }
                 body.put("rpc_port", rpcPort);
                 body.put("bench_port", benchPort);
 

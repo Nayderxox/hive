@@ -5,7 +5,8 @@ import java.util.Locale;
 /** Execution role for a Hive node. */
 public enum NodeRole {
     HOST("host"),
-    SATELLITE("satellite");
+    SATELLITE("satellite"),
+    PEER("peer");
 
     private final String wireValue;
 
@@ -27,6 +28,6 @@ public enum NodeRole {
                 return r;
             }
         }
-        throw new IllegalArgumentException("Invalid role (expected 'host' or 'satellite'): " + raw);
+        throw new IllegalArgumentException("Invalid role (expected 'host', 'satellite', or 'peer'): " + raw);
     }
 }
