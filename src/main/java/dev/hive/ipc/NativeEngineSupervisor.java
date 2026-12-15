@@ -260,6 +260,10 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         if (peerPort < 0 || peerPort > 65535) {
             throw new IllegalArgumentException("peerPort must be in 0..65535");
         }
+        boolean hasPeerIp = peerIp != null && !peerIp.isBlank();
+        if (hasPeerIp != (peerPort > 0)) {
+            throw new IllegalArgumentException("peerIp and peerPort must both be set or both omitted");
+        }
         if (sessionEpoch < 0L || sessionEpoch > 0xFFFFFFFFL) {
             throw new IllegalArgumentException("sessionEpoch must fit in uint32");
         }
@@ -369,6 +373,10 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         }
         if (peerPort < 0 || peerPort > 65535) {
             throw new IllegalArgumentException("peerPort must be in 0..65535");
+        }
+        boolean hasPeerIp = peerIp != null && !peerIp.isBlank();
+        if (hasPeerIp != (peerPort > 0)) {
+            throw new IllegalArgumentException("peerIp and peerPort must both be set or both omitted");
         }
         if (sessionEpoch < 0L || sessionEpoch > 0xFFFFFFFFL) {
             throw new IllegalArgumentException("sessionEpoch must fit in uint32");

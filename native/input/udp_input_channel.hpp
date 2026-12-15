@@ -23,6 +23,15 @@ public:
     UdpInputChannel(const UdpInputChannel&) = delete;
     UdpInputChannel& operator=(const UdpInputChannel&) = delete;
 
+    // Pre-validates bind_ip and optional peer endpoint (including address family match)
+    // without mutating socket or key state.
+    static bool can_bind_and_peer(
+        std::string_view bind_ip,
+        std::string_view peer_ip,
+        uint16_t peer_port,
+        bool allow_loopback
+    );
+
     // Binds a non-blocking UDP socket on bind_ip:port (port=0 picks ephemeral).
     // bind_ip may be "0.0.0.0", "::", a private LAN IP, or loopback when allow_loopback=true.
     bool bind_local(std::string_view bind_ip, uint16_t port, bool allow_loopback, uint16_t* out_bound_port = nullptr);

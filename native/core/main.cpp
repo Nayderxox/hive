@@ -573,6 +573,16 @@ int main(int argc, char** argv) {
                 }
                 continue;
             }
+            if (!hive::input::UdpInputChannel::can_bind_and_peer(
+                    bind_ip,
+                    peer_ip,
+                    static_cast<uint16_t>(peer_port_raw),
+                    allow_loopback)) {
+                if (!send_error(client, "Invalid or disallowed UDP bind or peer endpoint")) {
+                    break;
+                }
+                continue;
+            }
 
             uint16_t bound_port = 0;
             if (!udp_channel.bind_local(bind_ip, static_cast<uint16_t>(listen_port_raw), allow_loopback, &bound_port)) {
@@ -585,7 +595,6 @@ int main(int argc, char** argv) {
             if (!peer_ip.empty() || peer_port_raw > 0ULL) {
                 if (!udp_channel.set_peer(peer_ip, static_cast<uint16_t>(peer_port_raw), allow_loopback)) {
                     udp_channel.close_socket();
-                    udp_channel.clear_keys();
                     if (!send_error(client, "Invalid or disallowed UDP peer endpoint")) {
                         break;
                     }
@@ -723,6 +732,16 @@ int main(int argc, char** argv) {
                 }
                 continue;
             }
+            if (!hive::stream::UdpMediaChannel::can_bind_and_peer(
+                    bind_ip,
+                    peer_ip,
+                    static_cast<uint16_t>(peer_port_raw),
+                    allow_loopback)) {
+                if (!send_error(client, "Invalid or disallowed UDP media bind or peer endpoint")) {
+                    break;
+                }
+                continue;
+            }
 
             uint16_t bound_port = 0;
             if (!media_channel.bind_local(bind_ip, static_cast<uint16_t>(listen_port_raw), allow_loopback, &bound_port)) {
@@ -735,7 +754,6 @@ int main(int argc, char** argv) {
             if (!peer_ip.empty() || peer_port_raw > 0ULL) {
                 if (!media_channel.set_peer(peer_ip, static_cast<uint16_t>(peer_port_raw), allow_loopback)) {
                     media_channel.close_socket();
-                    media_channel.clear_keys();
                     if (!send_error(client, "Invalid or disallowed UDP media peer endpoint")) {
                         break;
                     }

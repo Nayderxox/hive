@@ -264,7 +264,7 @@ bool FrameReassembler::ingest_shard(
         len_bytes[i] = completed.shards[s_idx][s_off];
     }
     const uint32_t orig_frame_len = load32_be(len_bytes);
-    if (orig_frame_len > capacity - 4U || orig_frame_len > kMaxFrameBytes) {
+    if (orig_frame_len == 0U || orig_frame_len > capacity - 4U || orig_frame_len > kMaxFrameBytes) {
         ++frames_dropped_incomplete_;
         return false;
     }

@@ -257,6 +257,47 @@ uintptr_t UdpInputChannel::native_handle() const {
 #endif
 }
 
+bool UdpInputChannel::can_bind_and_peer(
+    std::string_view bind_ip,
+    std::string_view peer_ip,
+    uint16_t peer_port,
+    bool allow_loopback
+) {
+    if (!is_allowed_bind_ip(bind_ip, allow_loopback)) {
+        return false;
+    }
+    std::string bind_str(bind_ip);
+    int bind_family = AF_UNSPEC;
+    in_addr v4{};
+    in6_addr v6{};
+    if (::inet_pton(AF_INET, bind_str.c_str(), &v4) == 1) {
+        bind_family = AF_INET;
+    } else if (::inet_pton(AF_INET6, bind_str.c_str(), &v6) == 1) {
+        bind_family = AF_INET6;
+    } else {
+        return false;
+    }
+
+    if (!peer_ip.empty() || peer_port > 0U) {
+        if (peer_port == 0U || !is_allowed_peer_ip(peer_ip, allow_loopback)) {
+            return false;
+        }
+        std::string peer_str(peer_ip);
+        int peer_family = AF_UNSPEC;
+        if (::inet_pton(AF_INET, peer_str.c_str(), &v4) == 1) {
+            peer_family = AF_INET;
+        } else if (::inet_pton(AF_INET6, peer_str.c_str(), &v6) == 1) {
+            peer_family = AF_INET6;
+        } else {
+            return false;
+        }
+        if (peer_family != bind_family) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool UdpInputChannel::bind_local(
     std::string_view bind_ip,
     uint16_t port,
@@ -264,7 +305,6 @@ bool UdpInputChannel::bind_local(
     uint16_t* out_bound_port
 ) {
     std::lock_guard<std::mutex> lock(mutex_);
-    close_socket_locked();
     if (!is_allowed_bind_ip(bind_ip, allow_loopback)) {
         return false;
     }
@@ -299,32 +339,33 @@ bool UdpInputChannel::bind_local(
     if (WSAStartup(MAKEWORD(2, 2), &wsa_data) != 0) {
         return false;
     }
-    wsa_initialized_ = true;
 
     SOCKET s = ::socket(family, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET) {
-        close_socket_locked();
+        WSACleanup();
         return false;
     }
     u_long nonblock = 1;
     if (ioctlsocket(s, FIONBIO, &nonblock) != 0) {
         closesocket(s);
-        close_socket_locked();
+        WSACleanup();
         return false;
     }
     if (::bind(s, reinterpret_cast<const sockaddr*>(&ss), static_cast<int>(ss_len)) == SOCKET_ERROR) {
         closesocket(s);
-        close_socket_locked();
+        WSACleanup();
         return false;
     }
     sockaddr_storage bound_ss{};
-    int bound_len = sizeof(bound_ss);
+    int bound_len = static_cast<int>(sizeof(bound_ss));
     if (::getsockname(s, reinterpret_cast<sockaddr*>(&bound_ss), &bound_len) == SOCKET_ERROR) {
         closesocket(s);
-        close_socket_locked();
+        WSACleanup();
         return false;
     }
+    close_socket_locked();
     sock_ = static_cast<uintptr_t>(s);
+    wsa_initialized_ = true;
 #else
     int fd = ::socket(family, SOCK_DGRAM, 0);
     if (fd < 0) {
@@ -345,6 +386,7 @@ bool UdpInputChannel::bind_local(
         ::close(fd);
         return false;
     }
+    close_socket_locked();
     fd_ = fd;
 #endif
 

@@ -544,6 +544,36 @@ final class IpcFrameAndSupervisorTest {
             );
 
             assertThrows(
+                IllegalArgumentException.class,
+                () -> senderSup.configureUdpStream(
+                    keys.sessionIdHex(),
+                    "127.0.0.1",
+                    0,
+                    "127.0.0.1",
+                    0,
+                    2L,
+                    true,
+                    1200,
+                    2
+                )
+            );
+
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> senderSup.configureUdpStream(
+                    keys.sessionIdHex(),
+                    "127.0.0.1",
+                    0,
+                    null,
+                    rxPort,
+                    2L,
+                    true,
+                    1200,
+                    2
+                )
+            );
+
+            assertThrows(
                 IOException.class,
                 () -> senderSup.configureUdpStream(
                     keys.sessionIdHex(),

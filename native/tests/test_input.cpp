@@ -253,6 +253,9 @@ void test_game_guard_and_sink_suppression() {
 void test_udp_reconfigure_epoch_and_tailscale_cgnat() {
     expect(hive::input::is_allowed_peer_ip("100.64.0.1", false), "Tailscale CGNAT 100.64.0.1 allowed");
     expect(!hive::input::is_allowed_peer_ip("100.128.0.1", false), "100.128.0.1 outside CGNAT rejected");
+    expect(hive::input::UdpInputChannel::can_bind_and_peer("127.0.0.1", "127.0.0.1", 5555, true), "valid loopback pair");
+    expect(!hive::input::UdpInputChannel::can_bind_and_peer("127.0.0.1", "127.0.0.1", 0, true), "reject peer_ip with port 0");
+    expect(!hive::input::UdpInputChannel::can_bind_and_peer("::", "127.0.0.1", 5555, true), "reject IPv6/IPv4 mismatch");
 
     uint8_t key[32];
     for (size_t i = 0; i < 32; ++i) {
@@ -260,6 +263,10 @@ void test_udp_reconfigure_epoch_and_tailscale_cgnat() {
     }
 
     hive::input::UdpInputChannel ch;
+    uint16_t bound_port = 0;
+    expect(ch.bind_local("127.0.0.1", 0, true, &bound_port), "bind_local succeeds");
+    expect(!ch.bind_local("8.8.8.8", 0, true), "rejected public bind_ip fails");
+    expect(ch.is_bound() && ch.bound_port() == bound_port, "live input socket preserved after failed bind_local");
     expect(ch.configure_keys(key, 5U), "initial configure_keys succeeds");
 
     hive::input::InputEvent ev;

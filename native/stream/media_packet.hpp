@@ -57,7 +57,7 @@ class FrameReassembler {
 public:
     static constexpr size_t kMaxInFlightFrames = 8;
     static constexpr size_t kCompletedWindowSize = 32;
-    static constexpr uint32_t kMaxFrameAdvance = 8;
+    static constexpr uint32_t kMaxFrameAdvance = 32;
 
     void reset();
 

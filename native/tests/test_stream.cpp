@@ -392,6 +392,79 @@ void test_multithread_seal_unique_nonces() {
     expect(*unique_seqs.begin() == 1ULL && *unique_seqs.rbegin() == static_cast<uint64_t>(expected), "mt monotonic 1..N");
 }
 
+void test_endpoint_precheck_and_interleaved_streams() {
+    using hive::stream::UdpMediaChannel;
+    expect(UdpMediaChannel::can_bind_and_peer("127.0.0.1", "127.0.0.1", 5000, true), "loopback pair allowed");
+    expect(UdpMediaChannel::can_bind_and_peer("0.0.0.0", "", 0, false), "receive-only wildcard allowed");
+    expect(!UdpMediaChannel::can_bind_and_peer("127.0.0.1", "127.0.0.1", 0, true), "reject peer_ip with port 0");
+    expect(!UdpMediaChannel::can_bind_and_peer("127.0.0.1", "", 5000, true), "reject empty peer_ip with port");
+    expect(!UdpMediaChannel::can_bind_and_peer("127.0.0.1", "8.8.8.8", 5000, true), "reject public peer_ip");
+    expect(!UdpMediaChannel::can_bind_and_peer("::", "127.0.0.1", 5000, true), "reject IPv6/IPv4 family mismatch");
+
+    // Failed bind_local must not tear down an active socket or reset keys/send_seq_
+    std::array<uint8_t, 32> key{};
+    key.fill(0x5AU);
+    UdpMediaChannel tx;
+    uint16_t orig_port = 0;
+    expect(tx.bind_local("127.0.0.1", 0, true, &orig_port), "initial bind_local");
+    expect(tx.configure_keys(key.data(), 3U), "initial configure_keys");
+    tx.set_stream_params(1200U, 2U);
+
+    const std::vector<uint8_t> small = make_pattern(64U, 1U);
+    std::vector<std::vector<uint8_t>> p1;
+    expect(tx.seal_frame(hive::stream::StreamKind::kAudioOpus, 0U, small.data(), small.size(), 0U, nullptr, p1), "seal p1");
+    const uint64_t seq1 = load64_be(p1[0].data() + 8);
+
+    expect(!tx.bind_local("8.8.8.8", 0, true), "disallowed public bind_ip rejected");
+    expect(tx.is_bound() && tx.bound_port() == orig_port, "live socket intact after failed bind_local");
+    std::vector<std::vector<uint8_t>> p2;
+    expect(tx.seal_frame(hive::stream::StreamKind::kAudioOpus, 0U, small.data(), small.size(), 0U, nullptr, p2), "seal p2");
+    expect(load64_be(p2[0].data() + 8) == seq1 + 1ULL, "send_seq_ preserved after failed bind_local");
+
+    // 12 interleaved single-shard audio/cursor frames must not evict an in-flight multi-shard video frame
+    UdpMediaChannel rx;
+    expect(rx.configure_keys(key.data(), 3U), "rx configure_keys");
+    const std::vector<uint8_t> video = make_pattern(4800U, 11U);  // k=5, m=2 at 1200B MTU
+    std::vector<std::vector<uint8_t>> video_pkts;
+    expect(
+        tx.seal_frame(hive::stream::StreamKind::kVideoMain, hive::stream::kFrameFlagKeyframe, video.data(), video.size(), 2U, nullptr, video_pkts),
+        "seal multi-shard video frame"
+    );
+    expect(video_pkts.size() == 7U, "video frame has 5 data + 2 parity shards");
+
+    // Deliver first 3 data shards of video frame
+    for (size_t i = 0; i < 3U; ++i) {
+        bool ready = false;
+        hive::stream::AssembledFrame out;
+        expect(rx.ingest_packet(video_pkts[i].data(), video_pkts[i].size(), ready, out), "ingest initial video shard");
+        expect(!ready, "video frame not yet complete");
+    }
+
+    // Interleave 12 complete single-shard audio/cursor frames ahead of remaining video shards
+    for (int i = 0; i < 12; ++i) {
+        std::vector<std::vector<uint8_t>> tiny_pkts;
+        const auto kind = (i % 2 == 0) ? hive::stream::StreamKind::kAudioOpus : hive::stream::StreamKind::kCursorSprite;
+        expect(tx.seal_frame(kind, 0U, small.data(), small.size(), 0U, nullptr, tiny_pkts), "seal interleaved frame");
+        bool ready = false;
+        hive::stream::AssembledFrame out;
+        expect(rx.ingest_packet(tiny_pkts[0].data(), tiny_pkts[0].size(), ready, out), "ingest interleaved frame");
+        expect(ready && out.payload == small, "interleaved frame completed cleanly");
+    }
+
+    // Deliver 2 parity shards (dropping data shards 3 and 4) -> video frame must survive & FEC-recover!
+    bool video_ready = false;
+    hive::stream::AssembledFrame video_out;
+    for (size_t i = 5U; i < 7U; ++i) {
+        bool ready = false;
+        expect(rx.ingest_packet(video_pkts[i].data(), video_pkts[i].size(), ready, video_out), "ingest parity video shard");
+        if (ready) {
+            video_ready = true;
+        }
+    }
+    expect(video_ready, "in-flight video frame survived 12 interleaved audio/cursor frames");
+    expect(video_out.recovered_via_fec && video_out.payload == video, "interleaved video FEC payload bit-exact");
+}
+
 }  // namespace
 
 int main() {
@@ -399,6 +472,7 @@ int main() {
     test_mtu_and_loopback();
     test_fec_recovery_tamper_replay_and_epoch();
     test_multithread_seal_unique_nonces();
+    test_endpoint_precheck_and_interleaved_streams();
 
     if (failures > 0) {
         std::cerr << "hive_stream_tests FAILED (" << failures << " failures)\n";
