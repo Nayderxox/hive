@@ -286,4 +286,101 @@ final class IpcFrameAndSupervisorTest {
             }
         }
     }
+
+    @Test
+    void setInputTargetRejectsQuotesAndBackslashesInDisplayId(@TempDir Path tempDir) {
+        NativeEngineSupervisor supervisor = new NativeEngineSupervisor(
+            Path.of("/nonexistent/hive-engine"),
+            tempDir,
+            new long[] {50L}
+        );
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> supervisor.setInputTarget("0000000000000002", "disp\"1", "sink", true)
+        );
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> supervisor.setInputTarget("0000000000000002", "disp\\1", "sink", true)
+        );
+    }
+
+    @Test
+    void liveEncryptedUdpLoopbackBetweenTwoEngines(@TempDir Path tempDir) throws Exception {
+        Optional<Path> enginePath = NativeEngineLocator.findDefault();
+        Assumptions.assumeTrue(enginePath.isPresent(), "hive-engine binary not built");
+
+        SessionKeyExchange.EphemeralKeyPair alice = SessionKeyExchange.generateEphemeralKeyPair();
+        SessionKeyExchange.EphemeralKeyPair bob = SessionKeyExchange.generateEphemeralKeyPair();
+        byte[] secret = SessionKeyExchange.computeSharedSecret(
+            alice.keyPair().getPrivate(),
+            bob.x509PublicKey()
+        );
+        SessionKeyExchange.SessionKeys keys = SessionKeyExchange.deriveSessionKeys(
+            TOKEN,
+            secret,
+            alice.x509PublicKey(),
+            bob.x509PublicKey(),
+            Security.randomBytes(16),
+            Security.randomBytes(16),
+            System.nanoTime(),
+            SessionKeyExchange.DEFAULT_SESSION_TTL_NANOS
+        );
+
+        Path sinkDir = Files.createDirectories(tempDir.resolve("sink"));
+        Path capDir = Files.createDirectories(tempDir.resolve("capture"));
+
+        try (
+            NativeEngineSupervisor sinkSup = new NativeEngineSupervisor(enginePath.get(), sinkDir, new long[] {50L});
+            NativeEngineSupervisor capSup = new NativeEngineSupervisor(enginePath.get(), capDir, new long[] {50L})
+        ) {
+            sinkSup.start();
+            capSup.start();
+
+            sinkSup.pushSessionKeys("0000000000000002", keys);
+            capSup.pushSessionKeys("0000000000000001", keys);
+
+            Map<String, Object> sinkUdp = sinkSup.configureUdpInput(
+                keys.sessionIdHex(),
+                "127.0.0.1",
+                0,
+                null,
+                0,
+                1L,
+                true
+            );
+            int sinkPort = ((Number) sinkUdp.get("listen_port")).intValue();
+            assertTrue(sinkPort > 0);
+
+            capSup.configureUdpInput(
+                keys.sessionIdHex(),
+                "127.0.0.1",
+                0,
+                "127.0.0.1",
+                sinkPort,
+                1L,
+                true
+            );
+
+            sinkSup.setInputTarget("0000000000000002", "display-1", "sink", true);
+            capSup.setInputTarget("0000000000000001", "display-1", "capture", true);
+
+            boolean sent = capSup.sendInputEvent(
+                new InputEvent(777L, InputEvent.Type.KEY_DOWN, 0, 0, 0, 0, 0x04, 0),
+                true
+            );
+            assertTrue(sent, "Capture engine must send encrypted UDP packet");
+
+            long injected = 0L;
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3L);
+            while (System.nanoTime() < deadline) {
+                Map<String, Object> stats = sinkSup.getInputStats(1000L);
+                injected = ((Number) stats.get("events_injected")).longValue();
+                if (injected >= 1L) {
+                    break;
+                }
+                Thread.sleep(20L);
+            }
+            assertEquals(1L, injected, "Sink engine must decrypt and inject UDP input event");
+        }
+    }
 }

@@ -49,6 +49,14 @@ bool UnixIpcClient::is_connected() const {
 #endif
 }
 
+uintptr_t UnixIpcClient::native_handle() const {
+#ifdef _WIN32
+    return sock_;
+#else
+    return fd_ >= 0 ? static_cast<uintptr_t>(fd_) : ~uintptr_t{0};
+#endif
+}
+
 void UnixIpcClient::close_socket() {
 #ifdef _WIN32
     if (sock_ != static_cast<uintptr_t>(INVALID_SOCKET)) {

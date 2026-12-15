@@ -1,5 +1,7 @@
 #include "input_sink.hpp"
+#include "hid_keymap.hpp"
 
+#include <algorithm>
 #include <utility>
 
 #if defined(_WIN32)
@@ -78,15 +80,19 @@ bool InputSink::platform_inject(const InputEvent& ev) const {
     INPUT inp{};
     switch (ev.type) {
         case InputEventType::kMouseMoveAbs: {
-            const int screen_w = GetSystemMetrics(SM_CXSCREEN);
-            const int screen_h = GetSystemMetrics(SM_CYSCREEN);
-            if (screen_w <= 1 || screen_h <= 1) {
+            const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if (vw <= 1 || vh <= 1) {
                 return false;
             }
+            const long long nx = ((static_cast<long long>(ev.x) - vx) * 65535LL) / (vw - 1);
+            const long long ny = ((static_cast<long long>(ev.y) - vy) * 65535LL) / (vh - 1);
             inp.type = INPUT_MOUSE;
-            inp.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
-            inp.mi.dx = static_cast<LONG>((static_cast<long long>(ev.x) * 65535LL) / (screen_w - 1));
-            inp.mi.dy = static_cast<LONG>((static_cast<long long>(ev.y) * 65535LL) / (screen_h - 1));
+            inp.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+            inp.mi.dx = static_cast<LONG>(std::clamp(nx, 0LL, 65535LL));
+            inp.mi.dy = static_cast<LONG>(std::clamp(ny, 0LL, 65535LL));
             return SendInput(1, &inp, sizeof(INPUT)) == 1;
         }
         case InputEventType::kMouseMoveRel:
@@ -116,11 +122,16 @@ bool InputSink::platform_inject(const InputEvent& ev) const {
             inp.mi.mouseData = static_cast<DWORD>(ev.dy);
             return SendInput(1, &inp, sizeof(INPUT)) == 1;
         case InputEventType::kKeyDown:
-        case InputEventType::kKeyUp:
+        case InputEventType::kKeyUp: {
+            const uint16_t vk = hid_usage_to_win_vk(ev.code);
+            if (vk == 0U) {
+                return false;
+            }
             inp.type = INPUT_KEYBOARD;
-            inp.ki.wVk = static_cast<WORD>(ev.code & 0xFFFFU);
+            inp.ki.wVk = static_cast<WORD>(vk);
             inp.ki.dwFlags = ev.type == InputEventType::kKeyUp ? KEYEVENTF_KEYUP : 0;
             return SendInput(1, &inp, sizeof(INPUT)) == 1;
+        }
         default:
             return false;
     }
@@ -131,24 +142,40 @@ bool InputSink::platform_inject(const InputEvent& ev) const {
         case InputEventType::kMouseMoveAbs:
             cg_ev = CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
             break;
-        case InputEventType::kMouseMoveRel:
-            cg_ev = CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+        case InputEventType::kMouseMoveRel: {
+            CGEventRef cur = CGEventCreate(nullptr);
+            if (cur == nullptr) {
+                return false;
+            }
+            const CGPoint cur_pt = CGEventGetLocation(cur);
+            CFRelease(cur);
+            const CGPoint next_pt = CGPointMake(
+                cur_pt.x + static_cast<CGFloat>(ev.dx),
+                cur_pt.y + static_cast<CGFloat>(ev.dy)
+            );
+            cg_ev = CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved, next_pt, kCGMouseButtonLeft);
             if (cg_ev != nullptr) {
                 CGEventSetIntegerValueField(cg_ev, kCGMouseEventDeltaX, ev.dx);
                 CGEventSetIntegerValueField(cg_ev, kCGMouseEventDeltaY, ev.dy);
             }
             break;
+        }
         case InputEventType::kMouseButtonDown:
         case InputEventType::kMouseButtonUp: {
             const bool down = ev.type == InputEventType::kMouseButtonDown;
-            CGEventType cg_type = down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp;
+            CGEventType cg_type = kCGEventLeftMouseDown;
             CGMouseButton btn = kCGMouseButtonLeft;
-            if (ev.code == 2U) {
+            if (ev.code == 1U) {
+                cg_type = down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp;
+                btn = kCGMouseButtonLeft;
+            } else if (ev.code == 2U) {
                 cg_type = down ? kCGEventRightMouseDown : kCGEventRightMouseUp;
                 btn = kCGMouseButtonRight;
             } else if (ev.code == 3U) {
                 cg_type = down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
                 btn = kCGMouseButtonCenter;
+            } else {
+                return false;
             }
             cg_ev = CGEventCreateMouseEvent(nullptr, cg_type, pt, btn);
             break;
@@ -163,13 +190,18 @@ bool InputSink::platform_inject(const InputEvent& ev) const {
             );
             break;
         case InputEventType::kKeyDown:
-        case InputEventType::kKeyUp:
+        case InputEventType::kKeyUp: {
+            const int32_t keycode = hid_usage_to_mac_keycode(ev.code);
+            if (keycode < 0) {
+                return false;
+            }
             cg_ev = CGEventCreateKeyboardEvent(
                 nullptr,
-                static_cast<CGKeyCode>(ev.code & 0xFFFFU),
+                static_cast<CGKeyCode>(keycode),
                 ev.type == InputEventType::kKeyDown
             );
             break;
+        }
         default:
             return false;
     }

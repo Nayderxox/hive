@@ -209,11 +209,14 @@ public final class NativeEngineSupervisor implements AutoCloseable {
     public void setInputTarget(String targetNodeId, String displayId, String mode, boolean dryRun)
         throws IOException {
         String validPeerId = Security.validateNodeId(targetNodeId);
-        Objects.requireNonNull(displayId, "displayId");
+        String validDisplayId = Security.validateCliLabel(displayId, "display_id", false);
+        if (validDisplayId.indexOf('"') >= 0 || validDisplayId.indexOf('\\') >= 0) {
+            throw new IllegalArgumentException("display_id cannot contain quotes or backslashes");
+        }
         Objects.requireNonNull(mode, "mode");
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("target_node_id", validPeerId);
-        body.put("display_id", displayId);
+        body.put("display_id", validDisplayId);
         body.put("mode", mode);
         body.put("dry_run", dryRun);
         byte[] jsonBytes = Json.stringify(body).getBytes(StandardCharsets.UTF_8);
@@ -227,6 +230,52 @@ public final class NativeEngineSupervisor implements AutoCloseable {
             if (ack.type() != IpcMessageType.INPUT_TARGET_ACK) {
                 throw new IOException("Unexpected INPUT_TARGET_ACK type=" + ack.type());
             }
+        }
+    }
+
+    public Map<String, Object> configureUdpInput(
+        String sessionId,
+        String bindIp,
+        int listenPort,
+        String peerIp,
+        int peerPort,
+        long sessionEpoch,
+        boolean allowLoopback
+    ) throws IOException {
+        String validSessionId = Security.validateCliLabel(sessionId, "session_id", false);
+        if (listenPort < 0 || listenPort > 65535) {
+            throw new IllegalArgumentException("listenPort must be in 0..65535");
+        }
+        if (peerPort < 0 || peerPort > 65535) {
+            throw new IllegalArgumentException("peerPort must be in 0..65535");
+        }
+        if (sessionEpoch < 0L || sessionEpoch > 0xFFFFFFFFL) {
+            throw new IllegalArgumentException("sessionEpoch must fit in uint32");
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("session_id", validSessionId);
+        if (bindIp != null && !bindIp.isBlank()) {
+            body.put("bind_ip", Security.validateCliLabel(bindIp, "bind_ip", false));
+        }
+        body.put("listen_port", listenPort);
+        if (peerIp != null && !peerIp.isBlank()) {
+            body.put("peer_ip", Security.validateCliLabel(peerIp, "peer_ip", false));
+        }
+        body.put("peer_port", peerPort);
+        body.put("session_epoch", sessionEpoch);
+        body.put("allow_loopback", allowLoopback);
+        byte[] jsonBytes = Json.stringify(body).getBytes(StandardCharsets.UTF_8);
+
+        synchronized (ioLock) {
+            SocketChannel ch = requireReadyChannel();
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HANDSHAKE_TIMEOUT_MS);
+            new IpcFrame(IpcMessageType.INPUT_UDP_CONFIGURE, IpcMessageType.FLAG_ACK_REQUIRED, jsonBytes)
+                .writeTo(ch, deadline);
+            IpcFrame ack = IpcFrame.readFrom(ch, deadline);
+            if (ack.type() != IpcMessageType.INPUT_TARGET_ACK) {
+                throw new IOException("Unexpected INPUT_UDP_CONFIGURE ack type=" + ack.type());
+            }
+            return new LinkedHashMap<>(Json.parseObject(new String(ack.payload(), StandardCharsets.UTF_8)));
         }
     }
 

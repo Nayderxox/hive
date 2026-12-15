@@ -219,7 +219,7 @@ public final class HiveHost implements AutoCloseable {
         this.keyRing = HiveCrypto.KeyRing.forToken(initial.getPairToken());
         this.configPath = configPath != null ? configPath : HiveConfig.defaultConfigPath();
         this.configDir = SecureFiles.resolveParentDir(this.configPath);
-        String localId = Security.bytesToHex(HiveCrypto.localSenderId());
+        String localId = initial.getNodeId();
         this.sceneGraph.updateNodeMonitors(
             localId,
             List.of(new MonitorRect(

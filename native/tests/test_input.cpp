@@ -1,7 +1,12 @@
+#include "hid_keymap.hpp"
 #include "input_event.hpp"
 #include "input_sink.hpp"
+#include "udp_input_channel.hpp"
 
+#include <array>
 #include <iostream>
+#include <thread>
+#include <chrono>
 #include <vector>
 
 namespace {
@@ -70,11 +75,133 @@ void test_input_sink_modes() {
     expect(sink.stats().last_event.x == 500 && sink.stats().last_event.y == 300, "last_event recorded");
 }
 
+void test_hid_keymap() {
+    expect(hive::input::hid_usage_to_win_vk(0x04U) == 0x41U, "HID A -> VK_A");
+    expect(hive::input::hid_usage_to_win_vk(0x1DU) == 0x5AU, "HID Z -> VK_Z");
+    expect(hive::input::hid_usage_to_win_vk(0x1EU) == 0x31U, "HID 1 -> VK_1");
+    expect(hive::input::hid_usage_to_win_vk(0x27U) == 0x30U, "HID 0 -> VK_0");
+    expect(hive::input::hid_usage_to_win_vk(0x28U) == 0x0DU, "HID Enter -> VK_RETURN");
+    expect(hive::input::hid_usage_to_win_vk(0x29U) == 0x1BU, "HID Esc -> VK_ESCAPE");
+    expect(hive::input::hid_usage_to_win_vk(0x2AU) == 0x08U, "HID Backspace -> VK_BACK");
+    expect(hive::input::hid_usage_to_win_vk(0x2BU) == 0x09U, "HID Tab -> VK_TAB");
+    expect(hive::input::hid_usage_to_win_vk(0x2CU) == 0x20U, "HID Space -> VK_SPACE");
+    expect(hive::input::hid_usage_to_win_vk(0x4FU) == 0x27U, "HID Right -> VK_RIGHT");
+    expect(hive::input::hid_usage_to_win_vk(0xE0U) == 0xA2U, "HID LCtrl -> VK_LCONTROL");
+    expect(hive::input::hid_usage_to_win_vk(0xE3U) == 0x5BU, "HID LWin -> VK_LWIN");
+    expect(hive::input::hid_usage_to_win_vk(0xFFFFU) == 0U, "HID unmapped win -> 0");
+
+    expect(hive::input::hid_usage_to_mac_keycode(0x04U) == 0x00, "HID A -> mac 0x00");
+    expect(hive::input::hid_usage_to_mac_keycode(0x28U) == 0x24, "HID Enter -> mac 0x24");
+    expect(hive::input::hid_usage_to_mac_keycode(0x29U) == 0x35, "HID Esc -> mac 0x35");
+    expect(hive::input::hid_usage_to_mac_keycode(0x2CU) == 0x31, "HID Space -> mac 0x31");
+    expect(hive::input::hid_usage_to_mac_keycode(0x52U) == 0x7E, "HID Up -> mac 0x7E");
+    expect(hive::input::hid_usage_to_mac_keycode(0xE3U) == 0x37, "HID LGui -> mac 0x37");
+    expect(hive::input::hid_usage_to_mac_keycode(0xFFFFU) == -1, "HID unmapped mac -> -1");
+}
+
+void test_udp_input_channel_security_and_loopback() {
+    // Peer IP validation
+    expect(hive::input::is_allowed_peer_ip("10.0.0.5", false), "10.x allowed");
+    expect(hive::input::is_allowed_peer_ip("172.16.4.2", false), "172.16.x allowed");
+    expect(hive::input::is_allowed_peer_ip("192.168.1.42", false), "192.168.x allowed");
+    expect(hive::input::is_allowed_peer_ip("fd00::1", false), "ULA IPv6 allowed");
+    expect(!hive::input::is_allowed_peer_ip("127.0.0.1", false), "loopback rejected by default");
+    expect(hive::input::is_allowed_peer_ip("127.0.0.1", true), "loopback allowed with flag");
+    expect(!hive::input::is_allowed_peer_ip("::1", false), "::1 rejected by default");
+    expect(hive::input::is_allowed_peer_ip("::1", true), "::1 allowed with flag");
+    expect(!hive::input::is_allowed_peer_ip("0.0.0.0", true), "0.0.0.0 rejected");
+    expect(!hive::input::is_allowed_peer_ip("224.0.0.1", true), "multicast rejected");
+    expect(!hive::input::is_allowed_peer_ip("255.255.255.255", true), "broadcast rejected");
+    expect(!hive::input::is_allowed_peer_ip("169.254.1.1", true), "link-local v4 rejected");
+    expect(!hive::input::is_allowed_peer_ip("fe80::1", true), "link-local v6 rejected");
+    expect(!hive::input::is_allowed_peer_ip("8.8.8.8", true), "public v4 rejected");
+    expect(!hive::input::is_allowed_peer_ip("2001:4860:4860::8888", true), "public v6 rejected");
+
+    const uint8_t key[32] = {
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
+    };
+
+    // Loopback UDP socket round-trip
+    hive::input::UdpInputChannel rx;
+    hive::input::UdpInputChannel tx;
+    uint16_t rx_port = 0;
+    expect(rx.bind_local("127.0.0.1", 0, true, &rx_port), "rx bind loopback");
+    expect(rx_port > 0, "rx bound port > 0");
+    rx.configure_keys(key, 7U);
+
+    expect(tx.bind_local("127.0.0.1", 0, true), "tx bind loopback");
+    expect(!tx.set_peer("8.8.8.8", rx_port, true), "tx rejects public peer");
+    expect(tx.set_peer("127.0.0.1", rx_port, true), "tx sets loopback peer");
+    tx.configure_keys(key, 7U);
+
+    hive::input::InputEvent ev;
+    ev.timestamp_us = 424242ULL;
+    ev.type = hive::input::InputEventType::kKeyDown;
+    ev.code = 0x04U;
+    ev.modifiers = 0x02U;
+    expect(tx.send_event(ev), "tx send_event");
+
+    hive::input::InputEvent got;
+    bool received = false;
+    for (int i = 0; i < 50; ++i) {
+        if (rx.recv_event(got)) {
+            received = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    expect(received, "rx received encrypted UDP event");
+    expect(got.timestamp_us == ev.timestamp_us && got.type == ev.type && got.code == ev.code,
+           "loopback UDP event fields match");
+
+    // Packet-level tamper, replay, and 64-packet out-of-order window
+    hive::input::UdpInputChannel sealer;
+    hive::input::UdpInputChannel opener;
+    sealer.configure_keys(key, 9U);
+    opener.configure_keys(key, 9U);
+
+    std::vector<std::array<uint8_t, hive::input::kUdpInputPacketLen>> pkts(72);
+    for (size_t i = 0; i < pkts.size(); ++i) {
+        hive::input::InputEvent e;
+        e.timestamp_us = 1000ULL + i;
+        e.type = hive::input::InputEventType::kMouseMoveRel;
+        e.dx = static_cast<int32_t>(i + 1U);
+        expect(sealer.seal_event_packet(e, pkts[i].data()), "seal packet");
+    }
+
+    // Tamper packet 0 -> rejected (and must NOT advance replay window)
+    auto tampered = pkts[0];
+    tampered[20] ^= 0x55U;
+    expect(!opener.open_event_packet(tampered.data(), got), "reject tampered ciphertext");
+
+    // Wrong epoch -> rejected
+    auto wrong_epoch = pkts[0];
+    wrong_epoch[7] ^= 0x01U;
+    expect(!opener.open_event_packet(wrong_epoch.data(), got), "reject wrong session_epoch");
+
+    // Out-of-order within 64-packet window: receive seq 4 (idx 3), then seq 2 (idx 1), seq 1 (idx 0), seq 3 (idx 2)
+    expect(opener.open_event_packet(pkts[3].data(), got) && got.dx == 4, "accept seq 4");
+    expect(opener.open_event_packet(pkts[1].data(), got) && got.dx == 2, "accept out-of-order seq 2");
+    expect(opener.open_event_packet(pkts[0].data(), got) && got.dx == 1, "accept out-of-order seq 1");
+    expect(opener.open_event_packet(pkts[2].data(), got) && got.dx == 3, "accept out-of-order seq 3");
+
+    // Replay seq 2 -> rejected
+    expect(!opener.open_event_packet(pkts[1].data(), got), "reject replayed seq 2");
+
+    // Advance to seq 70 (idx 69) -> seq 5 (idx 4, diff=65 >= 64) must be rejected, seq 7 (idx 6, diff=63) accepted
+    expect(opener.open_event_packet(pkts[69].data(), got) && got.dx == 70, "accept seq 70");
+    expect(!opener.open_event_packet(pkts[4].data(), got), "reject seq 5 outside 64-packet window");
+    expect(opener.open_event_packet(pkts[6].data(), got) && got.dx == 7, "accept seq 7 at edge of 64-packet window");
+}
+
 }  // namespace
 
 int main() {
     test_input_event_roundtrip();
     test_input_sink_modes();
+    test_hid_keymap();
+    test_udp_input_channel_security_and_loopback();
     if (failures != 0) {
         std::cerr << failures << " test(s) failed.\n";
         return 1;

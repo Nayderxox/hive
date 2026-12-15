@@ -56,7 +56,7 @@ final class BidirectionalInputRouterAndTopologyTest {
         );
         assertTrue(backToWin.isPresent());
         assertEquals(nodeA, backToWin.get().targetNodeId());
-        assertEquals("sink", router.getStateSnapshot().get("local_mode"));
+        assertEquals("idle", router.getStateSnapshot().get("local_mode"));
         assertEquals(2L, router.getStateSnapshot().get("transition_count"));
     }
 
@@ -144,7 +144,11 @@ final class BidirectionalInputRouterAndTopologyTest {
             Map<String, Object> nodes = Json.asMap(updatedGraph.get("nodes"));
             assertTrue(nodes.containsKey(peerId));
 
-            String localId = dev.hive.security.Security.bytesToHex(dev.hive.protocol.HiveCrypto.localSenderId());
+            String localId = cfg.getNodeId();
+            Map<String, Object> routerSnap = Json.asMap(topoMap.get("input_router"));
+            assertEquals(localId, routerSnap.get("local_node_id"));
+            assertEquals("display-1", routerSnap.get("active_display_id"));
+
             String edgeTestBody = Json.stringify(Map.of(
                 "src_node_id", localId,
                 "src_display_id", "display-1",
@@ -165,6 +169,39 @@ final class BidirectionalInputRouterAndTopologyTest {
             Map<String, Object> edgeResp = Json.parseObject(postEdge.body());
             assertEquals(Boolean.TRUE, edgeResp.get("matched"));
             assertEquals(peerId, edgeResp.get("target_node_id"));
+
+            // Mismatched MonitorRect.node_id must return 400
+            String mismatchedBody = Json.stringify(Map.of(
+                "node_id", peerId,
+                "monitors", List.of(new MonitorRect(
+                    localId,
+                    "wrong-node",
+                    "Spoofed",
+                    0,
+                    0,
+                    1920,
+                    1080,
+                    0.0,
+                    0.0,
+                    500.0,
+                    300.0,
+                    1.0,
+                    60,
+                    true,
+                    false
+                ).toMap())
+            ));
+            HttpResponse<String> badMonitors = client.send(
+                HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/topology/monitors"))
+                    .header("Cookie", cookie)
+                    .header(DashboardServer.CSRF_HEADER_NAME, server.getCsrfToken())
+                    .header("Content-Type", "application/json")
+                    .header("Origin", "http://127.0.0.1:" + port)
+                    .POST(HttpRequest.BodyPublishers.ofString(mismatchedBody))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(400, badMonitors.statusCode());
         }
     }
 }

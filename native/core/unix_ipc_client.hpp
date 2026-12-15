@@ -19,6 +19,7 @@ public:
     bool recv_frame(IpcFrame& out, int timeout_ms);
     void close_socket();
     bool is_connected() const;
+    uintptr_t native_handle() const;
 
 private:
     bool write_exact(const uint8_t* data, size_t len, int timeout_ms);

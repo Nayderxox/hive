@@ -1,5 +1,6 @@
 package dev.hive.mesh;
 
+import dev.hive.security.Security;
 import dev.hive.util.Json;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -23,9 +24,7 @@ public record MonitorRect(
     boolean virtualDisplay
 ) {
     public MonitorRect {
-        if (nodeId == null || nodeId.isBlank()) {
-            throw new IllegalArgumentException("nodeId cannot be blank");
-        }
+        nodeId = Security.validateNodeId(nodeId);
         if (displayId == null || displayId.isBlank()) {
             throw new IllegalArgumentException("displayId cannot be blank");
         }

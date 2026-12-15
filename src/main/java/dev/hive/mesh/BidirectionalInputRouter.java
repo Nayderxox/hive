@@ -29,11 +29,20 @@ public final class BidirectionalInputRouter {
         GlobalSceneGraph sceneGraph,
         boolean dryRun
     ) {
+        this(localNodeId, "display-1", sceneGraph, dryRun);
+    }
+
+    public BidirectionalInputRouter(
+        String localNodeId,
+        String initialDisplayId,
+        GlobalSceneGraph sceneGraph,
+        boolean dryRun
+    ) {
         this.localNodeId = Security.validateNodeId(localNodeId);
         this.sceneGraph = Objects.requireNonNull(sceneGraph, "sceneGraph");
         this.dryRun = dryRun;
         this.activeNodeId = this.localNodeId;
-        this.activeDisplayId = "primary";
+        this.activeDisplayId = Security.validateCliLabel(initialDisplayId, "initialDisplayId", false);
     }
 
     public synchronized Optional<GlobalSceneGraph.EdgeCrossingResult> handleEdgeHit(
@@ -64,7 +73,7 @@ public final class BidirectionalInputRouter {
         GlobalSceneGraph.EdgeCrossingResult target = crossing.get();
         this.activeNodeId = target.targetNodeId();
         this.activeDisplayId = target.targetDisplayId();
-        this.localMode = localNodeId.equals(this.activeNodeId) ? "sink" : "capture";
+        this.localMode = localNodeId.equals(this.activeNodeId) ? "idle" : "capture";
         this.transitionCount++;
 
         if (supervisor != null) {

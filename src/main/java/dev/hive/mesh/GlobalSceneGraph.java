@@ -15,6 +15,7 @@ import java.util.Optional;
  */
 public final class GlobalSceneGraph {
     public static final double EDGE_TOLERANCE_MM = 15.0;
+    public static final int MAX_MONITORS_PER_NODE = 32;
 
     public record EdgeCrossingResult(
         String targetNodeId,
@@ -34,9 +35,15 @@ public final class GlobalSceneGraph {
     public synchronized long updateNodeMonitors(String nodeId, List<MonitorRect> monitors) {
         String validId = Security.validateNodeId(nodeId);
         Objects.requireNonNull(monitors, "monitors");
+        if (monitors.size() > MAX_MONITORS_PER_NODE) {
+            throw new IllegalArgumentException("Too many monitors for node (max " + MAX_MONITORS_PER_NODE + ")");
+        }
         List<MonitorRect> copy = new ArrayList<>(monitors.size());
         for (MonitorRect rect : monitors) {
             Objects.requireNonNull(rect, "monitor");
+            if (!validId.equals(rect.nodeId())) {
+                throw new IllegalArgumentException("MonitorRect node_id mismatch: expected " + validId);
+            }
             copy.add(rect);
         }
         monitorsByNode.put(validId, copy);

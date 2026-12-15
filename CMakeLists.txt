@@ -15,6 +15,7 @@ function(hive_apply_warnings target_name)
 endfunction()
 
 add_library(hive_core STATIC
+    native/core/chacha20_poly1305.cpp
     native/core/hmac_sha256.cpp
     native/core/ipc_frame.cpp
     native/core/unix_ipc_client.cpp
@@ -26,10 +27,13 @@ if(WIN32)
 endif()
 
 add_library(hive_input STATIC
+    native/input/hid_keymap.cpp
     native/input/input_event.cpp
     native/input/input_sink.cpp
+    native/input/udp_input_channel.cpp
 )
 target_include_directories(hive_input PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/native/input)
+target_link_libraries(hive_input PUBLIC hive_core)
 hive_apply_warnings(hive_input)
 if(APPLE)
     target_link_libraries(hive_input PUBLIC "-framework CoreGraphics" "-framework CoreFoundation")

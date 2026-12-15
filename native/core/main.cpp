@@ -2,54 +2,159 @@
 #include "input_event.hpp"
 #include "input_sink.hpp"
 #include "ipc_frame.hpp"
+#include "udp_input_channel.hpp"
 #include "unix_ipc_client.hpp"
 
 #include <array>
+#include <cctype>
 #include <csignal>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#else
+#include <poll.h>
+#endif
 
 namespace {
 
 constexpr std::string_view kAuthDomain = "HIVE-IPC-AUTH-V1";
 
+struct SessionKeyStore {
+    bool has_key = false;
+    std::string session_id;
+    std::array<uint8_t, 32> input_key{};
+
+    ~SessionKeyStore() {
+        clear();
+    }
+
+    void set(std::string new_session_id, const uint8_t new_key[32]) {
+        clear();
+        session_id = std::move(new_session_id);
+        std::memcpy(input_key.data(), new_key, 32U);
+        has_key = true;
+    }
+
+    void clear() {
+        hive::ipc::secure_zero(input_key.data(), input_key.size());
+        if (!session_id.empty()) {
+            hive::ipc::secure_zero(session_id.data(), session_id.size());
+            session_id.clear();
+        }
+        has_key = false;
+    }
+};
+
+std::string escape_json_string(std::string_view input) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(input.size() + 8U);
+    for (unsigned char ch : input) {
+        switch (ch) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (ch < 0x20U) {
+                    out += "\\u00";
+                    out += kHex[(ch >> 4U) & 0x0FU];
+                    out += kHex[ch & 0x0FU];
+                } else {
+                    out.push_back(static_cast<char>(ch));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+size_t find_json_key_colon(std::string_view json, std::string_view key) {
+    const std::string pattern = "\"" + std::string(key) + "\"";
+    size_t search_from = 0;
+    while (search_from < json.size()) {
+        const size_t pos = json.find(pattern, search_from);
+        if (pos == std::string_view::npos) {
+            return std::string_view::npos;
+        }
+        if (pos > 0 && json[pos - 1] == '\\') {
+            search_from = pos + 1;
+            continue;
+        }
+        size_t after = pos + pattern.size();
+        while (after < json.size() && (json[after] == ' ' || json[after] == '\t' || json[after] == '\r' || json[after] == '\n')) {
+            ++after;
+        }
+        if (after < json.size() && json[after] == ':') {
+            return after;
+        }
+        search_from = pos + pattern.size();
+    }
+    return std::string_view::npos;
+}
+
 std::string extract_json_string(std::string_view json, std::string_view key) {
-    std::string pattern = "\"" + std::string(key) + "\"";
-    size_t pos = json.find(pattern);
-    if (pos == std::string_view::npos) {
+    size_t colon = find_json_key_colon(json, key);
+    if (colon == std::string_view::npos) {
         return {};
     }
-    pos = json.find(':', pos + pattern.size());
-    if (pos == std::string_view::npos) {
+    size_t pos = colon + 1;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) {
+        ++pos;
+    }
+    if (pos >= json.size() || json[pos] != '"') {
         return {};
     }
-    pos = json.find('"', pos + 1);
-    if (pos == std::string_view::npos) {
-        return {};
+    ++pos;
+    std::string out;
+    while (pos < json.size()) {
+        const char ch = json[pos++];
+        if (ch == '"') {
+            return out;
+        }
+        if (ch == '\\') {
+            if (pos >= json.size()) {
+                return {};
+            }
+            const char esc = json[pos++];
+            switch (esc) {
+                case '"': out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/': out.push_back('/'); break;
+                case 'b': out.push_back('\b'); break;
+                case 'f': out.push_back('\f'); break;
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                default: out.push_back(esc); break;
+            }
+        } else {
+            out.push_back(ch);
+        }
     }
-    size_t end = json.find('"', pos + 1);
-    if (end == std::string_view::npos) {
-        return {};
-    }
-    return std::string(json.substr(pos + 1, end - pos - 1));
+    return {};
 }
 
 bool extract_json_bool(std::string_view json, std::string_view key, bool fallback) {
-    std::string pattern = "\"" + std::string(key) + "\"";
-    size_t pos = json.find(pattern);
-    if (pos == std::string_view::npos) {
+    size_t colon = find_json_key_colon(json, key);
+    if (colon == std::string_view::npos) {
         return fallback;
     }
-    pos = json.find(':', pos + pattern.size());
-    if (pos == std::string_view::npos) {
-        return fallback;
-    }
-    ++pos;
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) {
+    size_t pos = colon + 1;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) {
         ++pos;
     }
     if (json.substr(pos, 4) == "true") {
@@ -59,6 +164,84 @@ bool extract_json_bool(std::string_view json, std::string_view key, bool fallbac
         return false;
     }
     return fallback;
+}
+
+uint64_t extract_json_uint64(std::string_view json, std::string_view key, uint64_t fallback) {
+    size_t colon = find_json_key_colon(json, key);
+    if (colon == std::string_view::npos) {
+        return fallback;
+    }
+    size_t pos = colon + 1;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) {
+        ++pos;
+    }
+    if (pos >= json.size() || !std::isdigit(static_cast<unsigned char>(json[pos]))) {
+        return fallback;
+    }
+    uint64_t val = 0;
+    while (pos < json.size() && std::isdigit(static_cast<unsigned char>(json[pos]))) {
+        const uint64_t digit = static_cast<uint64_t>(json[pos] - '0');
+        if (val > (std::numeric_limits<uint64_t>::max() - digit) / 10ULL) {
+            return fallback;
+        }
+        val = val * 10ULL + digit;
+        ++pos;
+    }
+    return val;
+}
+
+void wait_ipc_or_udp(uintptr_t ipc_handle, uintptr_t udp_handle, bool& ipc_ready, bool& udp_ready) {
+    ipc_ready = false;
+    udp_ready = false;
+#ifdef _WIN32
+    WSAPOLLFD fds[2]{};
+    ULONG nfds = 0;
+    fds[nfds].fd = static_cast<SOCKET>(ipc_handle);
+    fds[nfds].events = POLLRDNORM;
+    ++nfds;
+    if (udp_handle != ~uintptr_t{0}) {
+        fds[nfds].fd = static_cast<SOCKET>(udp_handle);
+        fds[nfds].events = POLLRDNORM;
+        ++nfds;
+    }
+    const int rc = ::WSAPoll(fds, nfds, -1);
+    if (rc <= 0) {
+        ipc_ready = true;
+        return;
+    }
+    ipc_ready = (fds[0].revents & (POLLRDNORM | POLLHUP | POLLERR)) != 0;
+    if (nfds > 1) {
+        udp_ready = (fds[1].revents & POLLRDNORM) != 0;
+    }
+#else
+    struct pollfd fds[2]{};
+    nfds_t nfds = 0;
+    fds[nfds].fd = static_cast<int>(ipc_handle);
+    fds[nfds].events = POLLIN;
+    ++nfds;
+    if (udp_handle != ~uintptr_t{0}) {
+        fds[nfds].fd = static_cast<int>(udp_handle);
+        fds[nfds].events = POLLIN;
+        ++nfds;
+    }
+    const int rc = ::poll(fds, nfds, -1);
+    if (rc <= 0) {
+        ipc_ready = true;
+        return;
+    }
+    ipc_ready = (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+    if (nfds > 1) {
+        udp_ready = (fds[1].revents & POLLIN) != 0;
+    }
+#endif
+}
+
+bool send_error(hive::ipc::UnixIpcClient& client, std::string_view msg) {
+    hive::ipc::IpcFrame err;
+    err.type = hive::ipc::kMsgError;
+    err.flags = hive::ipc::kFlagError;
+    err.payload.assign(msg.begin(), msg.end());
+    return client.send_frame(err, 2000);
 }
 
 }  // namespace
@@ -154,7 +337,29 @@ int main(int argc, char** argv) {
 
     const uint32_t pid = hive::ipc::current_pid();
     hive::input::InputSink input_sink;
+    hive::input::UdpInputChannel udp_channel;
+    SessionKeyStore key_store;
+
     while (true) {
+        bool ipc_ready = false;
+        bool udp_ready = false;
+        if (udp_channel.is_bound()) {
+            wait_ipc_or_udp(client.native_handle(), udp_channel.native_handle(), ipc_ready, udp_ready);
+        } else {
+            ipc_ready = true;
+        }
+
+        if (udp_ready) {
+            hive::input::InputEvent udp_ev;
+            while (udp_channel.recv_event(udp_ev)) {
+                input_sink.inject(udp_ev);
+            }
+        }
+
+        if (!ipc_ready) {
+            continue;
+        }
+
         hive::ipc::IpcFrame req;
         if (!client.recv_frame(req, -1)) {
             break;
@@ -166,12 +371,7 @@ int main(int argc, char** argv) {
 
         if (req.type == hive::ipc::kMsgPing) {
             if (req.payload.size() != 8) {
-                hive::ipc::IpcFrame err;
-                err.type = hive::ipc::kMsgError;
-                err.flags = hive::ipc::kFlagError;
-                const std::string msg = "PING requires 8-byte timestamp";
-                err.payload.assign(msg.begin(), msg.end());
-                if (!client.send_frame(err, 2000)) {
+                if (!send_error(client, "PING requires 8-byte timestamp")) {
                     break;
                 }
                 continue;
@@ -205,22 +405,22 @@ int main(int argc, char** argv) {
             hive::ipc::secure_zero(media_key_hex.data(), media_key_hex.size());
             hive::ipc::secure_zero(input_key_hex.data(), input_key_hex.size());
             hive::ipc::secure_zero(media_key.data(), media_key.size());
-            hive::ipc::secure_zero(input_key.data(), input_key.size());
             hive::ipc::secure_zero(req.payload.data(), req.payload.size());
 
             if (session_id.empty() || !valid_media || !valid_input) {
-                hive::ipc::IpcFrame err;
-                err.type = hive::ipc::kMsgError;
-                err.flags = hive::ipc::kFlagError;
+                hive::ipc::secure_zero(input_key.data(), input_key.size());
                 const std::string msg = session_id.empty()
                     ? "Missing session_id"
                     : "Malformed media_key_hex or input_key_hex";
-                err.payload.assign(msg.begin(), msg.end());
-                if (!client.send_frame(err, 2000)) {
+                if (!send_error(client, msg)) {
                     break;
                 }
                 continue;
             }
+
+            key_store.set(session_id, input_key.data());
+            hive::ipc::secure_zero(input_key.data(), input_key.size());
+
             hive::ipc::IpcFrame ack;
             ack.type = hive::ipc::kMsgSessionKeysAck;
             ack.flags = 0;
@@ -240,12 +440,7 @@ int main(int argc, char** argv) {
 
             hive::input::InputMode mode = hive::input::InputMode::kIdle;
             if (!hive::input::parse_input_mode(mode_str, mode)) {
-                hive::ipc::IpcFrame err;
-                err.type = hive::ipc::kMsgError;
-                err.flags = hive::ipc::kFlagError;
-                const std::string msg = "Invalid input mode";
-                err.payload.assign(msg.begin(), msg.end());
-                if (!client.send_frame(err, 2000)) {
+                if (!send_error(client, "Invalid input mode")) {
                     break;
                 }
                 continue;
@@ -255,7 +450,66 @@ int main(int argc, char** argv) {
             hive::ipc::IpcFrame ack;
             ack.type = hive::ipc::kMsgInputTargetAck;
             ack.flags = 0;
-            const std::string ack_body = "{\"mode\":\"" + std::string(hive::input::input_mode_name(mode)) + "\"}";
+            const std::string ack_body = "{\"mode\":\""
+                + escape_json_string(hive::input::input_mode_name(mode)) + "\"}";
+            ack.payload.assign(ack_body.begin(), ack_body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgInputUdpConfigure) {
+            std::string_view json(reinterpret_cast<const char*>(req.payload.data()), req.payload.size());
+            std::string session_id = extract_json_string(json, "session_id");
+            bool allow_loopback = extract_json_bool(json, "allow_loopback", false);
+            std::string bind_ip = extract_json_string(json, "bind_ip");
+            if (bind_ip.empty()) {
+                bind_ip = allow_loopback ? "127.0.0.1" : "0.0.0.0";
+            }
+            uint64_t listen_port_raw = extract_json_uint64(json, "listen_port", 0ULL);
+            std::string peer_ip = extract_json_string(json, "peer_ip");
+            uint64_t peer_port_raw = extract_json_uint64(json, "peer_port", 0ULL);
+            uint64_t epoch_raw = extract_json_uint64(json, "session_epoch", 1ULL);
+
+            if (!key_store.has_key || session_id.empty() || session_id != key_store.session_id) {
+                if (!send_error(client, "No matching session key for UDP input channel")) {
+                    break;
+                }
+                continue;
+            }
+            if (listen_port_raw > 65535ULL || peer_port_raw > 65535ULL || epoch_raw > 0xFFFFFFFFULL) {
+                if (!send_error(client, "Invalid port or session_epoch")) {
+                    break;
+                }
+                continue;
+            }
+
+            uint16_t bound_port = 0;
+            if (!udp_channel.bind_local(bind_ip, static_cast<uint16_t>(listen_port_raw), allow_loopback, &bound_port)) {
+                if (!send_error(client, "Failed to bind UDP input socket")) {
+                    break;
+                }
+                continue;
+            }
+
+            if (!peer_ip.empty() || peer_port_raw > 0ULL) {
+                if (!udp_channel.set_peer(peer_ip, static_cast<uint16_t>(peer_port_raw), allow_loopback)) {
+                    udp_channel.close_socket();
+                    if (!send_error(client, "Invalid or disallowed UDP peer endpoint")) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+
+            udp_channel.configure_keys(key_store.input_key.data(), static_cast<uint32_t>(epoch_raw));
+
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgInputTargetAck;
+            ack.flags = 0;
+            const std::string ack_body = "{\"listen_port\":" + std::to_string(bound_port)
+                + ",\"session_id\":\"" + escape_json_string(session_id) + "\"}";
             ack.payload.assign(ack_body.begin(), ack_body.end());
             if (!client.send_frame(ack, 2000)) {
                 break;
@@ -266,17 +520,17 @@ int main(int argc, char** argv) {
         if (req.type == hive::ipc::kMsgInputEvent) {
             hive::input::InputEvent ev;
             if (!hive::input::deserialize_input_event(req.payload.data(), req.payload.size(), ev)) {
-                hive::ipc::IpcFrame err;
-                err.type = hive::ipc::kMsgError;
-                err.flags = hive::ipc::kFlagError;
-                const std::string msg = "Malformed input event frame";
-                err.payload.assign(msg.begin(), msg.end());
-                if (!client.send_frame(err, 2000)) {
+                if (!send_error(client, "Malformed input event frame")) {
                     break;
                 }
                 continue;
             }
-            const bool ok = input_sink.inject(ev);
+            bool ok = false;
+            if (input_sink.stats().mode == hive::input::InputMode::kCapture && udp_channel.has_peer()) {
+                ok = udp_channel.send_event(ev);
+            } else {
+                ok = input_sink.inject(ev);
+            }
             if ((req.flags & hive::ipc::kFlagAckRequired) != 0U) {
                 hive::ipc::IpcFrame ack;
                 ack.type = hive::ipc::kMsgInputTargetAck;
@@ -292,10 +546,11 @@ int main(int argc, char** argv) {
 
         if (req.type == hive::ipc::kMsgInputStatsReq) {
             const hive::input::InputStats st = input_sink.stats();
-            const std::string body = "{\"mode\":\"" + std::string(hive::input::input_mode_name(st.mode))
+            const std::string body = "{\"mode\":\""
+                + escape_json_string(hive::input::input_mode_name(st.mode))
                 + "\",\"dry_run\":" + std::string(st.dry_run ? "true" : "false")
-                + ",\"active_target\":\"" + st.active_target
-                + "\",\"display_id\":\"" + st.display_id
+                + ",\"active_target\":\"" + escape_json_string(st.active_target)
+                + "\",\"display_id\":\"" + escape_json_string(st.display_id)
                 + "\",\"events_injected\":" + std::to_string(st.events_injected)
                 + ",\"events_dropped\":" + std::to_string(st.events_dropped) + "}";
             hive::ipc::IpcFrame resp;
@@ -308,16 +563,14 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        hive::ipc::IpcFrame err;
-        err.type = hive::ipc::kMsgError;
-        err.flags = hive::ipc::kFlagError;
-        const std::string msg = "Unsupported IPC message type";
-        err.payload.assign(msg.begin(), msg.end());
-        if (!client.send_frame(err, 2000)) {
+        if (!send_error(client, "Unsupported IPC message type")) {
             break;
         }
     }
 
+    udp_channel.clear_keys();
+    udp_channel.close_socket();
+    key_store.clear();
     client.close_socket();
     return 0;
 }
