@@ -1,3 +1,4 @@
+#include "audio_pipeline.hpp"
 #include "dirty_tile_snap.hpp"
 #include "hmac_sha256.hpp"
 #include "input_capture.hpp"
@@ -392,6 +393,7 @@ int main(int argc, char** argv) {
     hive::input::UdpInputChannel udp_channel;
     hive::stream::UdpMediaChannel media_channel;
     hive::stream::PlatformVideoPipeline video_pipeline;
+    hive::stream::PlatformAudioPipeline audio_pipeline;
     SessionKeyStore key_store;
     uint64_t qoi_tiles_decoded = 0;
     uint64_t qoi_tile_errors = 0;
@@ -455,6 +457,8 @@ int main(int argc, char** argv) {
                                 4U)) {
                             ++cursor_sprites_recv;
                         }
+                    } else if (assembled.kind == hive::stream::StreamKind::kAudioOpus) {
+                        (void)audio_pipeline.on_network_frame(assembled);
                     }
                 }
                 frame_ready = false;
@@ -866,6 +870,7 @@ int main(int argc, char** argv) {
         if (req.type == hive::ipc::kMsgStreamStatsReq) {
             const hive::stream::MediaStats st = media_channel.stats();
             const hive::stream::PipelineStats pst = video_pipeline.stats();
+            const hive::stream::AudioPipelineStats ast = audio_pipeline.stats();
             const std::string body = "{\"packets_sent\":" + std::to_string(st.packets_sent)
                 + ",\"packets_recv\":" + std::to_string(st.packets_recv)
                 + ",\"packets_dropped\":" + std::to_string(st.packets_dropped)
@@ -892,7 +897,17 @@ int main(int argc, char** argv) {
                 + ",\"qoi_tiles_decoded\":" + std::to_string(qoi_tiles_decoded)
                 + ",\"qoi_tile_errors\":" + std::to_string(qoi_tile_errors)
                 + ",\"chroma444_frames_recv\":" + std::to_string(chroma444_frames_recv)
-                + ",\"cursor_sprites_recv\":" + std::to_string(cursor_sprites_recv) + "}";
+                + ",\"cursor_sprites_recv\":" + std::to_string(cursor_sprites_recv)
+                + ",\"audio_capturing\":" + std::string(ast.capturing ? "true" : "false")
+                + ",\"audio_playing\":" + std::string(ast.playing ? "true" : "false")
+                + ",\"audio_frames_sent\":" + std::to_string(ast.frames_sent)
+                + ",\"audio_frames_decoded\":" + std::to_string(ast.frames_decoded)
+                + ",\"audio_decode_errors\":" + std::to_string(ast.decode_errors)
+                + ",\"audio_jitter_drops\":" + std::to_string(ast.jitter_drops)
+                + ",\"audio_route_mode\":\"" + escape_json_string(hive::stream::audio_route_mode_name(ast.route_mode))
+                + "\",\"audio_active_node\":\"" + escape_json_string(ast.active_node_id)
+                + "\",\"audio_muted\":" + std::string(ast.muted ? "true" : "false")
+                + ",\"audio_backend\":\"" + escape_json_string(ast.backend) + "\"}";
             hive::ipc::IpcFrame resp;
             resp.type = hive::ipc::kMsgStreamStatsResp;
             resp.flags = 0;
@@ -1034,11 +1049,135 @@ int main(int argc, char** argv) {
             continue;
         }
 
+        if (req.type == hive::ipc::kMsgAudioPipelineStart) {
+            std::string_view json(reinterpret_cast<const char*>(req.payload.data()), req.payload.size());
+            const std::string role_str = extract_json_string(json, "role");
+            std::string codec_str = extract_json_string(json, "codec");
+            if (codec_str.empty()) {
+                codec_str = "ima_adpcm";
+            }
+            const uint64_t sample_rate_raw = extract_json_uint64(
+                json,
+                "sample_rate",
+                hive::stream::kAudioDefaultSampleRate
+            );
+            const uint64_t channels_raw = extract_json_uint64(
+                json,
+                "channels",
+                hive::stream::kAudioDefaultChannels
+            );
+            const uint64_t frame_ms_raw = extract_json_uint64(
+                json,
+                "frame_ms",
+                hive::stream::kAudioDefaultFrameMs
+            );
+            const uint64_t target_pid_raw = extract_json_uint64(json, "target_pid", 0ULL);
+            const bool dry_run = extract_json_bool(json, "dry_run", true);
+
+            hive::stream::AudioRole role = hive::stream::AudioRole::kIdle;
+            hive::stream::AudioCodecId codec = hive::stream::AudioCodecId::kImaAdpcm;
+            if (!hive::stream::parse_audio_role(role_str, role)
+                || role == hive::stream::AudioRole::kIdle
+                || !hive::stream::parse_audio_codec(codec_str, codec)
+                || sample_rate_raw < 8000ULL || sample_rate_raw > 48000ULL
+                || (channels_raw != 1ULL && channels_raw != 2ULL)
+                || (frame_ms_raw != 10ULL && frame_ms_raw != 20ULL)
+                || target_pid_raw > 0xFFFFFFFFULL) {
+                if (!send_error(client, "Invalid AUDIO_PIPELINE_START parameters")) {
+                    break;
+                }
+                continue;
+            }
+
+            const bool need_capture =
+                (role == hive::stream::AudioRole::kCapture || role == hive::stream::AudioRole::kDuplex);
+            if (need_capture && !media_channel.has_peer()) {
+                if (!send_error(client, "Audio capture requires configured UDP media peer")) {
+                    break;
+                }
+                continue;
+            }
+
+            hive::stream::AudioPipelineConfig cfg;
+            cfg.role = role;
+            cfg.codec = codec;
+            cfg.sample_rate = static_cast<uint32_t>(sample_rate_raw);
+            cfg.channels = static_cast<uint8_t>(channels_raw);
+            cfg.frame_ms = static_cast<uint16_t>(frame_ms_raw);
+            cfg.target_pid = static_cast<uint32_t>(target_pid_raw);
+            cfg.dry_run = dry_run;
+
+            if (!audio_pipeline.start(cfg, need_capture ? &media_channel : nullptr)) {
+                if (!send_error(client, "Failed to start audio pipeline")) {
+                    break;
+                }
+                continue;
+            }
+
+            const hive::stream::AudioPipelineStats ast = audio_pipeline.stats();
+            const std::string ack_body = "{\"role\":\""
+                + escape_json_string(hive::stream::audio_role_name(role))
+                + "\",\"codec\":\"" + escape_json_string(hive::stream::audio_codec_name(codec))
+                + "\",\"audio_backend\":\"" + escape_json_string(ast.backend) + "\"}";
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgStreamAck;
+            ack.flags = 0;
+            ack.payload.assign(ack_body.begin(), ack_body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgAudioPipelineStop) {
+            audio_pipeline.stop();
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgStreamAck;
+            ack.flags = 0;
+            const std::string ack_body = "{\"stopped\":true}";
+            ack.payload.assign(ack_body.begin(), ack_body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgAudioRouteSet) {
+            std::string_view json(reinterpret_cast<const char*>(req.payload.data()), req.payload.size());
+            const std::string route_mode_str = extract_json_string(json, "route_mode");
+            const std::string active_node_id = extract_json_string(json, "active_node_id");
+            const bool muted = extract_json_bool(json, "muted", false);
+
+            hive::stream::AudioRouteMode route_mode = hive::stream::AudioRouteMode::kLocal;
+            if (!hive::stream::parse_audio_route_mode(route_mode_str, route_mode)) {
+                if (!send_error(client, "Invalid AUDIO_ROUTE_SET route_mode")) {
+                    break;
+                }
+                continue;
+            }
+
+            audio_pipeline.set_route(route_mode, active_node_id, muted);
+
+            const std::string ack_body = "{\"route_mode\":\""
+                + escape_json_string(hive::stream::audio_route_mode_name(route_mode))
+                + "\",\"active_node_id\":\"" + escape_json_string(active_node_id)
+                + "\",\"muted\":" + std::string(muted ? "true" : "false") + "}";
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgStreamAck;
+            ack.flags = 0;
+            ack.payload.assign(ack_body.begin(), ack_body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
         if (!send_error(client, "Unsupported IPC message type")) {
             break;
         }
     }
 
+    audio_pipeline.stop();
     video_pipeline.stop();
     input_capture.stop();
     media_channel.clear_keys();

@@ -226,6 +226,13 @@ bool qoi_decode(
         }
     }
 
+    // Each 1-byte QOI_OP_RUN emits at most 62 pixels; reject impossible dimensions before allocating.
+    const uint64_t chunk_bytes = static_cast<uint64_t>(chunks_end - kQoiHeaderSize);
+    if (chunk_bytes <= (std::numeric_limits<uint64_t>::max() / 62ULL)
+        && static_cast<uint64_t>(pixel_count) > chunk_bytes * 62ULL) {
+        return false;
+    }
+
     out_pixels.resize(out_byte_size);
     std::array<QoiRgba, 64> index{};
     QoiRgba px{0U, 0U, 0U, 255U};

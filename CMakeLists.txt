@@ -65,16 +65,27 @@ set(HIVE_STREAM_SOURCES
     native/stream/qoi_codec.cpp
     native/stream/dirty_tile_snap.cpp
     native/stream/chroma444.cpp
+    native/stream/audio_codec.cpp
+    native/stream/audio_pipeline.cpp
 )
 if(APPLE)
     enable_language(OBJCXX)
     set(CMAKE_OBJCXX_STANDARD 20)
     set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
-    list(APPEND HIVE_STREAM_SOURCES native/platform/mac/mac_stream.mm)
+    list(APPEND HIVE_STREAM_SOURCES
+        native/platform/mac/mac_stream.mm
+        native/platform/mac/mac_audio.mm
+    )
 elseif(WIN32)
-    list(APPEND HIVE_STREAM_SOURCES native/platform/win/win_stream.cpp)
+    list(APPEND HIVE_STREAM_SOURCES
+        native/platform/win/win_stream.cpp
+        native/platform/win/win_audio.cpp
+    )
 else()
-    list(APPEND HIVE_STREAM_SOURCES native/platform/linux/linux_stream.cpp)
+    list(APPEND HIVE_STREAM_SOURCES
+        native/platform/linux/linux_stream.cpp
+        native/platform/linux/linux_audio.cpp
+    )
 endif()
 
 add_library(hive_stream STATIC
@@ -92,9 +103,10 @@ if(APPLE)
         "-framework IOSurface"
         "-framework Foundation"
         "-framework CoreGraphics"
+        "-framework AudioToolbox"
     )
 elseif(WIN32)
-    target_link_libraries(hive_stream PUBLIC d3d11 dxgi mfplat mfuuid ole32)
+    target_link_libraries(hive_stream PUBLIC d3d11 dxgi mfplat mfuuid ole32 mmdevapi)
 endif()
 
 add_executable(hive-engine

@@ -35,6 +35,9 @@ inline constexpr uint16_t kMsgStreamCapabilitiesReq = 0x0055U;
 inline constexpr uint16_t kMsgStreamCapabilitiesResp = 0x0056U;
 inline constexpr uint16_t kMsgStreamPipelineStart = 0x0057U;
 inline constexpr uint16_t kMsgStreamPipelineStop = 0x0058U;
+inline constexpr uint16_t kMsgAudioPipelineStart = 0x0059U;
+inline constexpr uint16_t kMsgAudioPipelineStop = 0x005AU;
+inline constexpr uint16_t kMsgAudioRouteSet = 0x005BU;
 inline constexpr uint16_t kMsgError = 0x00FFU;
 
 inline constexpr uint16_t kFlagAckRequired = 0x0001U;

@@ -1,3 +1,5 @@
+#include "audio_codec.hpp"
+#include "audio_pipeline.hpp"
 #include "chroma444.hpp"
 #include "dirty_tile_snap.hpp"
 #include "media_packet.hpp"
@@ -800,6 +802,17 @@ void test_qoi_codec() {
         oversized[7] = 0x01U;  // width = 4097 > 4096
         expect(!qoi_decode(oversized.data(), oversized.size(), desc, decoded, 4U), "qoi reject oversized width");
 
+        // 23-byte 4096x4096 payload (1 chunk byte can produce at most 62 pixels; must reject before allocating 64 MiB)
+        const std::array<uint8_t, 23> tiny_4096 = {
+            'q', 'o', 'i', 'f',
+            0x00U, 0x00U, 0x10U, 0x00U,  // width = 4096
+            0x00U, 0x00U, 0x10U, 0x00U,  // height = 4096
+            0x04U, 0x00U,                // channels = 4, colorspace = 0
+            0xFDU,                       // single QOI_OP_RUN(62)
+            0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x01U
+        };
+        expect(!qoi_decode(tiny_4096.data(), tiny_4096.size(), desc, decoded, 4U), "qoi reject impossible 4096x4096 tiny stream");
+
         std::vector<uint8_t> dummy(16U, 0U);
         expect(!qoi_encode(dummy.data(), 0U, 1U, 4U, 0U, encoded), "qoi reject zero width");
         expect(!qoi_encode(dummy.data(), 4097U, 1U, 4U, 0U, encoded), "qoi reject width > 4096");
@@ -938,6 +951,204 @@ void test_dual_stream_444_text_fidelity() {
     expect(mean_err_444 * 10.0 < mean_err_420, "dual-stream 4:4:4 mean error >10x better than 4:2:0");
 }
 
+void test_audio_ima_adpcm_and_jitter_buffer() {
+    using namespace hive::stream;
+
+    // 1. 10 ms 48 kHz stereo 440 Hz sine round-trip via IMA-ADPCM (~4:1 compression, <= 512 B)
+    std::vector<int16_t> sine_pcm;
+    detail::fill_dry_run_sine_pcm16(48000U, 2U, 480U, 0ULL, sine_pcm);
+    expect(sine_pcm.size() == 960U, "10 ms stereo 48 kHz = 960 int16 samples");
+
+    AudioFrameHeader hdr;
+    hdr.codec_id = kAudioWireCodecImaAdpcm;
+    hdr.channels = 2U;
+    hdr.sample_rate_hz = 48000U;
+    hdr.frame_samples = 480U;
+    hdr.flags = kAudioFlagDryRun;
+    hdr.pts_us = 10000ULL;
+
+    ImaAdpcmState enc_state;
+    std::vector<uint8_t> wire_pkt;
+    expect(
+        encode_audio_frame(hdr, sine_pcm.data(), sine_pcm.size(), wire_pkt, &enc_state),
+        "IMA-ADPCM encode 10ms stereo sine"
+    );
+    expect(wire_pkt.size() == kAudioFrameHeaderLen + 488U, "IMA-ADPCM 480 stereo payload is 488 B (+16 B header = 504 B)");
+    expect(wire_pkt.size() <= 512U, "IMA-ADPCM packet fits <= 512 B single UDP shard");
+
+    DecodedAudioFrame decoded;
+    expect(decode_audio_frame(wire_pkt.data(), wire_pkt.size(), decoded), "IMA-ADPCM decode succeeds");
+    expect(
+        decoded.header.codec_id == kAudioWireCodecImaAdpcm
+            && decoded.header.channels == 2U
+            && decoded.header.sample_rate_hz == 48000U
+            && decoded.header.frame_samples == 480U
+            && decoded.header.pts_us == 10000ULL
+            && decoded.pcm.size() == 960U,
+        "IMA-ADPCM decoded header & sample count match"
+    );
+
+    double sig_pow = 0.0;
+    double err_pow = 0.0;
+    int max_abs_err = 0;
+    for (size_t i = 0; i < sine_pcm.size(); ++i) {
+        const double s = static_cast<double>(sine_pcm[i]);
+        const double e = s - static_cast<double>(decoded.pcm[i]);
+        sig_pow += s * s;
+        err_pow += e * e;
+        max_abs_err = std::max(max_abs_err, std::abs(static_cast<int>(sine_pcm[i]) - static_cast<int>(decoded.pcm[i])));
+    }
+    const double snr_db = 10.0 * std::log10(sig_pow / std::max(err_pow, 1.0));
+    expect(snr_db > 25.0, "IMA-ADPCM 440 Hz sine SNR > 25 dB");
+    expect(max_abs_err < 2500, "IMA-ADPCM max sample error bounded");
+
+    // 2. PCM16 passthrough & DTX silence
+    AudioFrameHeader pcm_hdr = hdr;
+    pcm_hdr.codec_id = kAudioWireCodecPcm16;
+    std::vector<uint8_t> pcm_pkt;
+    expect(encode_audio_frame(pcm_hdr, sine_pcm.data(), sine_pcm.size(), pcm_pkt), "PCM16 encode succeeds");
+    DecodedAudioFrame pcm_dec;
+    expect(decode_audio_frame(pcm_pkt.data(), pcm_pkt.size(), pcm_dec), "PCM16 decode succeeds");
+    expect(pcm_dec.pcm == sine_pcm, "PCM16 round-trip bit-exact");
+
+    AudioFrameHeader dtx_hdr = hdr;
+    dtx_hdr.flags = kAudioFlagSilenceDtx;
+    std::vector<uint8_t> dtx_pkt;
+    expect(encode_audio_frame(dtx_hdr, nullptr, 0U, dtx_pkt), "DTX silence encode succeeds");
+    expect(dtx_pkt.size() == kAudioFrameHeaderLen, "DTX silence packet is 16 B header only");
+    DecodedAudioFrame dtx_dec;
+    expect(decode_audio_frame(dtx_pkt.data(), dtx_pkt.size(), dtx_dec), "DTX silence decode succeeds");
+    expect(dtx_dec.pcm.size() == 960U && dtx_dec.pcm[0] == 0 && dtx_dec.pcm[959] == 0, "DTX decodes to silence");
+
+    // 3. Malformed / truncated packet rejection
+    expect(!decode_audio_frame(wire_pkt.data(), 10U, decoded), "reject truncated audio header");
+    expect(!decode_audio_frame(wire_pkt.data(), wire_pkt.size() - 1U, decoded), "reject truncated ADPCM payload");
+    auto bad_codec = wire_pkt;
+    bad_codec[0] = 99U;
+    expect(!decode_audio_frame(bad_codec.data(), bad_codec.size(), decoded), "reject unknown codec_id");
+    auto bad_step = wire_pkt;
+    bad_step[kAudioFrameHeaderLen + 2U] = 95U;  // > 88
+    expect(!decode_audio_frame(bad_step.data(), bad_step.size(), decoded), "reject out-of-range ADPCM step_index");
+
+    // 4. AudioJitterBuffer: reorder, late drop, overflow drop, underrun fade-to-zero
+    AudioJitterBuffer jb(2U, 4U, 2U, 480U);
+    auto make_frame = [](uint64_t pts, int16_t val) {
+        DecodedAudioFrame f;
+        f.header.codec_id = kAudioWireCodecPcm16;
+        f.header.channels = 2U;
+        f.header.sample_rate_hz = 48000U;
+        f.header.frame_samples = 480U;
+        f.header.pts_us = pts;
+        f.pcm.assign(960U, val);
+        return f;
+    };
+
+    expect(jb.push(make_frame(20000ULL, 2000)), "jb push pts=20000");
+    expect(jb.push(make_frame(10000ULL, 1000)), "jb push out-of-order pts=10000");
+    expect(jb.push(make_frame(30000ULL, 3000)), "jb push pts=30000");
+
+    std::vector<int16_t> popped;
+    uint64_t popped_pts = 0ULL;
+    expect(jb.pop(popped, &popped_pts) && popped_pts == 10000ULL && popped[0] == 1000, "jb pops 10000 first");
+    expect(jb.pop(popped, &popped_pts) && popped_pts == 20000ULL && popped[0] == 2000, "jb pops 20000 second");
+
+    // Late frame (pts <= last popped 20000) must be dropped
+    expect(!jb.push(make_frame(15000ULL, 1500)), "jb drops late frame");
+    expect(jb.jitter_drops() == 1ULL, "jb jitter_drops == 1 after late frame");
+
+    expect(jb.pop(popped, &popped_pts) && popped_pts == 30000ULL && popped[0] == 3000, "jb pops 30000 third");
+
+    // Underrun produces smooth fade-to-zero concealment (starts below 3000, ends at 0)
+    expect(!jb.pop(popped, &popped_pts), "jb underrun returns false");
+    expect(popped.size() == 960U, "jb concealment frame has 960 samples");
+    expect(popped[0] > 0 && popped[0] < 3000, "jb concealment starts smoothly below last sample");
+    expect(popped.back() == 0, "jb concealment fades to zero");
+    expect(!jb.pop(popped, &popped_pts), "jb second underrun returns false");
+    expect(popped[0] == 0 && popped.back() == 0, "jb subsequent underrun is pure silence");
+
+    // Overflow drops oldest frame when exceeding max_capacity (4)
+    const uint64_t drops_before = jb.jitter_drops();
+    for (uint64_t i = 4U; i <= 9U; ++i) {
+        (void)jb.push(make_frame(i * 10000ULL, static_cast<int16_t>(i * 100)));
+    }
+    expect(jb.size() == 4U, "jb capped at max_capacity 4");
+    expect(jb.jitter_drops() == drops_before + 2ULL, "jb overflow incremented jitter_drops by 2");
+}
+
+void test_audio_pipeline_dry_run_loopback() {
+    using namespace hive::stream;
+
+    uint8_t key[32];
+    for (size_t i = 0; i < 32U; ++i) {
+        key[i] = static_cast<uint8_t>(0x61U + i);
+    }
+
+    UdpMediaChannel rx_ch;
+    UdpMediaChannel tx_ch;
+    uint16_t rx_port = 0U;
+    expect(rx_ch.bind_local("127.0.0.1", 0U, true, &rx_port) && rx_port > 0U, "audio rx_ch bind loopback");
+    expect(rx_ch.configure_keys(key, 1U), "audio rx_ch configure_keys");
+    expect(tx_ch.bind_local("127.0.0.1", 0U, true), "audio tx_ch bind loopback");
+    expect(tx_ch.set_peer("127.0.0.1", rx_port, true), "audio tx_ch set_peer");
+    expect(tx_ch.configure_keys(key, 1U), "audio tx_ch configure_keys");
+
+    PlatformAudioPipeline rx_audio;
+    PlatformAudioPipeline tx_audio;
+
+    rx_audio.set_route(AudioRouteMode::kFollowFocus, "mac-studio", false);
+
+    AudioPipelineConfig rx_cfg;
+    rx_cfg.role = AudioRole::kPlayback;
+    rx_cfg.codec = AudioCodecId::kImaAdpcm;
+    rx_cfg.sample_rate = 48000U;
+    rx_cfg.channels = 2U;
+    rx_cfg.frame_ms = 10U;
+    rx_cfg.dry_run = true;
+    expect(rx_audio.start(rx_cfg, nullptr), "rx_audio start playback dry_run");
+
+    AudioPipelineConfig tx_cfg = rx_cfg;
+    tx_cfg.role = AudioRole::kCapture;
+    expect(tx_audio.start(tx_cfg, &tx_ch), "tx_audio start capture dry_run");
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < deadline) {
+        bool ready = false;
+        AssembledFrame af;
+        while (rx_ch.recv_packet(ready, af)) {
+            if (ready && af.kind == StreamKind::kAudioOpus) {
+                (void)rx_audio.on_network_frame(af);
+            }
+            ready = false;
+        }
+        if (rx_audio.stats().frames_decoded >= 5ULL && tx_audio.stats().frames_sent >= 5ULL) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    const AudioPipelineStats rx_mid = rx_audio.stats();
+    expect(rx_mid.route_mode == AudioRouteMode::kFollowFocus, "rx route_mode is follow_focus");
+    expect(rx_mid.active_node_id == "mac-studio", "rx active_node_id is mac-studio");
+    expect(!rx_mid.muted, "rx not muted initially");
+
+    rx_audio.set_route(AudioRouteMode::kPinned, "win-rig", true);
+    const AudioPipelineStats rx_switched = rx_audio.stats();
+    expect(rx_switched.route_mode == AudioRouteMode::kPinned, "rx route switched to pinned");
+    expect(rx_switched.active_node_id == "win-rig", "rx active_node_id switched to win-rig");
+    expect(rx_switched.muted, "rx muted after route switch");
+
+    tx_audio.stop();
+    rx_audio.stop();
+
+    const AudioPipelineStats tx_st = tx_audio.stats();
+    const AudioPipelineStats rx_st = rx_audio.stats();
+    expect(tx_st.frames_sent >= 5ULL, "audio tx sent >= 5 encrypted 10ms frames");
+    expect(rx_st.frames_decoded >= 5ULL, "audio rx decoded >= 5 encrypted 10ms frames");
+    expect(rx_st.decode_errors == 0ULL, "audio rx zero decode errors");
+    expect(!tx_st.capturing && !rx_st.playing, "audio pipelines cleanly stopped");
+    expect(!tx_st.backend.empty() && !rx_st.backend.empty(), "audio backend names reported");
+}
+
 }  // namespace
 
 int main() {
@@ -951,6 +1162,8 @@ int main() {
     test_qoi_codec();
     test_dirty_tile_32ms_snap();
     test_dual_stream_444_text_fidelity();
+    test_audio_ima_adpcm_and_jitter_buffer();
+    test_audio_pipeline_dry_run_loopback();
 
     if (failures > 0) {
         std::cerr << "hive_stream_tests FAILED (" << failures << " failures)\n";

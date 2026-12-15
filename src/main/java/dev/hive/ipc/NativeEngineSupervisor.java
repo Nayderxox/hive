@@ -560,6 +560,107 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         }
     }
 
+    public Map<String, Object> startAudioPipeline(
+        String role,
+        String codec,
+        int sampleRate,
+        int channels,
+        int frameMs,
+        long targetPid,
+        boolean dryRun
+    ) throws IOException {
+        Objects.requireNonNull(role, "role");
+        Objects.requireNonNull(codec, "codec");
+        String normRole = role.trim().toLowerCase(Locale.ROOT);
+        if (!"capture".equals(normRole) && !"playback".equals(normRole) && !"duplex".equals(normRole)) {
+            throw new IllegalArgumentException("role must be capture, playback, or duplex");
+        }
+        String normCodec = codec.trim().toLowerCase(Locale.ROOT);
+        if (!"ima_adpcm".equals(normCodec) && !"pcm16".equals(normCodec)) {
+            throw new IllegalArgumentException("codec must be ima_adpcm or pcm16");
+        }
+        if (sampleRate < 8000 || sampleRate > 48000) {
+            throw new IllegalArgumentException("sampleRate must be in 8000..48000");
+        }
+        if (channels != 1 && channels != 2) {
+            throw new IllegalArgumentException("channels must be 1 or 2");
+        }
+        if (frameMs != 10 && frameMs != 20) {
+            throw new IllegalArgumentException("frameMs must be 10 or 20");
+        }
+        if (targetPid < 0L || targetPid > 0xFFFFFFFFL) {
+            throw new IllegalArgumentException("targetPid must fit in uint32");
+        }
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("role", normRole);
+        body.put("codec", normCodec);
+        body.put("sample_rate", sampleRate);
+        body.put("channels", channels);
+        body.put("frame_ms", frameMs);
+        body.put("target_pid", targetPid);
+        body.put("dry_run", dryRun);
+        byte[] jsonBytes = Json.stringify(body).getBytes(StandardCharsets.UTF_8);
+
+        synchronized (ioLock) {
+            SocketChannel ch = requireReadyChannel();
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(5000L);
+            new IpcFrame(IpcMessageType.AUDIO_PIPELINE_START, IpcMessageType.FLAG_ACK_REQUIRED, jsonBytes)
+                .writeTo(ch, deadline);
+            IpcFrame ack = IpcFrame.readFrom(ch, deadline);
+            if (ack.type() != IpcMessageType.STREAM_ACK) {
+                throw new IOException("Unexpected AUDIO_PIPELINE_START ack type=" + ack.type());
+            }
+            return new LinkedHashMap<>(Json.parseObject(new String(ack.payload(), StandardCharsets.UTF_8)));
+        }
+    }
+
+    public void stopAudioPipeline() throws IOException {
+        synchronized (ioLock) {
+            SocketChannel ch = requireReadyChannel();
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HANDSHAKE_TIMEOUT_MS);
+            new IpcFrame(IpcMessageType.AUDIO_PIPELINE_STOP, IpcMessageType.FLAG_ACK_REQUIRED, new byte[0])
+                .writeTo(ch, deadline);
+            IpcFrame ack = IpcFrame.readFrom(ch, deadline);
+            if (ack.type() != IpcMessageType.STREAM_ACK) {
+                throw new IOException("Unexpected AUDIO_PIPELINE_STOP ack type=" + ack.type());
+            }
+        }
+    }
+
+    public Map<String, Object> setAudioRoute(
+        String routeMode,
+        String activeNodeId,
+        boolean muted
+    ) throws IOException {
+        Objects.requireNonNull(routeMode, "routeMode");
+        String normMode = routeMode.trim().toLowerCase(Locale.ROOT);
+        if (!"local".equals(normMode) && !"follow_focus".equals(normMode) && !"pinned".equals(normMode)) {
+            throw new IllegalArgumentException("routeMode must be local, follow_focus, or pinned");
+        }
+        String validNodeId = (activeNodeId == null || activeNodeId.isBlank())
+            ? ""
+            : Security.validateCliLabel(activeNodeId, "active_node_id", false);
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("route_mode", normMode);
+        body.put("active_node_id", validNodeId);
+        body.put("muted", muted);
+        byte[] jsonBytes = Json.stringify(body).getBytes(StandardCharsets.UTF_8);
+
+        synchronized (ioLock) {
+            SocketChannel ch = requireReadyChannel();
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HANDSHAKE_TIMEOUT_MS);
+            new IpcFrame(IpcMessageType.AUDIO_ROUTE_SET, IpcMessageType.FLAG_ACK_REQUIRED, jsonBytes)
+                .writeTo(ch, deadline);
+            IpcFrame ack = IpcFrame.readFrom(ch, deadline);
+            if (ack.type() != IpcMessageType.STREAM_ACK) {
+                throw new IOException("Unexpected AUDIO_ROUTE_SET ack type=" + ack.type());
+            }
+            return new LinkedHashMap<>(Json.parseObject(new String(ack.payload(), StandardCharsets.UTF_8)));
+        }
+    }
+
     public static void authenticateServerChannel(SocketChannel channel, byte[] ipcSecret, long deadlineNanos)
         throws IOException {
         byte[] challenge = Security.randomBytes(32);

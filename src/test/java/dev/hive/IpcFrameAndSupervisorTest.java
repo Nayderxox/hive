@@ -790,4 +790,144 @@ final class IpcFrameAndSupervisorTest {
             );
         }
     }
+
+    @Test
+    void liveAudioPipelineFollowMeBetweenTwoEngines(@TempDir Path tempDir) throws Exception {
+        Optional<Path> enginePath = NativeEngineLocator.findDefault();
+        Assumptions.assumeTrue(enginePath.isPresent(), "hive-engine binary not built");
+
+        SessionKeyExchange.EphemeralKeyPair alice = SessionKeyExchange.generateEphemeralKeyPair();
+        SessionKeyExchange.EphemeralKeyPair bob = SessionKeyExchange.generateEphemeralKeyPair();
+        byte[] secret = SessionKeyExchange.computeSharedSecret(
+            alice.keyPair().getPrivate(),
+            bob.x509PublicKey()
+        );
+        SessionKeyExchange.SessionKeys keys = SessionKeyExchange.deriveSessionKeys(
+            TOKEN,
+            secret,
+            alice.x509PublicKey(),
+            bob.x509PublicKey(),
+            Security.randomBytes(16),
+            Security.randomBytes(16),
+            System.nanoTime(),
+            SessionKeyExchange.DEFAULT_SESSION_TTL_NANOS
+        );
+
+        Path receiverDir = Files.createDirectories(tempDir.resolve("audio-rx"));
+        Path senderDir = Files.createDirectories(tempDir.resolve("audio-tx"));
+
+        try (
+            NativeEngineSupervisor receiverSup = new NativeEngineSupervisor(
+                enginePath.get(),
+                receiverDir,
+                new long[] {50L}
+            );
+            NativeEngineSupervisor senderSup = new NativeEngineSupervisor(
+                enginePath.get(),
+                senderDir,
+                new long[] {50L}
+            )
+        ) {
+            receiverSup.start();
+            senderSup.start();
+
+            receiverSup.pushSessionKeys("0000000000000002", keys);
+            senderSup.pushSessionKeys("0000000000000001", keys);
+
+            Map<String, Object> rxCfg = receiverSup.configureUdpStream(
+                keys.sessionIdHex(),
+                "127.0.0.1",
+                0,
+                null,
+                0,
+                1L,
+                true,
+                1200,
+                2
+            );
+            int rxPort = ((Number) rxCfg.get("listen_port")).intValue();
+            assertTrue(rxPort > 0);
+
+            senderSup.configureUdpStream(
+                keys.sessionIdHex(),
+                "127.0.0.1",
+                0,
+                "127.0.0.1",
+                rxPort,
+                1L,
+                true,
+                1200,
+                2
+            );
+
+            Map<String, Object> routeAck = receiverSup.setAudioRoute("follow_focus", "mac-studio", false);
+            assertEquals("follow_focus", routeAck.get("route_mode"));
+            assertEquals("mac-studio", routeAck.get("active_node_id"));
+            assertEquals(Boolean.FALSE, routeAck.get("muted"));
+
+            Map<String, Object> rxAck = receiverSup.startAudioPipeline(
+                "playback",
+                "ima_adpcm",
+                48000,
+                2,
+                10,
+                0L,
+                true
+            );
+            assertEquals("playback", rxAck.get("role"));
+            assertEquals("ima_adpcm", rxAck.get("codec"));
+
+            Map<String, Object> txAck = senderSup.startAudioPipeline(
+                "capture",
+                "ima_adpcm",
+                48000,
+                2,
+                10,
+                0L,
+                true
+            );
+            assertEquals("capture", txAck.get("role"));
+
+            Map<String, Object> rxStats = Map.of();
+            long audioDecoded = 0L;
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+            while (System.nanoTime() < deadline) {
+                rxStats = receiverSup.getStreamStats(1000L);
+                audioDecoded = ((Number) rxStats.get("audio_frames_decoded")).longValue();
+                if (audioDecoded >= 3L) {
+                    break;
+                }
+                Thread.sleep(20L);
+            }
+
+            assertTrue(audioDecoded >= 3L, "Receiver must decode >= 3 encrypted 10ms audio frames");
+            assertEquals(0L, ((Number) rxStats.get("audio_decode_errors")).longValue());
+            assertEquals("follow_focus", rxStats.get("audio_route_mode"));
+            assertEquals("mac-studio", rxStats.get("audio_active_node"));
+            assertEquals(Boolean.FALSE, rxStats.get("audio_muted"));
+            assertNotNull(rxStats.get("audio_backend"));
+
+            senderSup.stopAudioPipeline();
+            receiverSup.stopAudioPipeline();
+
+            Map<String, Object> txStopped = senderSup.getStreamStats(1000L);
+            Map<String, Object> rxStopped = receiverSup.getStreamStats(1000L);
+            assertEquals(Boolean.FALSE, txStopped.get("audio_capturing"));
+            assertEquals(Boolean.FALSE, rxStopped.get("audio_playing"));
+            assertTrue(((Number) txStopped.get("audio_frames_sent")).longValue() >= 3L);
+
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> senderSup.startAudioPipeline("invalid", "ima_adpcm", 48000, 2, 10, 0L, true)
+            );
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> senderSup.startAudioPipeline("capture", "mp3", 48000, 2, 10, 0L, true)
+            );
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> receiverSup.setAudioRoute("invalid_mode", "mac-studio", false)
+            );
+        }
+    }
 }

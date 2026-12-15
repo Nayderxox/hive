@@ -29,6 +29,9 @@ public final class IpcMessageType {
     public static final int STREAM_CAPABILITIES_RESP = 0x0056;
     public static final int STREAM_PIPELINE_START = 0x0057;
     public static final int STREAM_PIPELINE_STOP = 0x0058;
+    public static final int AUDIO_PIPELINE_START = 0x0059;
+    public static final int AUDIO_PIPELINE_STOP = 0x005A;
+    public static final int AUDIO_ROUTE_SET = 0x005B;
     public static final int ERROR = 0x00FF;
 
     public static final int FLAG_ACK_REQUIRED = 0x0001;
