@@ -62,6 +62,9 @@ set(HIVE_STREAM_SOURCES
     native/stream/udp_media_channel.cpp
     native/stream/nal_format.cpp
     native/stream/video_pipeline.cpp
+    native/stream/qoi_codec.cpp
+    native/stream/dirty_tile_snap.cpp
+    native/stream/chroma444.cpp
 )
 if(APPLE)
     enable_language(OBJCXX)

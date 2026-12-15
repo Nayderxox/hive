@@ -1,9 +1,11 @@
+#include "dirty_tile_snap.hpp"
 #include "hmac_sha256.hpp"
 #include "input_capture.hpp"
 #include "input_event.hpp"
 #include "input_sink.hpp"
 #include "ipc_frame.hpp"
 #include "nal_format.hpp"
+#include "qoi_codec.hpp"
 #include "udp_input_channel.hpp"
 #include "udp_media_channel.hpp"
 #include "unix_ipc_client.hpp"
@@ -391,6 +393,10 @@ int main(int argc, char** argv) {
     hive::stream::UdpMediaChannel media_channel;
     hive::stream::PlatformVideoPipeline video_pipeline;
     SessionKeyStore key_store;
+    uint64_t qoi_tiles_decoded = 0;
+    uint64_t qoi_tile_errors = 0;
+    uint64_t chroma444_frames_recv = 0;
+    uint64_t cursor_sprites_recv = 0;
 
     while (true) {
         bool ipc_ready = false;
@@ -423,8 +429,33 @@ int main(int argc, char** argv) {
             hive::stream::AssembledFrame assembled;
             int drained = 0;
             while (drained < 64 && media_channel.recv_packet(frame_ready, assembled)) {
-                if (frame_ready && assembled.kind == hive::stream::StreamKind::kVideoMain) {
-                    video_pipeline.on_network_frame(assembled);
+                if (frame_ready) {
+                    if (assembled.kind == hive::stream::StreamKind::kVideoMain) {
+                        video_pipeline.on_network_frame(assembled);
+                    } else if (assembled.kind == hive::stream::StreamKind::kDirtyTileQoi) {
+                        hive::stream::DecodedDirtyTile tile;
+                        if (hive::stream::decode_dirty_tile_packet(
+                                assembled.payload.data(),
+                                assembled.payload.size(),
+                                tile)) {
+                            ++qoi_tiles_decoded;
+                        } else {
+                            ++qoi_tile_errors;
+                        }
+                    } else if (assembled.kind == hive::stream::StreamKind::kVideoChroma444) {
+                        ++chroma444_frames_recv;
+                    } else if (assembled.kind == hive::stream::StreamKind::kCursorSprite) {
+                        hive::stream::QoiImageDesc cursor_desc;
+                        std::vector<uint8_t> cursor_pixels;
+                        if (hive::stream::qoi_decode(
+                                assembled.payload.data(),
+                                assembled.payload.size(),
+                                cursor_desc,
+                                cursor_pixels,
+                                4U)) {
+                            ++cursor_sprites_recv;
+                        }
+                    }
                 }
                 frame_ready = false;
                 ++drained;
@@ -857,7 +888,11 @@ int main(int argc, char** argv) {
                 + ",\"encoder_backend\":\"" + escape_json_string(pst.encoder_backend)
                 + "\",\"decoder_backend\":\"" + escape_json_string(pst.decoder_backend)
                 + "\",\"last_decoded_width\":" + std::to_string(pst.last_decoded_width)
-                + ",\"last_decoded_height\":" + std::to_string(pst.last_decoded_height) + "}";
+                + ",\"last_decoded_height\":" + std::to_string(pst.last_decoded_height)
+                + ",\"qoi_tiles_decoded\":" + std::to_string(qoi_tiles_decoded)
+                + ",\"qoi_tile_errors\":" + std::to_string(qoi_tile_errors)
+                + ",\"chroma444_frames_recv\":" + std::to_string(chroma444_frames_recv)
+                + ",\"cursor_sprites_recv\":" + std::to_string(cursor_sprites_recv) + "}";
             hive::ipc::IpcFrame resp;
             resp.type = hive::ipc::kMsgStreamStatsResp;
             resp.flags = 0;

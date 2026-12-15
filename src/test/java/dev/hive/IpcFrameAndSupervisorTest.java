@@ -602,6 +602,43 @@ final class IpcFrameAndSupervisorTest {
                 Thread.sleep(20L);
             }
             assertEquals(2L, completedAfter, "Active stream channel must stay alive after rejected epoch rollback");
+
+            // Send a valid minimal 1x1 QOI dirty-tile packet over StreamKind::kDirtyTileQoi (3)
+            ByteBuffer tileBuf = ByteBuffer.allocate(16 + 14 + 5 + 8).order(ByteOrder.BIG_ENDIAN);
+            tileBuf.putShort((short) 0);          // x
+            tileBuf.putShort((short) 0);          // y
+            tileBuf.putShort((short) 1);          // tile_w
+            tileBuf.putShort((short) 1);          // tile_h
+            tileBuf.putLong(42_000L);             // pts_us
+            tileBuf.putInt(0x716F6966);           // "qoif"
+            tileBuf.putInt(1);                    // width
+            tileBuf.putInt(1);                    // height
+            tileBuf.put((byte) 4);                // channels
+            tileBuf.put((byte) 0);                // colorspace
+            tileBuf.put((byte) 0xFF);             // QOI_OP_RGBA
+            tileBuf.put((byte) 0x11);
+            tileBuf.put((byte) 0x22);
+            tileBuf.put((byte) 0x33);
+            tileBuf.put((byte) 0xFF);
+            tileBuf.putLong(1L);                  // 8-byte QOI end marker (00..01)
+
+            Map<String, Object> tileAck = senderSup.sendStreamFrame(3, 0, tileBuf.array());
+            assertTrue(((Number) tileAck.get("frame_id")).longValue() >= 3L);
+
+            long qoiDecoded = 0L;
+            long qoiErrors = -1L;
+            long deadline3 = System.nanoTime() + TimeUnit.SECONDS.toNanos(3L);
+            while (System.nanoTime() < deadline3) {
+                Map<String, Object> tileStats = receiverSup.getStreamStats(1000L);
+                qoiDecoded = ((Number) tileStats.get("qoi_tiles_decoded")).longValue();
+                qoiErrors = ((Number) tileStats.get("qoi_tile_errors")).longValue();
+                if (qoiDecoded >= 1L) {
+                    break;
+                }
+                Thread.sleep(20L);
+            }
+            assertTrue(qoiDecoded >= 1L, "Receiver must decode valid QOI dirty-tile packet");
+            assertEquals(0L, qoiErrors, "Receiver must report zero QOI tile errors");
         }
     }
 

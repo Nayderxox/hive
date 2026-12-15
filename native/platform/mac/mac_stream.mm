@@ -163,6 +163,9 @@ public:
             }];
             dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC));
         }
+        if (sc_queue_ != nil) {
+            dispatch_sync(sc_queue_, ^{});
+        }
         sc_delegate_ = nil;
         sc_queue_ = nil;
 

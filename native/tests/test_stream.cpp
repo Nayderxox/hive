@@ -1,5 +1,8 @@
+#include "chroma444.hpp"
+#include "dirty_tile_snap.hpp"
 #include "media_packet.hpp"
 #include "nal_format.hpp"
+#include "qoi_codec.hpp"
 #include "rs_fec.hpp"
 #include "udp_media_channel.hpp"
 #include "video_pipeline.hpp"
@@ -7,6 +10,8 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <set>
@@ -701,6 +706,238 @@ void test_platform_stream_capabilities_and_dry_run_codec() {
     expect(!tx_st.capturing && !rx_st.decoding, "pipelines cleanly stopped");
 }
 
+void test_qoi_codec() {
+    using namespace hive::stream;
+
+    // 1. Flat run (exercises QOI_OP_RUN including >62 pixel runs)
+    {
+        constexpr uint32_t w = 32U;
+        constexpr uint32_t h = 16U;
+        std::vector<uint8_t> flat(w * h * 4U);
+        for (size_t i = 0; i < flat.size(); i += 4U) {
+            flat[i + 0U] = 0x1EU;
+            flat[i + 1U] = 0x1EU;
+            flat[i + 2U] = 0x2EU;
+            flat[i + 3U] = 0xFFU;
+        }
+        std::vector<uint8_t> encoded;
+        expect(qoi_encode(flat.data(), w, h, 4U, 0U, encoded), "qoi encode flat");
+        expect(encoded.size() < 64U, "qoi flat compresses tightly with QOI_OP_RUN");
+
+        QoiImageDesc desc;
+        std::vector<uint8_t> decoded;
+        expect(qoi_decode(encoded.data(), encoded.size(), desc, decoded, 4U), "qoi decode flat");
+        expect(desc.width == w && desc.height == h && desc.channels == 4U, "qoi flat desc matches");
+        expect(decoded == flat, "qoi flat bit-exact");
+    }
+
+    // 2. Smooth gradient (exercises QOI_OP_DIFF and QOI_OP_LUMA)
+    {
+        constexpr uint32_t w = 64U;
+        constexpr uint32_t h = 64U;
+        std::vector<uint8_t> grad(w * h * 4U);
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+                const size_t off = (static_cast<size_t>(y) * w + x) * 4U;
+                grad[off + 0U] = static_cast<uint8_t>(x * 4U);
+                grad[off + 1U] = static_cast<uint8_t>(y * 4U);
+                grad[off + 2U] = static_cast<uint8_t>((x + y) * 2U);
+                grad[off + 3U] = 0xFFU;
+            }
+        }
+        std::vector<uint8_t> encoded;
+        expect(qoi_encode(grad.data(), w, h, 4U, 0U, encoded), "qoi encode gradient");
+        QoiImageDesc desc;
+        std::vector<uint8_t> decoded;
+        expect(qoi_decode(encoded.data(), encoded.size(), desc, decoded, 4U), "qoi decode gradient");
+        expect(decoded == grad, "qoi gradient bit-exact");
+    }
+
+    // 3. Noisy RGBA & RGB (exercises QOI_OP_RGB, QOI_OP_RGBA, QOI_OP_INDEX)
+    {
+        constexpr uint32_t w = 47U;
+        constexpr uint32_t h = 29U;
+        const std::vector<uint8_t> noisy_rgba = make_pattern(w * h * 4U, 0xA5U);
+        std::vector<uint8_t> encoded;
+        expect(qoi_encode(noisy_rgba.data(), w, h, 4U, 1U, encoded), "qoi encode noisy RGBA");
+        QoiImageDesc desc;
+        std::vector<uint8_t> decoded;
+        expect(qoi_decode(encoded.data(), encoded.size(), desc, decoded, 4U), "qoi decode noisy RGBA");
+        expect(desc.colorspace == 1U && decoded == noisy_rgba, "qoi noisy RGBA bit-exact");
+
+        const std::vector<uint8_t> noisy_rgb = make_pattern(w * h * 3U, 0x3CU);
+        expect(qoi_encode(noisy_rgb.data(), w, h, 3U, 0U, encoded), "qoi encode noisy RGB");
+        expect(qoi_decode(encoded.data(), encoded.size(), desc, decoded, 3U), "qoi decode noisy RGB");
+        expect(desc.channels == 3U && decoded == noisy_rgb, "qoi noisy RGB bit-exact");
+    }
+
+    // 4. 1x1 edge case
+    {
+        const std::array<uint8_t, 4> px = {0xDE, 0xAD, 0xBE, 0x7F};
+        std::vector<uint8_t> encoded;
+        expect(qoi_encode(px.data(), 1U, 1U, 4U, 0U, encoded), "qoi encode 1x1");
+        QoiImageDesc desc;
+        std::vector<uint8_t> decoded;
+        expect(qoi_decode(encoded.data(), encoded.size(), desc, decoded, 4U), "qoi decode 1x1");
+        expect(desc.width == 1U && desc.height == 1U && decoded.size() == 4U, "qoi 1x1 desc");
+        expect(std::memcmp(decoded.data(), px.data(), 4U) == 0, "qoi 1x1 bit-exact");
+
+        // 5. Reject bad magic, truncated, bad end marker, and oversized dimensions
+        auto bad_magic = encoded;
+        bad_magic[0] = 'X';
+        expect(!qoi_decode(bad_magic.data(), bad_magic.size(), desc, decoded, 4U), "qoi reject bad magic");
+
+        expect(!qoi_decode(encoded.data(), encoded.size() - 1U, desc, decoded, 4U), "qoi reject truncated");
+
+        auto bad_end = encoded;
+        bad_end.back() = 0x02U;
+        expect(!qoi_decode(bad_end.data(), bad_end.size(), desc, decoded, 4U), "qoi reject bad end marker");
+
+        auto oversized = encoded;
+        oversized[4] = 0x00U;
+        oversized[5] = 0x00U;
+        oversized[6] = 0x10U;
+        oversized[7] = 0x01U;  // width = 4097 > 4096
+        expect(!qoi_decode(oversized.data(), oversized.size(), desc, decoded, 4U), "qoi reject oversized width");
+
+        std::vector<uint8_t> dummy(16U, 0U);
+        expect(!qoi_encode(dummy.data(), 0U, 1U, 4U, 0U, encoded), "qoi reject zero width");
+        expect(!qoi_encode(dummy.data(), 4097U, 1U, 4U, 0U, encoded), "qoi reject width > 4096");
+    }
+}
+
+void test_dirty_tile_32ms_snap() {
+    using namespace hive::stream;
+
+    constexpr uint32_t w = 128U;
+    constexpr uint32_t h = 128U;
+    constexpr uint32_t stride = w * 4U;
+
+    std::vector<uint8_t> src_frame(static_cast<size_t>(stride) * h, 0x20U);
+    for (size_t i = 3U; i < src_frame.size(); i += 4U) {
+        src_frame[i] = 0xFFU;
+    }
+
+    DirtyTileSnapper snapper(32U);
+    std::vector<EncodedDirtyTile> tiles;
+
+    // Prime baseline & settle initial tiles so we isolate a single modified tile
+    expect(snapper.process_frame(src_frame.data(), w, h, stride, 0ULL, tiles), "prime frame");
+    expect(tiles.empty(), "no tiles emitted on initial frame");
+    expect(snapper.process_frame(src_frame.data(), w, h, stride, 40000ULL, tiles), "settle baseline");
+    expect(tiles.size() == 4U, "all 4 initial 64x64 tiles settled after 40ms");
+
+    // Start receiver framebuffer with baseline pixels
+    std::vector<uint8_t> rx_frame = src_frame;
+
+    // Modify only tile (1, 0) => x=64..127, y=0..63 at t = 100ms
+    for (uint32_t y = 4U; y < 60U; ++y) {
+        for (uint32_t x = 68U; x < 124U; ++x) {
+            const size_t off = (static_cast<size_t>(y) * w + x) * 4U;
+            src_frame[off + 0U] = static_cast<uint8_t>((x * 3U) & 0xFFU);
+            src_frame[off + 1U] = static_cast<uint8_t>((y * 5U) & 0xFFU);
+            src_frame[off + 2U] = 0xEEU;
+            src_frame[off + 3U] = 0xFFU;
+        }
+    }
+
+    const uint64_t t0 = 100000ULL;
+    expect(snapper.process_frame(src_frame.data(), w, h, stride, t0, tiles), "modified frame at t=0");
+    expect(tiles.empty(), "no snap immediately on modification");
+
+    // Identical frame at t + 16ms -> still below 32ms dwell threshold
+    expect(snapper.process_frame(src_frame.data(), w, h, stride, t0 + 16000ULL, tiles), "identical at t+16ms");
+    expect(tiles.empty(), "no snap at 16ms (< 32ms)");
+
+    // Identical frame at t + 35ms -> emits lossless QOI tile for (64, 0, 64x64)
+    expect(snapper.process_frame(src_frame.data(), w, h, stride, t0 + 35000ULL, tiles), "identical at t+35ms");
+    expect(tiles.size() == 1U, "exactly 1 modified tile emitted at 35ms");
+    expect(tiles[0].x == 64U && tiles[0].y == 0U && tiles[0].width == 64U && tiles[0].height == 64U, "tile coords match");
+
+    // Subsequent static frame must not re-emit the already-snapped tile
+    std::vector<EncodedDirtyTile> tiles_again;
+    expect(snapper.process_frame(src_frame.data(), w, h, stride, t0 + 80000ULL, tiles_again), "static again");
+    expect(tiles_again.empty(), "already-snapped static tile not re-emitted");
+
+    // Decode wire packet and blit into receiver buffer -> bit-exact match with sender
+    DecodedDirtyTile decoded;
+    expect(decode_dirty_tile_packet(tiles[0].packet.data(), tiles[0].packet.size(), decoded), "decode dirty tile packet");
+    expect(decoded.x == 64U && decoded.y == 0U && decoded.width == 64U && decoded.height == 64U, "decoded tile header matches");
+    expect(decoded.pts_us == t0 + 35000ULL, "decoded pts_us matches");
+    expect(blit_dirty_tile(decoded, rx_frame.data(), w, h, stride), "blit dirty tile");
+    expect(rx_frame == src_frame, "receiver framebuffer bit-exact after QOI tile snap");
+}
+
+void test_dual_stream_444_text_fidelity() {
+    using namespace hive::stream;
+
+    constexpr uint32_t w = 64U;
+    constexpr uint32_t h = 64U;
+    constexpr uint32_t stride = w * 4U;
+
+    // Dark IDE background (#1E1E24) with 1px bright-red (#FF2020) and 1px bright-blue (#2080FF) stripes
+    std::vector<uint8_t> src(static_cast<size_t>(stride) * h);
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            const size_t off = (static_cast<size_t>(y) * w + x) * 4U;
+            uint8_t r = 0x1EU;
+            uint8_t g = 0x1EU;
+            uint8_t b = 0x24U;
+            if ((x % 4U) == 1U && y >= 8U && y < 56U) {
+                // 1px vertical bright-red text stroke on odd column (worst case for 4:2:0)
+                r = 0xFFU;
+                g = 0x20U;
+                b = 0x20U;
+            } else if ((y % 4U) == 3U && x >= 8U && x < 56U) {
+                // 1px horizontal bright-blue text stroke on odd row (worst case for 4:2:0)
+                r = 0x20U;
+                g = 0x80U;
+                b = 0xFFU;
+            }
+            src[off + 0U] = r;
+            src[off + 1U] = g;
+            src[off + 2U] = b;
+            src[off + 3U] = 0xFFU;
+        }
+    }
+
+    DualStream420Frame dual;
+    expect(pack_rgb_to_dual_420(src.data(), w, h, stride, 4U, dual), "pack_rgb_to_dual_420 succeeds");
+
+    std::vector<uint8_t> recon_444;
+    std::vector<uint8_t> recon_420;
+    expect(reconstruct_dual_420_to_rgb(dual, 4U, recon_444), "reconstruct_dual_420_to_rgb succeeds");
+    expect(reconstruct_single_420_to_rgb(dual.main_420, 4U, recon_420), "reconstruct_single_420_to_rgb succeeds");
+
+    int max_err_444 = 0;
+    int max_err_420 = 0;
+    double sum_err_444 = 0.0;
+    double sum_err_420 = 0.0;
+    const size_t pixel_count = static_cast<size_t>(w) * h;
+
+    for (size_t i = 0; i < pixel_count; ++i) {
+        for (size_t c = 0; c < 3U; ++c) {
+            const int orig = static_cast<int>(src[i * 4U + c]);
+            const int e444 = std::abs(orig - static_cast<int>(recon_444[i * 4U + c]));
+            const int e420 = std::abs(orig - static_cast<int>(recon_420[i * 4U + c]));
+            max_err_444 = std::max(max_err_444, e444);
+            max_err_420 = std::max(max_err_420, e420);
+            sum_err_444 += static_cast<double>(e444);
+            sum_err_420 += static_cast<double>(e420);
+        }
+    }
+
+    const double mean_err_444 = sum_err_444 / static_cast<double>(pixel_count * 3U);
+    const double mean_err_420 = sum_err_420 / static_cast<double>(pixel_count * 3U);
+
+    // Dual-stream 4:4:4 has near-lossless per-pixel accuracy (<= 2 LSB rounding error)
+    expect(max_err_444 <= 2, "dual-stream 4:4:4 max channel error <= 2");
+    expect(mean_err_444 < 1.0, "dual-stream 4:4:4 mean channel error < 1.0");
+    // Naive 4:2:0 suffers severe color bleed on 1px colored text stripes
+    expect(max_err_420 > 80, "naive 4:2:0 shows severe 1px chroma bleed");
+    expect(mean_err_444 * 10.0 < mean_err_420, "dual-stream 4:4:4 mean error >10x better than 4:2:0");
+}
+
 }  // namespace
 
 int main() {
@@ -711,6 +948,9 @@ int main() {
     test_endpoint_precheck_and_interleaved_streams();
     test_nal_format_and_chunking();
     test_platform_stream_capabilities_and_dry_run_codec();
+    test_qoi_codec();
+    test_dirty_tile_32ms_snap();
+    test_dual_stream_444_text_fidelity();
 
     if (failures > 0) {
         std::cerr << "hive_stream_tests FAILED (" << failures << " failures)\n";
