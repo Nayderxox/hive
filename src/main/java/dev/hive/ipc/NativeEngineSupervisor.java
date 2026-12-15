@@ -352,6 +352,114 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         }
     }
 
+    public Map<String, Object> configureUdpStream(
+        String sessionId,
+        String bindIp,
+        int listenPort,
+        String peerIp,
+        int peerPort,
+        long sessionEpoch,
+        boolean allowLoopback,
+        int maxShardBytes,
+        int fecParityShards
+    ) throws IOException {
+        String validSessionId = Security.validateCliLabel(sessionId, "session_id", false);
+        if (listenPort < 0 || listenPort > 65535) {
+            throw new IllegalArgumentException("listenPort must be in 0..65535");
+        }
+        if (peerPort < 0 || peerPort > 65535) {
+            throw new IllegalArgumentException("peerPort must be in 0..65535");
+        }
+        if (sessionEpoch < 0L || sessionEpoch > 0xFFFFFFFFL) {
+            throw new IllegalArgumentException("sessionEpoch must fit in uint32");
+        }
+        if (maxShardBytes < 256 || maxShardBytes > 8600) {
+            throw new IllegalArgumentException("maxShardBytes must be in 256..8600");
+        }
+        if (fecParityShards < 0 || fecParityShards > 32) {
+            throw new IllegalArgumentException("fecParityShards must be in 0..32");
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("session_id", validSessionId);
+        if (bindIp != null && !bindIp.isBlank()) {
+            String trimmedBind = bindIp.trim();
+            if ("0.0.0.0".equals(trimmedBind) || "::".equals(trimmedBind)) {
+                body.put("bind_ip", trimmedBind);
+            } else {
+                body.put("bind_ip", Security.validateIpAddress(trimmedBind, false, true, allowLoopback));
+            }
+        }
+        body.put("listen_port", listenPort);
+        if (peerIp != null && !peerIp.isBlank()) {
+            body.put("peer_ip", Security.validateIpAddress(peerIp.trim(), false, true, allowLoopback));
+        }
+        body.put("peer_port", peerPort);
+        body.put("session_epoch", sessionEpoch);
+        body.put("allow_loopback", allowLoopback);
+        body.put("max_shard_bytes", maxShardBytes);
+        body.put("fec_parity_shards", fecParityShards);
+        byte[] jsonBytes = Json.stringify(body).getBytes(StandardCharsets.UTF_8);
+
+        synchronized (ioLock) {
+            SocketChannel ch = requireReadyChannel();
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HANDSHAKE_TIMEOUT_MS);
+            new IpcFrame(IpcMessageType.STREAM_UDP_CONFIGURE, IpcMessageType.FLAG_ACK_REQUIRED, jsonBytes)
+                .writeTo(ch, deadline);
+            IpcFrame ack = IpcFrame.readFrom(ch, deadline);
+            if (ack.type() != IpcMessageType.STREAM_ACK) {
+                throw new IOException("Unexpected STREAM_UDP_CONFIGURE ack type=" + ack.type());
+            }
+            return new LinkedHashMap<>(Json.parseObject(new String(ack.payload(), StandardCharsets.UTF_8)));
+        }
+    }
+
+    public Map<String, Object> sendStreamFrame(int streamKind, int flags, byte[] payload) throws IOException {
+        if (streamKind < 1 || streamKind > 5) {
+            throw new IllegalArgumentException("streamKind must be in 1..5");
+        }
+        if (flags < 0 || flags > 255) {
+            throw new IllegalArgumentException("flags must be in 0..255");
+        }
+        Objects.requireNonNull(payload, "payload");
+        if (payload.length < 1 || payload.length > 262144) {
+            throw new IllegalArgumentException("payload length must be in 1..262144");
+        }
+        byte[] frameBytes = new byte[2 + payload.length];
+        frameBytes[0] = (byte) streamKind;
+        frameBytes[1] = (byte) flags;
+        System.arraycopy(payload, 0, frameBytes, 2, payload.length);
+
+        synchronized (ioLock) {
+            SocketChannel ch = requireReadyChannel();
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HANDSHAKE_TIMEOUT_MS);
+            new IpcFrame(IpcMessageType.STREAM_SEND_FRAME, IpcMessageType.FLAG_ACK_REQUIRED, frameBytes)
+                .writeTo(ch, deadline);
+            IpcFrame ack = IpcFrame.readFrom(ch, deadline);
+            if (ack.type() != IpcMessageType.STREAM_ACK) {
+                throw new IOException("Unexpected STREAM_SEND_FRAME ack type=" + ack.type());
+            }
+            return new LinkedHashMap<>(Json.parseObject(new String(ack.payload(), StandardCharsets.UTF_8)));
+        }
+    }
+
+    public Map<String, Object> getStreamStats(long timeoutMs) throws IOException {
+        if (timeoutMs <= 0L) {
+            throw new IllegalArgumentException("timeoutMs must be positive");
+        }
+        synchronized (ioLock) {
+            SocketChannel ch = requireReadyChannel();
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+            new IpcFrame(IpcMessageType.STREAM_STATS_REQ, IpcMessageType.FLAG_ACK_REQUIRED, new byte[0])
+                .writeTo(ch, deadline);
+            IpcFrame resp = IpcFrame.readFrom(ch, deadline);
+            if (resp.type() != IpcMessageType.STREAM_STATS_RESP) {
+                throw new IOException("Unexpected STREAM_STATS_RESP type=" + resp.type());
+            }
+            Map<String, Object> parsed = Json.parseObject(new String(resp.payload(), StandardCharsets.UTF_8));
+            return new LinkedHashMap<>(parsed);
+        }
+    }
+
     public static void authenticateServerChannel(SocketChannel channel, byte[] ipcSecret, long deadlineNanos)
         throws IOException {
         byte[] challenge = Security.randomBytes(32);

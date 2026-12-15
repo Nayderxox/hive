@@ -26,6 +26,11 @@ inline constexpr uint16_t kMsgInputStatsReq = 0x0044U;
 inline constexpr uint16_t kMsgInputStatsResp = 0x0045U;
 inline constexpr uint16_t kMsgInputUdpConfigure = 0x0046U;
 inline constexpr uint16_t kMsgInputGameGuardStatus = 0x0047U;
+inline constexpr uint16_t kMsgStreamUdpConfigure = 0x0050U;
+inline constexpr uint16_t kMsgStreamAck = 0x0051U;
+inline constexpr uint16_t kMsgStreamSendFrame = 0x0052U;
+inline constexpr uint16_t kMsgStreamStatsReq = 0x0053U;
+inline constexpr uint16_t kMsgStreamStatsResp = 0x0054U;
 inline constexpr uint16_t kMsgError = 0x00FFU;
 
 inline constexpr uint16_t kFlagAckRequired = 0x0001U;

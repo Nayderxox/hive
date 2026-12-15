@@ -53,10 +53,19 @@ elseif(WIN32)
     target_link_libraries(hive_input PUBLIC user32)
 endif()
 
+add_library(hive_stream STATIC
+    native/stream/rs_fec.cpp
+    native/stream/media_packet.cpp
+    native/stream/udp_media_channel.cpp
+)
+target_include_directories(hive_stream PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/native/stream)
+target_link_libraries(hive_stream PUBLIC hive_core)
+hive_apply_warnings(hive_stream)
+
 add_executable(hive-engine
     native/core/main.cpp
 )
-target_link_libraries(hive-engine PRIVATE hive_input)
+target_link_libraries(hive-engine PRIVATE hive_input hive_stream)
 hive_apply_warnings(hive-engine)
 
 enable_testing()
@@ -73,3 +82,10 @@ add_executable(hive_input_tests
 target_link_libraries(hive_input_tests PRIVATE hive_input)
 hive_apply_warnings(hive_input_tests)
 add_test(NAME hive_input_tests COMMAND hive_input_tests)
+
+add_executable(hive_stream_tests
+    native/tests/test_stream.cpp
+)
+target_link_libraries(hive_stream_tests PRIVATE hive_stream)
+hive_apply_warnings(hive_stream_tests)
+add_test(NAME hive_stream_tests COMMAND hive_stream_tests)

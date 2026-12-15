@@ -20,6 +20,11 @@ public final class IpcMessageType {
     public static final int INPUT_STATS_RESP = 0x0045;
     public static final int INPUT_UDP_CONFIGURE = 0x0046;
     public static final int INPUT_GAME_GUARD_STATUS = 0x0047;
+    public static final int STREAM_UDP_CONFIGURE = 0x0050;
+    public static final int STREAM_ACK = 0x0051;
+    public static final int STREAM_SEND_FRAME = 0x0052;
+    public static final int STREAM_STATS_REQ = 0x0053;
+    public static final int STREAM_STATS_RESP = 0x0054;
     public static final int ERROR = 0x00FF;
 
     public static final int FLAG_ACK_REQUIRED = 0x0001;

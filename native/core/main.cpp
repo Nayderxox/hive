@@ -4,6 +4,7 @@
 #include "input_sink.hpp"
 #include "ipc_frame.hpp"
 #include "udp_input_channel.hpp"
+#include "udp_media_channel.hpp"
 #include "unix_ipc_client.hpp"
 
 #include <array>
@@ -34,20 +35,23 @@ constexpr std::string_view kAuthDomain = "HIVE-IPC-AUTH-V1";
 struct SessionKeyStore {
     bool has_key = false;
     std::string session_id;
+    std::array<uint8_t, 32> media_key{};
     std::array<uint8_t, 32> input_key{};
 
     ~SessionKeyStore() {
         clear();
     }
 
-    void set(std::string new_session_id, const uint8_t new_key[32]) {
+    void set(std::string new_session_id, const uint8_t new_media_key[32], const uint8_t new_input_key[32]) {
         clear();
         session_id = std::move(new_session_id);
-        std::memcpy(input_key.data(), new_key, 32U);
+        std::memcpy(media_key.data(), new_media_key, 32U);
+        std::memcpy(input_key.data(), new_input_key, 32U);
         has_key = true;
     }
 
     void clear() {
+        hive::ipc::secure_zero(media_key.data(), media_key.size());
         hive::ipc::secure_zero(input_key.data(), input_key.size());
         if (!session_id.empty()) {
             hive::ipc::secure_zero(session_id.data(), session_id.size());
@@ -192,17 +196,34 @@ uint64_t extract_json_uint64(std::string_view json, std::string_view key, uint64
     return val;
 }
 
-void wait_ipc_or_udp(uintptr_t ipc_handle, uintptr_t udp_handle, bool& ipc_ready, bool& udp_ready) {
+void wait_ipc_or_udp(
+    uintptr_t ipc_handle,
+    uintptr_t input_udp_handle,
+    uintptr_t media_udp_handle,
+    bool& ipc_ready,
+    bool& input_udp_ready,
+    bool& media_udp_ready
+) {
     ipc_ready = false;
-    udp_ready = false;
+    input_udp_ready = false;
+    media_udp_ready = false;
 #ifdef _WIN32
-    WSAPOLLFD fds[2]{};
+    WSAPOLLFD fds[3]{};
     ULONG nfds = 0;
     fds[nfds].fd = static_cast<SOCKET>(ipc_handle);
     fds[nfds].events = POLLRDNORM;
     ++nfds;
-    if (udp_handle != ~uintptr_t{0}) {
-        fds[nfds].fd = static_cast<SOCKET>(udp_handle);
+    int input_idx = -1;
+    int media_idx = -1;
+    if (input_udp_handle != ~uintptr_t{0}) {
+        input_idx = static_cast<int>(nfds);
+        fds[nfds].fd = static_cast<SOCKET>(input_udp_handle);
+        fds[nfds].events = POLLRDNORM;
+        ++nfds;
+    }
+    if (media_udp_handle != ~uintptr_t{0}) {
+        media_idx = static_cast<int>(nfds);
+        fds[nfds].fd = static_cast<SOCKET>(media_udp_handle);
         fds[nfds].events = POLLRDNORM;
         ++nfds;
     }
@@ -212,17 +233,29 @@ void wait_ipc_or_udp(uintptr_t ipc_handle, uintptr_t udp_handle, bool& ipc_ready
         return;
     }
     ipc_ready = (fds[0].revents & (POLLRDNORM | POLLHUP | POLLERR)) != 0;
-    if (nfds > 1) {
-        udp_ready = (fds[1].revents & (POLLRDNORM | POLLERR)) != 0;
+    if (input_idx >= 0) {
+        input_udp_ready = (fds[input_idx].revents & (POLLRDNORM | POLLERR)) != 0;
+    }
+    if (media_idx >= 0) {
+        media_udp_ready = (fds[media_idx].revents & (POLLRDNORM | POLLERR)) != 0;
     }
 #else
-    struct pollfd fds[2]{};
+    struct pollfd fds[3]{};
     nfds_t nfds = 0;
     fds[nfds].fd = static_cast<int>(ipc_handle);
     fds[nfds].events = POLLIN;
     ++nfds;
-    if (udp_handle != ~uintptr_t{0}) {
-        fds[nfds].fd = static_cast<int>(udp_handle);
+    int input_idx = -1;
+    int media_idx = -1;
+    if (input_udp_handle != ~uintptr_t{0}) {
+        input_idx = static_cast<int>(nfds);
+        fds[nfds].fd = static_cast<int>(input_udp_handle);
+        fds[nfds].events = POLLIN;
+        ++nfds;
+    }
+    if (media_udp_handle != ~uintptr_t{0}) {
+        media_idx = static_cast<int>(nfds);
+        fds[nfds].fd = static_cast<int>(media_udp_handle);
         fds[nfds].events = POLLIN;
         ++nfds;
     }
@@ -230,7 +263,8 @@ void wait_ipc_or_udp(uintptr_t ipc_handle, uintptr_t udp_handle, bool& ipc_ready
     if (rc < 0) {
         if (errno == EINTR) {
             ipc_ready = false;
-            udp_ready = false;
+            input_udp_ready = false;
+            media_udp_ready = false;
             return;
         }
         ipc_ready = true;
@@ -240,8 +274,11 @@ void wait_ipc_or_udp(uintptr_t ipc_handle, uintptr_t udp_handle, bool& ipc_ready
         return;
     }
     ipc_ready = (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0;
-    if (nfds > 1) {
-        udp_ready = (fds[1].revents & (POLLIN | POLLERR)) != 0;
+    if (input_idx >= 0) {
+        input_udp_ready = (fds[input_idx].revents & (POLLIN | POLLERR)) != 0;
+    }
+    if (media_idx >= 0) {
+        media_udp_ready = (fds[media_idx].revents & (POLLIN | POLLERR)) != 0;
     }
 #endif
 }
@@ -349,22 +386,40 @@ int main(int argc, char** argv) {
     hive::input::InputSink input_sink;
     hive::input::PlatformInputCapture input_capture;
     hive::input::UdpInputChannel udp_channel;
+    hive::stream::UdpMediaChannel media_channel;
     SessionKeyStore key_store;
 
     while (true) {
         bool ipc_ready = false;
-        bool udp_ready = false;
-        if (udp_channel.is_bound()) {
-            wait_ipc_or_udp(client.native_handle(), udp_channel.native_handle(), ipc_ready, udp_ready);
+        bool input_udp_ready = false;
+        bool media_udp_ready = false;
+        if (udp_channel.is_bound() || media_channel.is_bound()) {
+            wait_ipc_or_udp(
+                client.native_handle(),
+                udp_channel.is_bound() ? udp_channel.native_handle() : ~uintptr_t{0},
+                media_channel.is_bound() ? media_channel.native_handle() : ~uintptr_t{0},
+                ipc_ready,
+                input_udp_ready,
+                media_udp_ready
+            );
         } else {
             ipc_ready = true;
         }
 
-        if (udp_ready) {
+        if (input_udp_ready) {
             hive::input::InputEvent udp_ev;
             int drained = 0;
             while (drained < 64 && udp_channel.recv_event(udp_ev)) {
                 input_sink.inject(udp_ev);
+                ++drained;
+            }
+        }
+
+        if (media_udp_ready) {
+            bool frame_ready = false;
+            hive::stream::AssembledFrame assembled;
+            int drained = 0;
+            while (drained < 64 && media_channel.recv_packet(frame_ready, assembled)) {
                 ++drained;
             }
         }
@@ -417,10 +472,10 @@ int main(int argc, char** argv) {
 
             hive::ipc::secure_zero(media_key_hex.data(), media_key_hex.size());
             hive::ipc::secure_zero(input_key_hex.data(), input_key_hex.size());
-            hive::ipc::secure_zero(media_key.data(), media_key.size());
             hive::ipc::secure_zero(req.payload.data(), req.payload.size());
 
             if (session_id.empty() || !valid_media || !valid_input) {
+                hive::ipc::secure_zero(media_key.data(), media_key.size());
                 hive::ipc::secure_zero(input_key.data(), input_key.size());
                 const std::string msg = session_id.empty()
                     ? "Missing session_id"
@@ -431,7 +486,8 @@ int main(int argc, char** argv) {
                 continue;
             }
 
-            key_store.set(session_id, input_key.data());
+            key_store.set(session_id, media_key.data(), input_key.data());
+            hive::ipc::secure_zero(media_key.data(), media_key.size());
             hive::ipc::secure_zero(input_key.data(), input_key.size());
 
             hive::ipc::IpcFrame ack;
@@ -624,12 +680,165 @@ int main(int argc, char** argv) {
             continue;
         }
 
+        if (req.type == hive::ipc::kMsgStreamUdpConfigure) {
+            std::string_view json(reinterpret_cast<const char*>(req.payload.data()), req.payload.size());
+            std::string session_id = extract_json_string(json, "session_id");
+            bool allow_loopback = extract_json_bool(json, "allow_loopback", false);
+            std::string bind_ip = extract_json_string(json, "bind_ip");
+            if (bind_ip.empty()) {
+                bind_ip = allow_loopback ? "127.0.0.1" : "0.0.0.0";
+            }
+            uint64_t listen_port_raw = extract_json_uint64(json, "listen_port", 0ULL);
+            std::string peer_ip = extract_json_string(json, "peer_ip");
+            uint64_t peer_port_raw = extract_json_uint64(json, "peer_port", 0ULL);
+            uint64_t epoch_raw = extract_json_uint64(json, "session_epoch", 1ULL);
+            uint64_t max_shard_raw = extract_json_uint64(
+                json,
+                "max_shard_bytes",
+                hive::stream::UdpMediaChannel::kDefaultShardBytes
+            );
+            uint64_t fec_parity_raw = extract_json_uint64(
+                json,
+                "fec_parity_shards",
+                hive::stream::UdpMediaChannel::kDefaultParityShards
+            );
+
+            if (!key_store.has_key || session_id.empty() || session_id != key_store.session_id) {
+                if (!send_error(client, "No matching session key for UDP media channel")) {
+                    break;
+                }
+                continue;
+            }
+            if (listen_port_raw > 65535ULL || peer_port_raw > 65535ULL || epoch_raw > 0xFFFFFFFFULL
+                || max_shard_raw > 65535ULL || fec_parity_raw > 255ULL) {
+                if (!send_error(client, "Invalid stream configuration parameters")) {
+                    break;
+                }
+                continue;
+            }
+
+            if (!media_channel.can_configure_keys(key_store.media_key.data(), static_cast<uint32_t>(epoch_raw))) {
+                if (!send_error(client, "Rejected stream session_epoch rollback")) {
+                    break;
+                }
+                continue;
+            }
+
+            uint16_t bound_port = 0;
+            if (!media_channel.bind_local(bind_ip, static_cast<uint16_t>(listen_port_raw), allow_loopback, &bound_port)) {
+                if (!send_error(client, "Failed to bind UDP media socket")) {
+                    break;
+                }
+                continue;
+            }
+
+            if (!peer_ip.empty() || peer_port_raw > 0ULL) {
+                if (!media_channel.set_peer(peer_ip, static_cast<uint16_t>(peer_port_raw), allow_loopback)) {
+                    media_channel.close_socket();
+                    media_channel.clear_keys();
+                    if (!send_error(client, "Invalid or disallowed UDP media peer endpoint")) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+
+            if (!media_channel.configure_keys(key_store.media_key.data(), static_cast<uint32_t>(epoch_raw))) {
+                media_channel.close_socket();
+                if (!send_error(client, "Rejected stream session_epoch rollback")) {
+                    break;
+                }
+                continue;
+            }
+
+            media_channel.set_stream_params(
+                static_cast<uint16_t>(max_shard_raw),
+                static_cast<uint8_t>(fec_parity_raw)
+            );
+
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgStreamAck;
+            ack.flags = 0;
+            const std::string ack_body = "{\"listen_port\":" + std::to_string(bound_port)
+                + ",\"session_id\":\"" + escape_json_string(session_id) + "\"}";
+            ack.payload.assign(ack_body.begin(), ack_body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgStreamSendFrame) {
+            if (req.payload.size() < 3U
+                || req.payload.size() - 2U > hive::stream::kMaxFrameBytes
+                || !hive::stream::is_valid_stream_kind(req.payload[0])
+                || !media_channel.has_peer()) {
+                if (!send_error(client, "Malformed STREAM_SEND_FRAME or peer not configured")) {
+                    break;
+                }
+                continue;
+            }
+            const auto kind = static_cast<hive::stream::StreamKind>(req.payload[0]);
+            const uint8_t flags = req.payload[1];
+            uint32_t frame_id = 0;
+            uint32_t shards_sent = 0;
+            if (!media_channel.send_frame(
+                    kind,
+                    flags,
+                    req.payload.data() + 2,
+                    req.payload.size() - 2U,
+                    &frame_id,
+                    &shards_sent)) {
+                if (!send_error(client, "Failed to send encrypted UDP media frame")) {
+                    break;
+                }
+                continue;
+            }
+
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgStreamAck;
+            ack.flags = 0;
+            const std::string ack_body = "{\"frame_id\":" + std::to_string(frame_id)
+                + ",\"shards_sent\":" + std::to_string(shards_sent) + "}";
+            ack.payload.assign(ack_body.begin(), ack_body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgStreamStatsReq) {
+            const hive::stream::MediaStats st = media_channel.stats();
+            const std::string body = "{\"packets_sent\":" + std::to_string(st.packets_sent)
+                + ",\"packets_recv\":" + std::to_string(st.packets_recv)
+                + ",\"packets_dropped\":" + std::to_string(st.packets_dropped)
+                + ",\"frames_sent\":" + std::to_string(st.frames_sent)
+                + ",\"frames_completed\":" + std::to_string(st.frames_completed)
+                + ",\"frames_fec_recovered\":" + std::to_string(st.frames_fec_recovered)
+                + ",\"frames_dropped_incomplete\":" + std::to_string(st.frames_dropped_incomplete)
+                + ",\"bytes_sent\":" + std::to_string(st.bytes_sent)
+                + ",\"bytes_recv\":" + std::to_string(st.bytes_recv)
+                + ",\"last_frame_id\":" + std::to_string(st.last_frame_id)
+                + ",\"last_stream_kind\":" + std::to_string(static_cast<unsigned>(st.last_stream_kind))
+                + ",\"last_frame_bytes\":" + std::to_string(st.last_frame_bytes) + "}";
+            hive::ipc::IpcFrame resp;
+            resp.type = hive::ipc::kMsgStreamStatsResp;
+            resp.flags = 0;
+            resp.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(resp, 2000)) {
+                break;
+            }
+            continue;
+        }
+
         if (!send_error(client, "Unsupported IPC message type")) {
             break;
         }
     }
 
     input_capture.stop();
+    media_channel.clear_keys();
+    media_channel.close_socket();
     udp_channel.clear_keys();
     udp_channel.close_socket();
     key_store.clear();

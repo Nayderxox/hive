@@ -434,4 +434,144 @@ final class IpcFrameAndSupervisorTest {
             );
         }
     }
+
+    @Test
+    void liveEncryptedUdpStreamWithFecBetweenTwoEngines(@TempDir Path tempDir) throws Exception {
+        Optional<Path> enginePath = NativeEngineLocator.findDefault();
+        Assumptions.assumeTrue(enginePath.isPresent(), "hive-engine binary not built");
+
+        SessionKeyExchange.EphemeralKeyPair alice = SessionKeyExchange.generateEphemeralKeyPair();
+        SessionKeyExchange.EphemeralKeyPair bob = SessionKeyExchange.generateEphemeralKeyPair();
+        byte[] secret = SessionKeyExchange.computeSharedSecret(
+            alice.keyPair().getPrivate(),
+            bob.x509PublicKey()
+        );
+        SessionKeyExchange.SessionKeys keys = SessionKeyExchange.deriveSessionKeys(
+            TOKEN,
+            secret,
+            alice.x509PublicKey(),
+            bob.x509PublicKey(),
+            Security.randomBytes(16),
+            Security.randomBytes(16),
+            System.nanoTime(),
+            SessionKeyExchange.DEFAULT_SESSION_TTL_NANOS
+        );
+
+        Path receiverDir = Files.createDirectories(tempDir.resolve("stream-rx"));
+        Path senderDir = Files.createDirectories(tempDir.resolve("stream-tx"));
+
+        try (
+            NativeEngineSupervisor receiverSup = new NativeEngineSupervisor(
+                enginePath.get(),
+                receiverDir,
+                new long[] {50L}
+            );
+            NativeEngineSupervisor senderSup = new NativeEngineSupervisor(
+                enginePath.get(),
+                senderDir,
+                new long[] {50L}
+            )
+        ) {
+            receiverSup.start();
+            senderSup.start();
+
+            receiverSup.pushSessionKeys("0000000000000002", keys);
+            senderSup.pushSessionKeys("0000000000000001", keys);
+
+            Map<String, Object> rxCfg = receiverSup.configureUdpStream(
+                keys.sessionIdHex(),
+                "127.0.0.1",
+                0,
+                null,
+                0,
+                1L,
+                true,
+                1200,
+                2
+            );
+            int rxPort = ((Number) rxCfg.get("listen_port")).intValue();
+            assertTrue(rxPort > 0);
+
+            senderSup.configureUdpStream(
+                keys.sessionIdHex(),
+                "127.0.0.1",
+                0,
+                "127.0.0.1",
+                rxPort,
+                1L,
+                true,
+                1200,
+                2
+            );
+
+            byte[] framePayload = new byte[12288];
+            for (int i = 0; i < framePayload.length; i++) {
+                framePayload[i] = (byte) ((i * 31 + 7) & 0xFF);
+            }
+
+            Map<String, Object> sendAck = senderSup.sendStreamFrame(1, 1, framePayload);
+            assertEquals(1L, ((Number) sendAck.get("frame_id")).longValue());
+            assertTrue(((Number) sendAck.get("shards_sent")).longValue() >= 13L);
+
+            Map<String, Object> rxStats = Map.of();
+            long completed = 0L;
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3L);
+            while (System.nanoTime() < deadline) {
+                rxStats = receiverSup.getStreamStats(1000L);
+                completed = ((Number) rxStats.get("frames_completed")).longValue();
+                if (completed >= 1L) {
+                    break;
+                }
+                Thread.sleep(20L);
+            }
+            assertEquals(1L, completed, "Receiver must decrypt, FEC-reassemble, and complete frame");
+            assertEquals(12288L, ((Number) rxStats.get("last_frame_bytes")).longValue());
+            assertEquals(1L, ((Number) rxStats.get("last_stream_kind")).longValue());
+
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> senderSup.configureUdpStream(
+                    keys.sessionIdHex(),
+                    "127.0.0.1",
+                    0,
+                    "8.8.8.8",
+                    rxPort,
+                    2L,
+                    true,
+                    1200,
+                    2
+                )
+            );
+
+            assertThrows(
+                IOException.class,
+                () -> senderSup.configureUdpStream(
+                    keys.sessionIdHex(),
+                    "127.0.0.1",
+                    0,
+                    "127.0.0.1",
+                    rxPort,
+                    0L,
+                    true,
+                    1200,
+                    2
+                )
+            );
+
+            Map<String, Object> sendAfterRollback = senderSup.sendStreamFrame(1, 0, framePayload);
+            assertEquals(2L, ((Number) sendAfterRollback.get("frame_id")).longValue());
+
+            long completedAfter = 0L;
+            long deadline2 = System.nanoTime() + TimeUnit.SECONDS.toNanos(3L);
+            while (System.nanoTime() < deadline2) {
+                Map<String, Object> statsAfter = receiverSup.getStreamStats(1000L);
+                completedAfter = ((Number) statsAfter.get("frames_completed")).longValue();
+                if (completedAfter >= 2L) {
+                    break;
+                }
+                Thread.sleep(20L);
+            }
+            assertEquals(2L, completedAfter, "Active stream channel must stay alive after rejected epoch rollback");
+        }
+    }
 }
