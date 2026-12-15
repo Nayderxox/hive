@@ -661,6 +661,111 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         }
     }
 
+    public Map<String, Object> createVirtualDisplay(
+        String displayKey,
+        String targetNodeId,
+        int widthPx,
+        int heightPx,
+        int dpiScaleMilli,
+        int refreshHz,
+        boolean hidpi,
+        boolean dryRun
+    ) throws IOException {
+        String validKey = TeleportCommand.validateRequiredLabel(displayKey, "displayKey");
+        String validTarget = TeleportCommand.validateRequiredLabel(targetNodeId, "targetNodeId");
+        if (widthPx < 320 || widthPx > 7680 || heightPx < 240 || heightPx > 4320) {
+            throw new IllegalArgumentException("Virtual display dimensions out of bounds");
+        }
+        if (dpiScaleMilli < 500 || dpiScaleMilli > 4000) {
+            throw new IllegalArgumentException("dpiScaleMilli must be in 500..4000");
+        }
+        if (refreshHz < 24 || refreshHz > 240) {
+            throw new IllegalArgumentException("refreshHz must be in 24..240");
+        }
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("display_key", validKey);
+        body.put("target_node_id", validTarget);
+        body.put("width_px", widthPx);
+        body.put("height_px", heightPx);
+        body.put("dpi_scale_milli", dpiScaleMilli);
+        body.put("refresh_hz", refreshHz);
+        body.put("hidpi", hidpi);
+        body.put("dry_run", dryRun);
+        return sendProxyJsonExpectAck(IpcMessageType.VDISPLAY_CREATE, body, HANDSHAKE_TIMEOUT_MS);
+    }
+
+    public Map<String, Object> destroyVirtualDisplay(String displayKey) throws IOException {
+        String validKey = TeleportCommand.validateRequiredLabel(displayKey, "displayKey");
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("display_key", validKey);
+        return sendProxyJsonExpectAck(IpcMessageType.VDISPLAY_DESTROY, body, HANDSHAKE_TIMEOUT_MS);
+    }
+
+    public Map<String, Object> listVirtualDisplays(long timeoutMs) throws IOException {
+        return sendProxyEmptyExpectType(
+            IpcMessageType.VDISPLAY_LIST_REQ,
+            IpcMessageType.VDISPLAY_LIST_RESP,
+            timeoutMs
+        );
+    }
+
+    public Map<String, Object> sendTeleportCommand(TeleportCommand command) throws IOException {
+        Objects.requireNonNull(command, "command");
+        return sendProxyJsonExpectAck(IpcMessageType.TELEPORT_COMMAND, command.toMap(), HANDSHAKE_TIMEOUT_MS);
+    }
+
+    public Map<String, Object> getTeleportState(long timeoutMs) throws IOException {
+        return sendProxyEmptyExpectType(
+            IpcMessageType.TELEPORT_STATE_REQ,
+            IpcMessageType.TELEPORT_STATE_RESP,
+            timeoutMs
+        );
+    }
+
+    private Map<String, Object> sendProxyJsonExpectAck(
+        int msgType,
+        Map<String, Object> body,
+        long timeoutMs
+    ) throws IOException {
+        long clampedTimeout = Math.max(100L, timeoutMs);
+        byte[] jsonBytes = Json.stringify(body).getBytes(StandardCharsets.UTF_8);
+        synchronized (ioLock) {
+            SocketChannel ch = requireReadyChannel();
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(clampedTimeout);
+            new IpcFrame(msgType, IpcMessageType.FLAG_ACK_REQUIRED, jsonBytes).writeTo(ch, deadline);
+            IpcFrame resp = IpcFrame.readFrom(ch, deadline);
+            if (resp.type() == IpcMessageType.ERROR) {
+                throw new IOException("Engine proxy error: " + new String(resp.payload(), StandardCharsets.UTF_8));
+            }
+            if (resp.type() != IpcMessageType.PROXY_ACK) {
+                throw new IOException("Unexpected proxy ack type=" + resp.type());
+            }
+            return new LinkedHashMap<>(Json.parseObject(new String(resp.payload(), StandardCharsets.UTF_8)));
+        }
+    }
+
+    private Map<String, Object> sendProxyEmptyExpectType(
+        int reqType,
+        int expectedRespType,
+        long timeoutMs
+    ) throws IOException {
+        long clampedTimeout = Math.max(100L, timeoutMs);
+        synchronized (ioLock) {
+            SocketChannel ch = requireReadyChannel();
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(clampedTimeout);
+            new IpcFrame(reqType, 0, new byte[0]).writeTo(ch, deadline);
+            IpcFrame resp = IpcFrame.readFrom(ch, deadline);
+            if (resp.type() == IpcMessageType.ERROR) {
+                throw new IOException("Engine proxy error: " + new String(resp.payload(), StandardCharsets.UTF_8));
+            }
+            if (resp.type() != expectedRespType) {
+                throw new IOException("Unexpected proxy response type=" + resp.type());
+            }
+            return new LinkedHashMap<>(Json.parseObject(new String(resp.payload(), StandardCharsets.UTF_8)));
+        }
+    }
+
     public static void authenticateServerChannel(SocketChannel channel, byte[] ipcSecret, long deadlineNanos)
         throws IOException {
         byte[] challenge = Security.randomBytes(32);

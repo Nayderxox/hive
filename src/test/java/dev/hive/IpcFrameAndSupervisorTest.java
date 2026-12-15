@@ -13,6 +13,7 @@ import dev.hive.ipc.IpcFrame;
 import dev.hive.ipc.IpcMessageType;
 import dev.hive.ipc.NativeEngineLocator;
 import dev.hive.ipc.NativeEngineSupervisor;
+import dev.hive.ipc.TeleportCommand;
 import dev.hive.protocol.SessionKeyExchange;
 import dev.hive.security.Security;
 import java.io.IOException;
@@ -928,6 +929,115 @@ final class IpcFrameAndSupervisorTest {
                 IllegalArgumentException.class,
                 () -> receiverSup.setAudioRoute("invalid_mode", "mac-studio", false)
             );
+        }
+    }
+
+    @Test
+    void liveNativeEngineE2eVirtualDisplayAndTeleportState(@TempDir Path tempDir) throws Exception {
+        Optional<Path> enginePath = NativeEngineLocator.findDefault();
+        Assumptions.assumeTrue(enginePath.isPresent(), "hive-engine binary not built");
+
+        try (NativeEngineSupervisor sup = new NativeEngineSupervisor(enginePath.get(), tempDir, new long[]{50L})) {
+            sup.start();
+
+            Map<String, Object> created = sup.createVirtualDisplay(
+                "vd-e2e-1",
+                "bbbb2222cccc3333",
+                2560,
+                1600,
+                2000,
+                60,
+                true,
+                true
+            );
+            assertEquals("vd-e2e-1", created.get("display_key"));
+            assertEquals(1280, ((Number) created.get("logical_width")).intValue());
+            assertEquals(800, ((Number) created.get("logical_height")).intValue());
+            assertEquals(Boolean.TRUE, created.get("hidpi"));
+            assertEquals(Boolean.TRUE, created.get("dry_run"));
+
+            Map<String, Object> listed = sup.listVirtualDisplays(1000L);
+            @SuppressWarnings("unchecked")
+            java.util.List<Map<String, Object>> displays =
+                (java.util.List<Map<String, Object>>) listed.get("displays");
+            assertEquals(1, displays.size());
+
+            Map<String, Object> dragAck = sup.sendTeleportCommand(new TeleportCommand(
+                "begin_drag",
+                "win-e2e",
+                "aaaa1111bbbb2222",
+                "aaaa1111bbbb2222",
+                "disp-1",
+                "",
+                777L,
+                100,
+                200,
+                1200,
+                800,
+                2000
+            ));
+            assertEquals("dragging_edge", dragAck.get("state"));
+
+            Map<String, Object> provAck = sup.sendTeleportCommand(new TeleportCommand(
+                "provision",
+                "win-e2e",
+                "aaaa1111bbbb2222",
+                "bbbb2222cccc3333",
+                "disp-1",
+                "vd-e2e-1",
+                777L,
+                100,
+                200,
+                1200,
+                800,
+                2000
+            ));
+            assertEquals("provisioning_vdisplay", provAck.get("state"));
+
+            Map<String, Object> commitAck = sup.sendTeleportCommand(new TeleportCommand(
+                "commit_remote",
+                "win-e2e",
+                "aaaa1111bbbb2222",
+                "bbbb2222cccc3333",
+                "disp-1",
+                "vd-e2e-1",
+                777L,
+                -240,
+                50,
+                1200,
+                800,
+                2000
+            ));
+            assertEquals("active_remote_proxy", commitAck.get("state"));
+            assertEquals(-240, ((Number) commitAck.get("x")).intValue());
+            assertEquals(Boolean.FALSE, commitAck.get("zero_ms_native"));
+
+            Map<String, Object> retAck = sup.sendTeleportCommand(new TeleportCommand(
+                "return_home",
+                "win-e2e",
+                "aaaa1111bbbb2222",
+                "aaaa1111bbbb2222",
+                "",
+                "",
+                777L,
+                100,
+                200,
+                1200,
+                800,
+                2000
+            ));
+            assertEquals("local_native", retAck.get("state"));
+            assertEquals(Boolean.TRUE, retAck.get("zero_ms_native"));
+
+            Map<String, Object> stateResp = sup.getTeleportState(1000L);
+            @SuppressWarnings("unchecked")
+            java.util.List<Map<String, Object>> windows =
+                (java.util.List<Map<String, Object>>) stateResp.get("windows");
+            assertEquals(1, windows.size());
+            assertEquals("local_native", windows.get(0).get("state"));
+
+            Map<String, Object> destroyed = sup.destroyVirtualDisplay("vd-e2e-1");
+            assertEquals(Boolean.TRUE, destroyed.get("destroyed"));
         }
     }
 }

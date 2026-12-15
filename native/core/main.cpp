@@ -7,10 +7,12 @@
 #include "ipc_frame.hpp"
 #include "nal_format.hpp"
 #include "qoi_codec.hpp"
+#include "teleport_state.hpp"
 #include "udp_input_channel.hpp"
 #include "udp_media_channel.hpp"
 #include "unix_ipc_client.hpp"
 #include "video_pipeline.hpp"
+#include "virtual_display.hpp"
 
 #include <array>
 #include <cctype>
@@ -199,6 +201,80 @@ uint64_t extract_json_uint64(std::string_view json, std::string_view key, uint64
         ++pos;
     }
     return val;
+}
+
+int64_t extract_json_int64(std::string_view json, std::string_view key, int64_t fallback) {
+    size_t colon = find_json_key_colon(json, key);
+    if (colon == std::string_view::npos) {
+        return fallback;
+    }
+    size_t pos = colon + 1;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) {
+        ++pos;
+    }
+    if (pos >= json.size()) {
+        return fallback;
+    }
+    bool negative = false;
+    if (json[pos] == '-') {
+        negative = true;
+        ++pos;
+    }
+    if (pos >= json.size() || !std::isdigit(static_cast<unsigned char>(json[pos]))) {
+        return fallback;
+    }
+    uint64_t mag = 0;
+    const uint64_t limit = negative
+        ? static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL
+        : static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    while (pos < json.size() && std::isdigit(static_cast<unsigned char>(json[pos]))) {
+        const uint64_t digit = static_cast<uint64_t>(json[pos] - '0');
+        if (mag > (limit - digit) / 10ULL) {
+            return fallback;
+        }
+        mag = mag * 10ULL + digit;
+        ++pos;
+    }
+    if (!negative) {
+        return static_cast<int64_t>(mag);
+    }
+    if (mag == static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL) {
+        return std::numeric_limits<int64_t>::min();
+    }
+    return -static_cast<int64_t>(mag);
+}
+
+std::string format_vdisplay_json(const hive::proxy::VirtualDisplayInfo& info) {
+    return "{\"display_key\":\"" + escape_json_string(info.display_key)
+        + "\",\"target_node_id\":\"" + escape_json_string(info.target_node_id)
+        + "\",\"os_display_id\":" + std::to_string(info.os_display_id)
+        + ",\"pixel_width\":" + std::to_string(info.pixel_width)
+        + ",\"pixel_height\":" + std::to_string(info.pixel_height)
+        + ",\"logical_width\":" + std::to_string(info.logical_width)
+        + ",\"logical_height\":" + std::to_string(info.logical_height)
+        + ",\"dpi_scale_milli\":" + std::to_string(info.dpi_scale_milli)
+        + ",\"refresh_hz\":" + std::to_string(info.refresh_hz)
+        + ",\"hidpi\":" + std::string(info.hidpi ? "true" : "false")
+        + ",\"dry_run\":" + std::string(info.dry_run ? "true" : "false")
+        + ",\"active\":" + std::string(info.active ? "true" : "false")
+        + ",\"backend\":\"" + escape_json_string(info.backend) + "\"}";
+}
+
+std::string format_teleport_window_json(const hive::proxy::TeleportWindowRecord& rec) {
+    return "{\"window_id\":\"" + escape_json_string(rec.window_id)
+        + "\",\"owner_node_id\":\"" + escape_json_string(rec.owner_node_id)
+        + "\",\"host_node_id\":\"" + escape_json_string(rec.host_node_id)
+        + "\",\"target_display_id\":\"" + escape_json_string(rec.target_display_id)
+        + "\",\"vdisplay_key\":\"" + escape_json_string(rec.vdisplay_key)
+        + "\",\"app_pid\":" + std::to_string(rec.app_pid)
+        + ",\"x\":" + std::to_string(rec.x)
+        + ",\"y\":" + std::to_string(rec.y)
+        + ",\"width\":" + std::to_string(rec.width)
+        + ",\"height\":" + std::to_string(rec.height)
+        + ",\"dpi_scale_milli\":" + std::to_string(rec.dpi_scale_milli)
+        + ",\"state\":\"" + escape_json_string(hive::proxy::teleport_state_name(rec.state))
+        + "\",\"generation\":" + std::to_string(rec.generation)
+        + ",\"zero_ms_native\":" + std::string(rec.zero_ms_native ? "true" : "false") + "}";
 }
 
 void wait_ipc_or_udp(
@@ -394,6 +470,8 @@ int main(int argc, char** argv) {
     hive::stream::UdpMediaChannel media_channel;
     hive::stream::PlatformVideoPipeline video_pipeline;
     hive::stream::PlatformAudioPipeline audio_pipeline;
+    hive::proxy::VirtualDisplayManager vdisplay_manager;
+    hive::proxy::TeleportStateMachine teleport_sm;
     SessionKeyStore key_store;
     uint64_t qoi_tiles_decoded = 0;
     uint64_t qoi_tile_errors = 0;
@@ -1172,11 +1250,213 @@ int main(int argc, char** argv) {
             continue;
         }
 
+        if (req.type == hive::ipc::kMsgVDisplayCreate) {
+            std::string_view json(reinterpret_cast<const char*>(req.payload.data()), req.payload.size());
+            const std::string display_key = extract_json_string(json, "display_key");
+            const std::string target_node_id = extract_json_string(json, "target_node_id");
+            const uint64_t width_raw = extract_json_uint64(json, "width_px", 1920ULL);
+            const uint64_t height_raw = extract_json_uint64(json, "height_px", 1080ULL);
+            const uint64_t dpi_raw = extract_json_uint64(json, "dpi_scale_milli", 1000ULL);
+            const uint64_t refresh_raw = extract_json_uint64(json, "refresh_hz", 60ULL);
+            const bool hidpi = extract_json_bool(json, "hidpi", false);
+            const bool dry_run = extract_json_bool(json, "dry_run", true);
+
+            if (width_raw > 0xFFFFFFFFULL || height_raw > 0xFFFFFFFFULL
+                || dpi_raw > 0xFFFFFFFFULL || refresh_raw > 0xFFFFFFFFULL) {
+                if (!send_error(client, "VDISPLAY_CREATE integer parameter out of range")) {
+                    break;
+                }
+                continue;
+            }
+
+            hive::proxy::VirtualDisplaySpec spec{};
+            spec.display_key = display_key;
+            spec.target_node_id = target_node_id;
+            spec.width_px = static_cast<uint32_t>(width_raw);
+            spec.height_px = static_cast<uint32_t>(height_raw);
+            spec.dpi_scale_milli = static_cast<uint32_t>(dpi_raw);
+            spec.refresh_hz = static_cast<uint32_t>(refresh_raw);
+            spec.hidpi = hidpi;
+            spec.dry_run = dry_run;
+
+            hive::proxy::VirtualDisplayInfo info{};
+            std::string err;
+            if (!vdisplay_manager.create(spec, info, err)) {
+                if (!send_error(client, err.empty() ? "Failed to create virtual display" : err)) {
+                    break;
+                }
+                continue;
+            }
+
+            const std::string ack_body = format_vdisplay_json(info);
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgProxyAck;
+            ack.flags = 0;
+            ack.payload.assign(ack_body.begin(), ack_body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgVDisplayDestroy) {
+            std::string_view json(reinterpret_cast<const char*>(req.payload.data()), req.payload.size());
+            const std::string display_key = extract_json_string(json, "display_key");
+            if (!hive::proxy::is_valid_proxy_label(display_key)) {
+                if (!send_error(client, "Invalid VDISPLAY_DESTROY display_key")) {
+                    break;
+                }
+                continue;
+            }
+            const bool destroyed = vdisplay_manager.destroy(display_key);
+            const std::string ack_body = "{\"display_key\":\""
+                + escape_json_string(display_key)
+                + "\",\"destroyed\":" + std::string(destroyed ? "true" : "false") + "}";
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgProxyAck;
+            ack.flags = 0;
+            ack.payload.assign(ack_body.begin(), ack_body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgVDisplayListReq) {
+            const hive::proxy::VirtualDisplayCapabilities caps = vdisplay_manager.probe_capabilities();
+            const std::vector<hive::proxy::VirtualDisplayInfo> displays = vdisplay_manager.list();
+            std::string body = "{\"capabilities\":{\"platform\":\""
+                + escape_json_string(caps.platform)
+                + "\",\"backend\":\"" + escape_json_string(caps.backend)
+                + "\",\"supported\":" + std::string(caps.supported ? "true" : "false")
+                + ",\"sip_safe\":" + std::string(caps.sip_safe ? "true" : "false")
+                + ",\"max_virtual_displays\":" + std::to_string(caps.max_virtual_displays)
+                + ",\"notes\":\"" + escape_json_string(caps.notes)
+                + "\"},\"displays\":[";
+            for (size_t i = 0; i < displays.size(); ++i) {
+                if (i > 0U) {
+                    body += ",";
+                }
+                body += format_vdisplay_json(displays[i]);
+            }
+            body += "]}";
+            hive::ipc::IpcFrame resp;
+            resp.type = hive::ipc::kMsgVDisplayListResp;
+            resp.flags = 0;
+            resp.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(resp, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgTeleportCommand) {
+            std::string_view json(reinterpret_cast<const char*>(req.payload.data()), req.payload.size());
+            const std::string action_str = extract_json_string(json, "action");
+            hive::proxy::TeleportAction action = hive::proxy::TeleportAction::kBeginDrag;
+            if (!hive::proxy::parse_teleport_action(action_str, action)) {
+                if (!send_error(client, "Invalid TELEPORT_COMMAND action")) {
+                    break;
+                }
+                continue;
+            }
+
+            const uint64_t app_pid_raw = extract_json_uint64(json, "app_pid", 0ULL);
+            const int64_t x_raw = extract_json_int64(json, "x", 0LL);
+            const int64_t y_raw = extract_json_int64(json, "y", 0LL);
+            const uint64_t width_raw = extract_json_uint64(json, "width", 0ULL);
+            const uint64_t height_raw = extract_json_uint64(json, "height", 0ULL);
+            const uint64_t dpi_raw = extract_json_uint64(json, "dpi_scale_milli", 1000ULL);
+
+            if (app_pid_raw > 0xFFFFFFFFULL
+                || x_raw < hive::proxy::kMinWindowCoord || x_raw > hive::proxy::kMaxWindowCoord
+                || y_raw < hive::proxy::kMinWindowCoord || y_raw > hive::proxy::kMaxWindowCoord
+                || width_raw > hive::proxy::kMaxWindowDim || height_raw > hive::proxy::kMaxWindowDim
+                || dpi_raw > 0xFFFFFFFFULL) {
+                if (!send_error(client, "TELEPORT_COMMAND geometry parameter out of range")) {
+                    break;
+                }
+                continue;
+            }
+
+            hive::proxy::TeleportCommandRequest cmd{};
+            cmd.action = action;
+            cmd.window_id = extract_json_string(json, "window_id");
+            cmd.owner_node_id = extract_json_string(json, "owner_node_id");
+            cmd.host_node_id = extract_json_string(json, "host_node_id");
+            cmd.target_display_id = extract_json_string(json, "target_display_id");
+            cmd.vdisplay_key = extract_json_string(json, "vdisplay_key");
+            cmd.app_pid = static_cast<uint32_t>(app_pid_raw);
+            cmd.x = static_cast<int32_t>(x_raw);
+            cmd.y = static_cast<int32_t>(y_raw);
+            cmd.width = static_cast<uint32_t>(width_raw);
+            cmd.height = static_cast<uint32_t>(height_raw);
+            cmd.dpi_scale_milli = static_cast<uint32_t>(dpi_raw);
+
+            if (cmd.action == hive::proxy::TeleportAction::kCommitRemote) {
+                hive::proxy::TeleportWindowRecord existing{};
+                const bool found_win = teleport_sm.find(cmd.window_id, existing);
+                const std::string effective_host =
+                    cmd.host_node_id.empty() && found_win ? existing.host_node_id : cmd.host_node_id;
+                const std::string effective_vdisplay =
+                    cmd.vdisplay_key.empty() && found_win ? existing.vdisplay_key : cmd.vdisplay_key;
+                if (!effective_host.empty() && effective_host != cmd.owner_node_id) {
+                    hive::proxy::VirtualDisplayInfo vd_info{};
+                    if (effective_vdisplay.empty() || !vdisplay_manager.find(effective_vdisplay, vd_info)) {
+                        if (!send_error(client, "Unknown vdisplay_key for commit_remote")) {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            hive::proxy::TeleportWindowRecord rec{};
+            std::string err;
+            if (!teleport_sm.apply(cmd, rec, err)) {
+                if (!send_error(client, err.empty() ? "TELEPORT_COMMAND rejected" : err)) {
+                    break;
+                }
+                continue;
+            }
+
+            const std::string ack_body = format_teleport_window_json(rec);
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgProxyAck;
+            ack.flags = 0;
+            ack.payload.assign(ack_body.begin(), ack_body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgTeleportStateReq) {
+            const std::vector<hive::proxy::TeleportWindowRecord> windows = teleport_sm.list();
+            std::string body = "{\"windows\":[";
+            for (size_t i = 0; i < windows.size(); ++i) {
+                if (i > 0U) {
+                    body += ",";
+                }
+                body += format_teleport_window_json(windows[i]);
+            }
+            body += "]}";
+            hive::ipc::IpcFrame resp;
+            resp.type = hive::ipc::kMsgTeleportStateResp;
+            resp.flags = 0;
+            resp.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(resp, 2000)) {
+                break;
+            }
+            continue;
+        }
+
         if (!send_error(client, "Unsupported IPC message type")) {
             break;
         }
     }
 
+    vdisplay_manager.destroy_all();
     audio_pipeline.stop();
     video_pipeline.stop();
     input_capture.stop();

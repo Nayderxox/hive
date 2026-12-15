@@ -32,6 +32,14 @@ public final class IpcMessageType {
     public static final int AUDIO_PIPELINE_START = 0x0059;
     public static final int AUDIO_PIPELINE_STOP = 0x005A;
     public static final int AUDIO_ROUTE_SET = 0x005B;
+    public static final int VDISPLAY_CREATE = 0x0060;
+    public static final int VDISPLAY_DESTROY = 0x0061;
+    public static final int VDISPLAY_LIST_REQ = 0x0062;
+    public static final int VDISPLAY_LIST_RESP = 0x0063;
+    public static final int PROXY_ACK = 0x0064;
+    public static final int TELEPORT_COMMAND = 0x0065;
+    public static final int TELEPORT_STATE_REQ = 0x0066;
+    public static final int TELEPORT_STATE_RESP = 0x0067;
     public static final int ERROR = 0x00FF;
 
     public static final int FLAG_ACK_REQUIRED = 0x0001;

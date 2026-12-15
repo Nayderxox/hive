@@ -408,7 +408,10 @@ private:
                     ? static_cast<const float*>(abl->mBuffers[1].mData)
                     : ch0;
                 if (ch0 != nullptr && ch1 != nullptr) {
-                    const size_t avail = std::min<size_t>(num_frames, abl->mBuffers[0].mDataByteSize / sizeof(float));
+                    size_t avail = std::min<size_t>(num_frames, abl->mBuffers[0].mDataByteSize / sizeof(float));
+                    if (abl->mNumberBuffers > 1U) {
+                        avail = std::min<size_t>(avail, abl->mBuffers[1].mDataByteSize / sizeof(float));
+                    }
                     for (size_t i = 0; i < avail; ++i) {
                         cap_accum_.push_back(float_to_pcm16(ch0[i]));
                         if (target_ch == 2U) {

@@ -109,10 +109,34 @@ elseif(WIN32)
     target_link_libraries(hive_stream PUBLIC d3d11 dxgi mfplat mfuuid ole32 mmdevapi)
 endif()
 
+set(HIVE_PROXY_SOURCES
+    native/proxy/virtual_display.cpp
+    native/proxy/teleport_state.cpp
+)
+if(APPLE)
+    list(APPEND HIVE_PROXY_SOURCES native/platform/mac/mac_virtual_display.mm)
+elseif(WIN32)
+    list(APPEND HIVE_PROXY_SOURCES native/platform/win/win_virtual_display.cpp)
+else()
+    list(APPEND HIVE_PROXY_SOURCES native/platform/linux/linux_virtual_display.cpp)
+endif()
+
+add_library(hive_proxy STATIC
+    ${HIVE_PROXY_SOURCES}
+)
+target_include_directories(hive_proxy PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/native/proxy)
+target_link_libraries(hive_proxy PUBLIC hive_core)
+hive_apply_warnings(hive_proxy)
+if(APPLE)
+    target_link_libraries(hive_proxy PUBLIC "-framework CoreGraphics" "-framework Foundation")
+elseif(WIN32)
+    target_link_libraries(hive_proxy PUBLIC user32)
+endif()
+
 add_executable(hive-engine
     native/core/main.cpp
 )
-target_link_libraries(hive-engine PRIVATE hive_input hive_stream)
+target_link_libraries(hive-engine PRIVATE hive_input hive_stream hive_proxy)
 hive_apply_warnings(hive-engine)
 
 enable_testing()
@@ -136,3 +160,10 @@ add_executable(hive_stream_tests
 target_link_libraries(hive_stream_tests PRIVATE hive_stream)
 hive_apply_warnings(hive_stream_tests)
 add_test(NAME hive_stream_tests COMMAND hive_stream_tests)
+
+add_executable(hive_proxy_tests
+    native/tests/test_proxy.cpp
+)
+target_link_libraries(hive_proxy_tests PRIVATE hive_proxy)
+hive_apply_warnings(hive_proxy_tests)
+add_test(NAME hive_proxy_tests COMMAND hive_proxy_tests)
