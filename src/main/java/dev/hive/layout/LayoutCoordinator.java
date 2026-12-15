@@ -74,6 +74,9 @@ public final class LayoutCoordinator {
         Map<String, MonitorRect> next = new LinkedHashMap<>();
         List<Map<String, Object>> acks = new ArrayList<>(all.size());
         for (MonitorRect rect : all) {
+            if (rect.virtualDisplay()) {
+                continue;
+            }
             String layoutMonitorId = rect.nodeId() + ":" + rect.displayId();
             int dpiMilli = Math.max(500, Math.min(4000, (int) Math.round(rect.dpiScale() * 1000.0)));
             Map<String, Object> ack = supervisor.upsertLayoutMonitor(
@@ -157,6 +160,9 @@ public final class LayoutCoordinator {
                 if (edge != null && mon != null) {
                     int w = Math.max(200, Math.min(mon.widthPx() / 2, 1280));
                     int h = Math.max(200, Math.min(mon.heightPx() / 2, 800));
+                    long appPid = (win.nativeHandle() > 0L && win.nativeHandle() <= 0xFFFFFFFFL)
+                        ? win.nativeHandle()
+                        : 1L;
                     Optional<Map<String, Object>> teleported = edgeEscapeTeleport.teleport(
                         win.windowId(),
                         win.ownerNodeId(),
@@ -164,7 +170,7 @@ public final class LayoutCoordinator {
                         mon.displayId(),
                         edge,
                         win.windowId(),
-                        Math.max(1L, win.nativeHandle()),
+                        appPid,
                         w,
                         h
                     );

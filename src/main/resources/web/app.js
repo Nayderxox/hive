@@ -340,6 +340,7 @@ async function refresh(force = false) {
       render(status);
     }
     await refreshTopology();
+    await refreshNotifications();
   } catch (e) {
     if (!daemonStopped) {
       toast(e.message, true);
@@ -603,6 +604,204 @@ async function refreshTopology() {
     summary.textContent = "Topology unavailable: " + e.message;
   }
 }
+
+let launcherHits = [];
+let launcherSelectedIdx = 0;
+
+function closeLauncherModal() {
+  const modal = document.getElementById("launcherModal");
+  if (modal) {
+    modal.classList.add("hidden");
+  }
+}
+
+function renderLauncherResults() {
+  const container = document.getElementById("launcherResults");
+  if (!container) {
+    return;
+  }
+  container.replaceChildren();
+  if (!launcherHits.length) {
+    const empty = document.createElement("div");
+    empty.className = "kv";
+    empty.textContent = "No matching allowlisted apps.";
+    container.appendChild(empty);
+    return;
+  }
+  launcherHits.forEach((hit, idx) => {
+    const app = hit.app || {};
+    const item = document.createElement("div");
+    item.className = idx === launcherSelectedIdx ? "launcher-item selected" : "launcher-item";
+
+    const left = document.createElement("div");
+    const title = document.createElement("div");
+    title.className = "notif-title";
+    title.textContent = app.display_name || app.app_id || "App";
+    const meta = document.createElement("div");
+    meta.className = "launcher-meta";
+    meta.textContent = (app.os_name || "OS") + " • " + (app.node_id || "local") + " • " + (app.category || "app");
+    left.appendChild(title);
+    left.appendChild(meta);
+
+    const badge = document.createElement("span");
+    badge.className = hit.local_to_cursor ? "pill ok" : "pill";
+    badge.textContent = hit.local_to_cursor ? "native" : "proxy";
+
+    item.appendChild(left);
+    item.appendChild(badge);
+    item.addEventListener("click", () => launchSelectedApp(idx));
+    container.appendChild(item);
+  });
+}
+
+async function queryLauncher(q) {
+  try {
+    const cursorNode = topoRouter && topoRouter.active_node_id ? topoRouter.active_node_id : "";
+    const url = "/api/launcher/search?q=" + encodeURIComponent(q || "")
+      + "&cursor_node=" + encodeURIComponent(cursorNode)
+      + "&limit=12";
+    const resp = await api(url);
+    launcherHits = Array.isArray(resp.hits) ? resp.hits : [];
+    launcherSelectedIdx = 0;
+    renderLauncherResults();
+  } catch (e) {
+    toast("Launcher search failed: " + e.message, true);
+  }
+}
+
+async function openLauncherModal() {
+  const modal = document.getElementById("launcherModal");
+  const input = document.getElementById("launcherInput");
+  if (!modal || !input) {
+    return;
+  }
+  modal.classList.remove("hidden");
+  input.value = "";
+  input.focus();
+  await queryLauncher("");
+}
+
+async function launchSelectedApp(idx) {
+  const hit = launcherHits[idx];
+  if (!hit || !hit.app) {
+    return;
+  }
+  const app = hit.app;
+  const cursorNode = topoRouter && topoRouter.active_node_id ? topoRouter.active_node_id : "";
+  const cursorDisplay = topoRouter && topoRouter.active_display_id ? topoRouter.active_display_id : "display-1";
+  try {
+    const resp = await api("/api/launcher/launch", "POST", {
+      app_id: app.app_id,
+      cursor_node_id: cursorNode,
+      cursor_display_id: cursorDisplay,
+      dry_run: false
+    });
+    closeLauncherModal();
+    if (resp.toast_message) {
+      toast(resp.toast_message, false);
+    } else {
+      toast("Launched " + (app.display_name || app.app_id) + " (" + (resp.route || "ok") + ")");
+    }
+  } catch (e) {
+    toast("Launch failed: " + e.message, true);
+  }
+}
+
+async function refreshNotifications() {
+  const listEl = document.getElementById("notifList");
+  const pill = document.getElementById("notifCountPill");
+  if (!listEl || !pill) {
+    return;
+  }
+  try {
+    const data = await api("/api/notifications");
+    const items = Array.isArray(data.notifications) ? data.notifications : [];
+    pill.textContent = items.length + " active";
+    listEl.replaceChildren();
+    if (!items.length) {
+      const empty = document.createElement("div");
+      empty.className = "kv";
+      empty.textContent = "No active mirrored notifications.";
+      listEl.appendChild(empty);
+      return;
+    }
+    for (const n of items) {
+      const row = document.createElement("div");
+      row.className = "notif-item";
+
+      const main = document.createElement("div");
+      main.className = "notif-main";
+      const title = document.createElement("div");
+      title.className = "notif-title";
+      title.textContent = "[" + (n.app_name || "Hive") + "] " + (n.title || "Notification");
+      const body = document.createElement("div");
+      body.className = "notif-body";
+      body.textContent = (n.body || "") + (n.redacted ? " (redacted)" : "");
+      main.appendChild(title);
+      main.appendChild(body);
+
+      const dismissBtn = document.createElement("button");
+      dismissBtn.className = "sec";
+      dismissBtn.textContent = "Dismiss";
+      dismissBtn.addEventListener("click", async () => {
+        try {
+          await api("/api/notifications/dismiss", "POST", { notification_id: n.notification_id });
+          await refreshNotifications();
+        } catch (e) {
+          toast("Dismiss failed: " + e.message, true);
+        }
+      });
+
+      row.appendChild(main);
+      row.appendChild(dismissBtn);
+      listEl.appendChild(row);
+    }
+  } catch (e) {
+    pill.textContent = "error";
+  }
+}
+
+const btnQuickLaunch = document.getElementById("btnQuickLaunch");
+if (btnQuickLaunch) {
+  btnQuickLaunch.addEventListener("click", openLauncherModal);
+}
+const btnCloseLauncher = document.getElementById("btnCloseLauncher");
+if (btnCloseLauncher) {
+  btnCloseLauncher.addEventListener("click", closeLauncherModal);
+}
+const launcherInput = document.getElementById("launcherInput");
+if (launcherInput) {
+  launcherInput.addEventListener("input", (e) => queryLauncher(e.target.value));
+  launcherInput.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeLauncherModal();
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (launcherHits.length) {
+        launcherSelectedIdx = (launcherSelectedIdx + 1) % launcherHits.length;
+        renderLauncherResults();
+      }
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (launcherHits.length) {
+        launcherSelectedIdx = (launcherSelectedIdx - 1 + launcherHits.length) % launcherHits.length;
+        renderLauncherResults();
+      }
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      launchSelectedApp(launcherSelectedIdx);
+    }
+  });
+}
+document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    openLauncherModal();
+  } else if (e.key === "Escape") {
+    closeLauncherModal();
+  }
+});
 
 syncInputMasking(false);
 refresh().then(scheduleNextPoll);

@@ -150,6 +150,22 @@ class LayoutCoordinatorTest {
             assertEquals(2, ((Number) snap.get("tracked_window_count")).intValue());
             assertEquals(2, ((Number) snap.get("synced_monitor_count")).intValue());
             assertFalse(snap.isEmpty());
+
+            // 7. Virtual display is skipped by syncMonitorsFromSceneGraph, and out-of-range workspace is rejected
+            graph.updateNodeMonitors(MAC_NODE, List.of(
+                new MonitorRect(MAC_NODE, "mac-retina", "MacBook Retina", 0, 0, 2560, 1600, 0.0, 0.0, 345.0, 215.0, 2.0, 60, true, false),
+                new MonitorRect(MAC_NODE, "vdisp-1", "Virtual Display", 0, 0, 1920, 1080, 0.0, 0.0, 500.0, 280.0, 1.0, 60, false, true)
+            ));
+            List<Map<String, Object>> syncedAcks = coordinator.syncMonitorsFromSceneGraph();
+            assertEquals(2, syncedAcks.size());
+            assertEquals(2, ((Number) coordinator.snapshot().get("synced_monitor_count")).intValue());
+
+            assertThrows(java.io.IOException.class, () -> sup.upsertLayoutMonitor(
+                "bad-ws-mon", MAC_NODE, 0, 0, 1920, 1080, 1000, 60, 0
+            ));
+            assertThrows(java.io.IOException.class, () -> sup.upsertLayoutMonitor(
+                "bad-ws-mon", MAC_NODE, 0, 0, 1920, 1080, 1000, 60, 100
+            ));
         }
     }
 }

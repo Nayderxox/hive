@@ -172,6 +172,22 @@ void test_hive_conf_parser() {
     const std::string huge(hive::layout::kMaxConfBytes + 1U, '#');
     const auto too_big = hive::layout::parse_hive_conf(huge);
     require(!too_big.ok, "reject >64KiB conf");
+
+    // Reject billion-laughs exponential variable expansion
+    const std::string base_chunk(1024U, 'A');
+    const std::string billion_laughs =
+        "$v0 = " + base_chunk + "\n"
+        "$v1 = $v0$v0\n"
+        "$v2 = $v1$v1\n"
+        "$v3 = $v2$v2\n"
+        "$v4 = $v3$v3\n"
+        "$v5 = $v4$v4\n"
+        "$v6 = $v5$v5\n"
+        "$v7 = $v6$v6\n"
+        "bind = SUPER, Q, exec, $v7\n";
+    const auto expanded_overflow = hive::layout::parse_hive_conf(billion_laughs);
+    require(!expanded_overflow.ok, "reject billion-laughs variable expansion");
+    require(expanded_overflow.error.find("size limit") != std::string::npos, "billion-laughs error mentions size limit");
 }
 
 void test_dwindle_bsp_and_gap_safety() {

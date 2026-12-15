@@ -6,6 +6,7 @@ import dev.hive.dashboard.BootstrapTokenStore;
 import dev.hive.dashboard.DashboardServer;
 import dev.hive.host.HiveHost;
 import dev.hive.host.HostTestFactory;
+import dev.hive.launcher.AppEntry;
 import dev.hive.transfer.FileTransferService;
 import dev.hive.util.Json;
 import java.io.ByteArrayOutputStream;
@@ -434,6 +435,149 @@ class DashboardServerTest {
             );
             assertEquals(200, statusAfter.statusCode());
             assertFalse(statusAfter.body().contains(secretClipboardText));
+        }
+    }
+
+    @Test
+    void launcherAndNotificationEndpointsEnforceAuthCsrfAndRedactSecrets(@TempDir Path tmp) throws Exception {
+        BootstrapTokenStore store = new BootstrapTokenStore();
+        HiveConfig cfg = new HiveConfig();
+        cfg.setRole(NodeRole.HOST);
+        cfg.setNodeName("WinHost");
+        cfg.setPairToken(TEST_TOKEN);
+
+        HiveHost host = HostTestFactory.create(
+            cfg,
+            tmp.resolve("hive.json"),
+            () -> "",
+            s -> { },
+            (method, params, timeout) -> Map.of("ok", true),
+            new FileTransferService(tmp.resolve("inbox")),
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            false,
+            10L,
+            10L
+        );
+
+        try (host; DashboardServer dash = new DashboardServer(host, 0, store)) {
+            host.getAppIndex().replaceNodeApps(cfg.getNodeId(), java.util.List.of(
+                new AppEntry(
+                    "win:notepad",
+                    cfg.getNodeId(),
+                    "Windows",
+                    "Notepad",
+                    "C:\\Windows\\notepad.exe",
+                    "editor",
+                    java.util.List.of("text"),
+                    true
+                )
+            ));
+            int port = dash.start();
+            HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+            String nonce = store.issue();
+            HttpResponse<String> authResp = http.send(
+                HttpRequest.newBuilder().uri(URI.create("http://127.0.0.1:" + port + "/?auth=" + nonce)).GET().build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            String authCookie = authResp.headers().firstValue("Set-Cookie").orElseThrow().split(";", 2)[0];
+
+            // Unauthenticated request rejected
+            HttpResponse<String> unauth = http.send(
+                HttpRequest.newBuilder().uri(URI.create("http://127.0.0.1:" + port + "/api/launcher/search?q=note")).GET().build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(401, unauth.statusCode());
+
+            // Authenticated search
+            HttpResponse<String> searchResp = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/launcher/search?q=note"))
+                    .header("Cookie", authCookie)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .GET()
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, searchResp.statusCode());
+            assertTrue(searchResp.body().contains("win:notepad"));
+
+            // POST launch without CSRF rejected
+            HttpResponse<String> noCsrf = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/launcher/launch"))
+                    .header("Cookie", authCookie)
+                    .header("Origin", "http://127.0.0.1:" + port)
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"app_id\":\"win:notepad\",\"dry_run\":true}"))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(403, noCsrf.statusCode());
+
+            // Authenticated dry-run launch
+            HttpResponse<String> launchResp = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/launcher/launch"))
+                    .header("Cookie", authCookie)
+                    .header("Origin", "http://127.0.0.1:" + port)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"app_id\":\"win:notepad\",\"dry_run\":true}"))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, launchResp.statusCode());
+            assertTrue(launchResp.body().contains("native_local"));
+
+            // Send notification with secret, verify redacted & dismiss
+            HttpResponse<String> sendNotif = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/notifications/send"))
+                    .header("Cookie", authCookie)
+                    .header("Origin", "http://127.0.0.1:" + port)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(
+                        "{\"app_name\":\"CI\",\"title\":\"Token\",\"body\":\"Bearer secret_token_123456\",\"dry_run\":true}"
+                    ))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, sendNotif.statusCode());
+            Map<String, Object> sentMap = Json.parseObject(sendNotif.body());
+            assertEquals(Boolean.TRUE, sentMap.get("redacted"));
+            String notifId = Json.asString(sentMap.get("notification_id"), "");
+
+            HttpResponse<String> listNotif = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/notifications"))
+                    .header("Cookie", authCookie)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .GET()
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, listNotif.statusCode());
+            assertTrue(listNotif.body().contains(notifId));
+
+            HttpResponse<String> dismissNotif = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/notifications/dismiss"))
+                    .header("Cookie", authCookie)
+                    .header("Origin", "http://127.0.0.1:" + port)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"notification_id\":\"" + notifId + "\"}"))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, dismissNotif.statusCode());
+            assertTrue(dismissNotif.body().contains("\"dismissed\":true"));
         }
     }
 

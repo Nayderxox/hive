@@ -8,7 +8,11 @@ import dev.hive.config.ScreenEdge;
 import dev.hive.config.WorkspaceMode;
 import dev.hive.drivers.Drivers;
 import dev.hive.drivers.UsbIpDevice;
+import dev.hive.launcher.CrossOsAppIndex;
 import dev.hive.launcher.Launcher;
+import dev.hive.launcher.MirroredNotification;
+import dev.hive.launcher.NotificationMirrorService;
+import dev.hive.launcher.UnifiedLauncherService;
 import dev.hive.mesh.BidirectionalInputRouter;
 import dev.hive.mesh.GlobalSceneGraph;
 import dev.hive.mesh.MonitorRect;
@@ -36,9 +40,11 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -117,6 +123,10 @@ public final class HiveHost implements AutoCloseable {
     private final HostStatusService statusService;
     private final GlobalSceneGraph sceneGraph = new GlobalSceneGraph();
     private final BidirectionalInputRouter inputRouter;
+    private final AtomicReference<CrossOsAppIndex> appIndexRef = new AtomicReference<>(new CrossOsAppIndex());
+    private final CrossOsAppIndex appIndex = appIndexRef.get();
+    private final NotificationMirrorService notificationService = new NotificationMirrorService();
+    private final UnifiedLauncherService launcherService;
 
     private DiscoveryBeacon beacon;
     private RpcServer rpcServer;
@@ -241,6 +251,7 @@ public final class HiveHost implements AutoCloseable {
             ))
         );
         this.inputRouter = new BidirectionalInputRouter(localId, this.sceneGraph, true);
+        this.launcherService = new UnifiedLauncherService(localId, this.appIndex, this.sceneGraph, null);
         this.allowLoopbackPeers = allowLoopbackPeers;
         this.peer = new PeerState(initial.getPeerIp(), initial.getRpcPort(), initial.getBenchPort(), System::nanoTime);
         this.rpcCallerOverride = rpcCallerOverride;
@@ -1004,6 +1015,87 @@ public final class HiveHost implements AutoCloseable {
             out.put("target_physical_mm", target.targetPhysicalMm());
         }
         out.put("topology", getTopologySnapshot());
+        return out;
+    }
+
+    public CrossOsAppIndex getAppIndex() {
+        return appIndexRef.get();
+    }
+
+    public NotificationMirrorService getNotificationService() {
+        return notificationService;
+    }
+
+    public Map<String, Object> searchLauncherApps(String query, String cursorNodeId, int limit) {
+        List<CrossOsAppIndex.SearchHit> hits = appIndex.search(query, cursorNodeId, limit);
+        List<Map<String, Object>> hitMaps = new ArrayList<>(hits.size());
+        for (CrossOsAppIndex.SearchHit hit : hits) {
+            hitMaps.add(hit.toMap());
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("revision", appIndex.getRevision());
+        out.put("hits", hitMaps);
+        return out;
+    }
+
+    public Map<String, Object> launchLauncherApp(
+        String appId,
+        String cursorNodeId,
+        String cursorDisplayId,
+        boolean dryRun
+    ) throws IOException {
+        return launcherService.launch(appId, cursorNodeId, cursorDisplayId, dryRun);
+    }
+
+    public Map<String, Object> getNotificationsSnapshot(boolean includeDismissed) {
+        if (!includeDismissed) {
+            return notificationService.snapshot();
+        }
+        List<MirroredNotification> list = notificationService.listActive(true);
+        List<Map<String, Object>> maps = new ArrayList<>(list.size());
+        for (MirroredNotification item : list) {
+            maps.add(item.toMap());
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("total_count", list.size());
+        out.put("active_count", notificationService.listActive(false).size());
+        out.put("notifications", maps);
+        return out;
+    }
+
+    public Map<String, Object> sendMirroredNotification(
+        String appName,
+        String title,
+        String body,
+        String urgency,
+        boolean dryRun
+    ) throws IOException {
+        HiveConfig cfgSnap = currentConfig();
+        String notifId = "notif-" + UUID.randomUUID().toString().substring(0, 8);
+        MirroredNotification notif = new MirroredNotification(
+            notifId,
+            cfgSnap.getNodeId(),
+            cfgSnap.getNodeName(),
+            (appName == null || appName.isBlank()) ? "Hive" : appName,
+            title,
+            body == null ? "" : body,
+            (urgency == null || urgency.isBlank()) ? "normal" : urgency,
+            System.currentTimeMillis(),
+            false,
+            false,
+            false
+        );
+        return notificationService.ingest(notif, dryRun).toMap();
+    }
+
+    public Map<String, Object> dismissMirroredNotification(String notificationId) {
+        if (notificationId == null || notificationId.isBlank()) {
+            throw new IllegalArgumentException("notification_id cannot be blank");
+        }
+        boolean dismissed = notificationService.dismiss(notificationId);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("notification_id", notificationId.trim());
+        out.put("dismissed", dismissed);
         return out;
     }
 

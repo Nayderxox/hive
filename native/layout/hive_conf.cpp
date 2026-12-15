@@ -88,10 +88,18 @@ bool expand_vars_recursive(
                 if (!ok) {
                     return false;
                 }
+                if (out.size() + expanded.size() > kMaxConfBytes) {
+                    err = "Variable expansion size limit exceeded";
+                    return false;
+                }
                 out += expanded;
                 i = j;
                 continue;
             }
+        }
+        if (out.size() >= kMaxConfBytes) {
+            err = "Variable expansion size limit exceeded";
+            return false;
         }
         out.push_back(input[i]);
         ++i;

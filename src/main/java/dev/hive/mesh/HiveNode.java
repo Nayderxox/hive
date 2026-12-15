@@ -2,6 +2,11 @@ package dev.hive.mesh;
 
 import dev.hive.config.HiveConfig;
 import dev.hive.config.NodeRole;
+import dev.hive.launcher.AppEntry;
+import dev.hive.launcher.CrossOsAppIndex;
+import dev.hive.launcher.MirroredNotification;
+import dev.hive.launcher.NotificationMirrorService;
+import dev.hive.launcher.UnifiedLauncherService;
 import dev.hive.protocol.BenchServer;
 import dev.hive.protocol.DiscoveryBeacon;
 import dev.hive.protocol.HiveCrypto;
@@ -25,6 +30,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 
 /**
@@ -41,6 +47,10 @@ public final class HiveNode implements AutoCloseable {
     private final LeaderElection leaderElection;
     private final GlobalSceneGraph sceneGraph;
     private final LinkProber linkProber;
+    private final AtomicReference<CrossOsAppIndex> appIndexRef = new AtomicReference<>(new CrossOsAppIndex());
+    private final CrossOsAppIndex appIndex = appIndexRef.get();
+    private final NotificationMirrorService notificationService;
+    private final UnifiedLauncherService launcherService;
     private final ConcurrentHashMap<String, SessionKeyExchange.SessionKeys> peerSessions = new ConcurrentHashMap<>();
     private final Set<String> connectingPeers = ConcurrentHashMap.newKeySet();
 
@@ -77,6 +87,15 @@ public final class HiveNode implements AutoCloseable {
         this.leaderElection = new LeaderElection(this.config.getNodeId(), this.nanoClock);
         this.sceneGraph = new GlobalSceneGraph();
         this.linkProber = new LinkProber();
+        this.notificationService = new NotificationMirrorService();
+        this.launcherService = new UnifiedLauncherService(
+            this.config.getNodeId(),
+            this.appIndex,
+            this.sceneGraph,
+            null,
+            UnifiedLauncherService.defaultLocalExecutor(),
+            this::launchAppOnPeer
+        );
         this.activeRpcPort = this.config.getRpcPort();
         this.activeBenchPort = this.config.getBenchPort();
     }
@@ -260,9 +279,202 @@ public final class HiveNode implements AutoCloseable {
                 out.put("revision", sceneGraph.getRevision());
                 yield out;
             }
+            case "mesh_app_index_get" -> appIndex.toMap();
+            case "mesh_app_index_sync" -> handleMeshAppIndexSync(safeParams);
+            case "mesh_app_launch" -> handleMeshAppLaunch(safeParams);
+            case "mesh_notify_push" -> handleMeshNotifyPush(safeParams);
+            case "mesh_notify_dismiss" -> handleMeshNotifyDismiss(safeParams);
             case "status" -> buildStatusSnapshot();
             default -> throw new IllegalArgumentException("Unknown RPC method: " + method);
         };
+    }
+
+    private Map<String, Object> handleMeshAppIndexSync(Map<String, Object> params) {
+        String nodeId = Security.validateNodeId(Json.asString(params.get("node_id"), ""));
+        List<AppEntry> entries = CrossOsAppIndex.parseEntriesList(params.get("apps"));
+        long rev = appIndex.replaceNodeApps(nodeId, entries);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("revision", rev);
+        out.put("count", entries.size());
+        return out;
+    }
+
+    private Map<String, Object> handleMeshAppLaunch(Map<String, Object> params) {
+        String appId = Json.asString(params.get("app_id"), "");
+        String cursorNodeId = Json.asString(params.get("cursor_node_id"), config.getNodeId());
+        String cursorDisplayId = Json.asString(params.get("cursor_display_id"), "display-1");
+        boolean dryRun = Json.asBoolean(params.get("dry_run"), false);
+        try {
+            return launcherService.launch(appId, cursorNodeId, cursorDisplayId, dryRun);
+        } catch (IOException e) {
+            throw new IllegalStateException("App launch failed: " + e.getMessage(), e);
+        }
+    }
+
+    private Map<String, Object> handleMeshNotifyPush(Map<String, Object> params) {
+        MirroredNotification incoming = MirroredNotification.fromMap(params);
+        boolean dryRun = Json.asBoolean(params.get("dry_run"), false);
+        try {
+            return notificationService.ingest(incoming, dryRun).toMap();
+        } catch (IOException e) {
+            throw new IllegalStateException("Notification ingest failed: " + e.getMessage(), e);
+        }
+    }
+
+    private Map<String, Object> handleMeshNotifyDismiss(Map<String, Object> params) {
+        String notificationId = Json.asString(params.get("notification_id"), "");
+        if (notificationId.isBlank()) {
+            throw new IllegalArgumentException("notification_id cannot be blank");
+        }
+        boolean dismissed = notificationService.dismiss(notificationId);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("notification_id", notificationId.trim());
+        out.put("dismissed", dismissed);
+        return out;
+    }
+
+    private Map<String, Object> launchAppOnPeer(
+        String targetNodeId,
+        String appId,
+        String cursorNodeId,
+        String cursorDisplayId,
+        boolean dryRun
+    ) throws IOException {
+        NodeInfo peer = null;
+        for (NodeInfo candidate : peerRegistry.getAllPeersSnapshot()) {
+            if (targetNodeId.equals(candidate.nodeId())) {
+                peer = candidate;
+                break;
+            }
+        }
+        if (peer == null || peer.primaryIp().isBlank() || peer.rpcPort() <= 0) {
+            throw new IOException("Target peer not reachable in registry: " + targetNodeId);
+        }
+        Map<String, Object> params = new LinkedHashMap<>();
+        params.put("app_id", appId);
+        params.put("cursor_node_id", cursorNodeId);
+        params.put("cursor_display_id", cursorDisplayId);
+        params.put("dry_run", dryRun);
+        return unwrapRpcResult(Protocol.rpcCall(
+            peer.primaryIp(),
+            peer.rpcPort(),
+            keyRing,
+            "mesh_app_launch",
+            params,
+            5.0,
+            localSenderId()
+        ));
+    }
+
+    public long publishLocalApps(List<AppEntry> apps) {
+        return appIndex.replaceNodeApps(config.getNodeId(), apps);
+    }
+
+    public long syncAppIndexWithPeer(String ip, int rpcPort) throws IOException {
+        String validIp = Security.validateIpAddress(ip, false, true, allowLoopbackPeers);
+        int validPort = Security.validateTcpPort(rpcPort);
+
+        List<AppEntry> localApps = new ArrayList<>();
+        String localId = config.getNodeId();
+        for (AppEntry entry : appIndex.allAppsSnapshot()) {
+            if (localId.equals(entry.nodeId())) {
+                localApps.add(entry);
+            }
+        }
+        List<Map<String, Object>> localMaps = new ArrayList<>(localApps.size());
+        for (AppEntry entry : localApps) {
+            localMaps.add(entry.toMap());
+        }
+        Map<String, Object> syncReq = new LinkedHashMap<>();
+        syncReq.put("node_id", localId);
+        syncReq.put("apps", localMaps);
+        unwrapRpcResult(Protocol.rpcCall(
+            validIp,
+            validPort,
+            keyRing,
+            "mesh_app_index_sync",
+            syncReq,
+            5.0,
+            localSenderId()
+        ));
+
+        Map<String, Object> remoteIndex = unwrapRpcResult(Protocol.rpcCall(
+            validIp,
+            validPort,
+            keyRing,
+            "mesh_app_index_get",
+            Map.of(),
+            5.0,
+            localSenderId()
+        ));
+        Map<String, Object> nodesMap = Json.asMap(remoteIndex.get("nodes"));
+        for (var entry : nodesMap.entrySet()) {
+            String peerId = Security.validateNodeId(entry.getKey());
+            if (localId.equals(peerId)) {
+                continue;
+            }
+            List<AppEntry> peerApps = CrossOsAppIndex.parseEntriesList(entry.getValue());
+            appIndex.replaceNodeApps(peerId, peerApps);
+        }
+        return appIndex.getRevision();
+    }
+
+    public Map<String, Object> pushNotificationToPeer(
+        String ip,
+        int rpcPort,
+        MirroredNotification notification
+    ) throws IOException {
+        return pushNotificationToPeer(ip, rpcPort, notification, false);
+    }
+
+    public Map<String, Object> pushNotificationToPeer(
+        String ip,
+        int rpcPort,
+        MirroredNotification notification,
+        boolean dryRun
+    ) throws IOException {
+        Objects.requireNonNull(notification, "notification");
+        String validIp = Security.validateIpAddress(ip, false, true, allowLoopbackPeers);
+        int validPort = Security.validateTcpPort(rpcPort);
+        Map<String, Object> params = new LinkedHashMap<>(notification.toMap());
+        params.put("dry_run", dryRun);
+        return unwrapRpcResult(Protocol.rpcCall(
+            validIp,
+            validPort,
+            keyRing,
+            "mesh_notify_push",
+            params,
+            5.0,
+            localSenderId()
+        ));
+    }
+
+    public Map<String, Object> dismissNotificationOnPeer(
+        String ip,
+        int rpcPort,
+        String notificationId
+    ) throws IOException {
+        String validIp = Security.validateIpAddress(ip, false, true, allowLoopbackPeers);
+        int validPort = Security.validateTcpPort(rpcPort);
+        Map<String, Object> params = new LinkedHashMap<>();
+        params.put("notification_id", notificationId);
+        return unwrapRpcResult(Protocol.rpcCall(
+            validIp,
+            validPort,
+            keyRing,
+            "mesh_notify_dismiss",
+            params,
+            5.0,
+            localSenderId()
+        ));
+    }
+
+    public CrossOsAppIndex getAppIndex() {
+        return appIndexRef.get();
+    }
+
+    public NotificationMirrorService getNotificationService() {
+        return notificationService;
     }
 
     public HiveConfig getConfig() {

@@ -856,6 +856,20 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         int dpiScaleMilli,
         int refreshHz
     ) throws IOException {
+        return upsertLayoutMonitor(monitorId, nodeId, x, y, width, height, dpiScaleMilli, refreshHz, 1);
+    }
+
+    public Map<String, Object> upsertLayoutMonitor(
+        String monitorId,
+        String nodeId,
+        int x,
+        int y,
+        int width,
+        int height,
+        int dpiScaleMilli,
+        int refreshHz,
+        int activeWorkspace
+    ) throws IOException {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("op", "upsert");
         body.put("monitor_id", TeleportCommand.validateRequiredLabel(monitorId, "monitorId"));
@@ -866,6 +880,7 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         body.put("height", height);
         body.put("dpi_scale_milli", dpiScaleMilli);
         body.put("refresh_hz", refreshHz);
+        body.put("active_workspace", activeWorkspace);
         return sendLayoutJsonExpectAck(IpcMessageType.LAYOUT_MONITOR_SET, body, HANDSHAKE_TIMEOUT_MS);
     }
 

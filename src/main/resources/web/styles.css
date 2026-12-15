@@ -146,3 +146,62 @@ label.chk {
   border-color: var(--ok);
   background: rgba(46, 204, 113, 0.18);
 }
+.hidden { display: none !important; }
+.launcher-modal {
+  position: fixed;
+  inset: 0;
+  background: rgba(8, 10, 15, 0.72);
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding-top: 10vh;
+  z-index: 1000;
+}
+.launcher-panel {
+  width: min(640px, 92vw);
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px;
+  display: grid;
+  gap: 10px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+}
+.launcher-head { justify-content: space-between; }
+#launcherInput { flex: 1; min-width: 200px; }
+.launcher-results {
+  display: grid;
+  gap: 6px;
+  max-height: 340px;
+  overflow-y: auto;
+}
+.launcher-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #121620;
+  border: 1px solid transparent;
+  cursor: pointer;
+  gap: 10px;
+}
+.launcher-item.selected, .launcher-item:hover {
+  border-color: var(--accent);
+  background: rgba(91, 140, 255, 0.14);
+}
+.launcher-meta { font-size: 0.76rem; color: var(--muted); }
+.notif-list { display: grid; gap: 8px; max-height: 220px; overflow-y: auto; }
+.notif-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  background: #121620;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.notif-main { display: grid; gap: 2px; font-size: 0.82rem; }
+.notif-title { font-weight: 600; color: var(--text); }
+.notif-body { color: var(--muted); word-break: break-word; }

@@ -6,6 +6,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.hive.config.HiveConfig;
 import dev.hive.config.NodeRole;
+import dev.hive.launcher.AppEntry;
+import dev.hive.launcher.MirroredNotification;
 import dev.hive.mesh.HiveNode;
 import dev.hive.mesh.LeaderElection;
 import dev.hive.mesh.MonitorRect;
@@ -139,6 +141,73 @@ final class HiveNodeIntegrationTest {
 
             // Anti-reflection: calling our own RpcServer uses rpcServer.getInstanceId() and is rejected
             assertThrows(IOException.class, () -> nodeA.connectPeer("127.0.0.1", portsA[0]));
+        }
+    }
+
+    @Test
+    void twoLoopbackNodesSyncAppCatalogRejectSpoofedNodeIdAndMirrorDismissNotifications() throws Exception {
+        HiveConfig cfgA = new HiveConfig();
+        cfgA.setRole(NodeRole.PEER);
+        cfgA.setNodeId("aaaa1111bbbb2222");
+        cfgA.setNodeName("Node-A");
+        cfgA.setPairToken(TOKEN);
+
+        HiveConfig cfgB = new HiveConfig();
+        cfgB.setRole(NodeRole.PEER);
+        cfgB.setNodeId("cccc3333dddd4444");
+        cfgB.setNodeName("Node-B");
+        cfgB.setPairToken(TOKEN);
+
+        try (HiveNode nodeA = new HiveNode(cfgA, true, System::nanoTime, false);
+             HiveNode nodeB = new HiveNode(cfgB, true, System::nanoTime, false)) {
+            int[] portsA = nodeA.startLoopbackServers();
+            int[] portsB = nodeB.startLoopbackServers();
+
+            nodeA.publishLocalApps(List.of(
+                new AppEntry("mac:safari", "aaaa1111bbbb2222", "Darwin", "Safari", "/Applications/Safari.app", "browser", List.of(), true)
+            ));
+            nodeB.publishLocalApps(List.of(
+                new AppEntry("win:notepad", "cccc3333dddd4444", "Windows", "Notepad", "C:\\Windows\\notepad.exe", "editor", List.of(), true)
+            ));
+
+            long revA = nodeA.syncAppIndexWithPeer("127.0.0.1", portsB[0]);
+            assertTrue(revA >= 1L);
+            assertTrue(nodeA.getAppIndex().findById("win:notepad").isPresent());
+            assertTrue(nodeB.getAppIndex().findById("mac:safari").isPresent());
+
+            // Spoofed node_id inside mesh_app_index_sync is rejected
+            assertThrows(IllegalArgumentException.class, () -> nodeA.handleRpc(
+                "mesh_app_index_sync",
+                Map.of(
+                    "node_id", "cccc3333dddd4444",
+                    "apps", List.of(
+                        new AppEntry("mac:evil", "aaaa1111bbbb2222", "Darwin", "Evil", "/Applications/Evil.app", "app", List.of(), true).toMap()
+                    )
+                ),
+                "127.0.0.1"
+            ));
+
+            // Mirror notification with OTP over HIVE_V5 RPC (dryRun=true) and verify redaction + dismiss
+            MirroredNotification notif = new MirroredNotification(
+                "rpc-notif-1",
+                "aaaa1111bbbb2222",
+                "Node-A",
+                "Auth",
+                "Login",
+                "Your OTP code is 918273",
+                "normal",
+                12345L,
+                false,
+                false,
+                false
+            );
+            Map<String, Object> pushed = nodeA.pushNotificationToPeer("127.0.0.1", portsB[0], notif, true);
+            assertEquals(Boolean.TRUE, pushed.get("redacted"));
+            assertEquals(1, nodeB.getNotificationService().listActive(false).size());
+
+            Map<String, Object> dismissed = nodeA.dismissNotificationOnPeer("127.0.0.1", portsB[0], "rpc-notif-1");
+            assertEquals(Boolean.TRUE, dismissed.get("dismissed"));
+            assertEquals(0, nodeB.getNotificationService().listActive(false).size());
         }
     }
 }

@@ -2032,6 +2032,12 @@ int main(int argc, char** argv) {
                 }
                 continue;
             }
+            if (ws_raw < hive::layout::kMinWorkspaceId || ws_raw > hive::layout::kMaxWorkspaceId) {
+                if (!send_error(client, "LAYOUT_MONITOR_SET active_workspace out of range")) {
+                    break;
+                }
+                continue;
+            }
             hive::layout::MonitorArea mon{};
             mon.monitor_id = monitor_id;
             mon.node_id = extract_json_string(json, "node_id");

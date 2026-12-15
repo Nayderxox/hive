@@ -243,6 +243,32 @@ public final class DashboardServer implements AutoCloseable {
             sendJson(exchange, host.getTopologySnapshot(), 200);
             return;
         }
+        if ("/api/launcher/search".equals(route)) {
+            if (!checkRequest(exchange, true, true, false)) {
+                return;
+            }
+            String q = query.getOrDefault("q", "");
+            String cursorNode = query.getOrDefault("cursor_node", "");
+            int limit = 20;
+            String rawLimit = query.get("limit");
+            if (rawLimit != null && !rawLimit.isBlank()) {
+                try {
+                    limit = Integer.parseInt(rawLimit.trim());
+                } catch (NumberFormatException ignored) {
+                    limit = 20;
+                }
+            }
+            sendJson(exchange, host.searchLauncherApps(q, cursorNode, limit), 200);
+            return;
+        }
+        if ("/api/notifications".equals(route)) {
+            if (!checkRequest(exchange, true, true, false)) {
+                return;
+            }
+            boolean includeDismissed = "1".equals(query.get("include_dismissed"));
+            sendJson(exchange, host.getNotificationsSnapshot(includeDismissed), 200);
+            return;
+        }
         sendJson(exchange, Map.of("error", "Not found"), 404);
     }
 
@@ -307,6 +333,22 @@ public final class DashboardServer implements AutoCloseable {
                     requireString(body, "mode"),
                     optionalString(body, "peer_node_id"),
                     optionalString(body, "display_id")
+                );
+                case "/api/launcher/launch" -> responsePayload = host.launchLauncherApp(
+                    requireString(body, "app_id"),
+                    optionalString(body, "cursor_node_id"),
+                    optionalString(body, "cursor_display_id"),
+                    Json.asBoolean(body.get("dry_run"), false)
+                );
+                case "/api/notifications/send" -> responsePayload = host.sendMirroredNotification(
+                    optionalString(body, "app_name"),
+                    requireString(body, "title"),
+                    optionalString(body, "body"),
+                    optionalString(body, "urgency"),
+                    Json.asBoolean(body.get("dry_run"), false)
+                );
+                case "/api/notifications/dismiss" -> responsePayload = host.dismissMirroredNotification(
+                    requireString(body, "notification_id")
                 );
                 default -> {
                     sendJson(exchange, Map.of("error", "Not found"), 404);

@@ -52,7 +52,7 @@ public:
         }
 
         for (const auto& p : plan.placements) {
-            if (p.native_handle == 0ULL) {
+            if (p.is_proxy || p.native_handle == 0ULL) {
                 ++out_applied_count;
                 continue;
             }
@@ -71,10 +71,12 @@ public:
                 static_cast<int>(p.target_rect.height),
                 flags
             );
-            if (next != nullptr) {
-                hdwp = next;
-                ++out_applied_count;
+            if (next == nullptr) {
+                out_err = "DeferWindowPos failed";
+                return false;
             }
+            hdwp = next;
+            ++out_applied_count;
         }
 
         if (!EndDeferWindowPos(hdwp)) {
