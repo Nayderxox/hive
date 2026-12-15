@@ -363,7 +363,7 @@ final class IpcFrameAndSupervisorTest {
             );
 
             sinkSup.setInputTarget("0000000000000002", "display-1", "sink", true);
-            capSup.setInputTarget("0000000000000001", "display-1", "capture", true);
+            capSup.setInputTarget("0000000000000001", "display-1", "capture", true, true);
 
             boolean sent = capSup.sendInputEvent(
                 new InputEvent(777L, InputEvent.Type.KEY_DOWN, 0, 0, 0, 0, 0x04, 0),
@@ -382,6 +382,37 @@ final class IpcFrameAndSupervisorTest {
                 Thread.sleep(20L);
             }
             assertEquals(1L, injected, "Sink engine must decrypt and inject UDP input event");
+
+            // Epoch rollback must be rejected by hive-engine without tearing down the live UDP channel
+            assertThrows(
+                IOException.class,
+                () -> capSup.configureUdpInput(
+                    keys.sessionIdHex(),
+                    "127.0.0.1",
+                    0,
+                    "127.0.0.1",
+                    sinkPort,
+                    0L,
+                    true
+                )
+            );
+            boolean sentAfterRollback = capSup.sendInputEvent(
+                new InputEvent(778L, InputEvent.Type.KEY_UP, 0, 0, 0, 0, 0x04, 0),
+                true
+            );
+            assertTrue(sentAfterRollback, "Live UDP socket must stay intact after rejected epoch rollback");
+
+            long injectedAfter = 0L;
+            long deadline2 = System.nanoTime() + TimeUnit.SECONDS.toNanos(3L);
+            while (System.nanoTime() < deadline2) {
+                Map<String, Object> stats = sinkSup.getInputStats(1000L);
+                injectedAfter = ((Number) stats.get("events_injected")).longValue();
+                if (injectedAfter >= 2L) {
+                    break;
+                }
+                Thread.sleep(20L);
+            }
+            assertEquals(2L, injectedAfter, "Sink engine must still receive packets after rollback rejection");
 
             Map<String, Object> gg = sinkSup.getGameGuardStatus(1000L);
             assertNotNull(gg.get("platform"));

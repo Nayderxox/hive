@@ -99,10 +99,10 @@ struct PlatformInputCapture::Impl {
     std::atomic<bool> running{false};
     std::atomic<bool> swap_cmd_ctrl{false};
     std::atomic<DWORD> thread_id{0};
+    std::atomic<HWND> hwnd{nullptr};
     std::mutex cb_mutex;
     EventCallback callback;
     std::thread worker;
-    HWND hwnd = nullptr;
 
     void emit(const InputEvent& ev) {
         std::lock_guard<std::mutex> lock(cb_mutex);
@@ -168,7 +168,16 @@ struct PlatformInputCapture::Impl {
             }
         } else if (raw->header.dwType == RIM_TYPEKEYBOARD) {
             const RAWKEYBOARD& k = raw->data.keyboard;
-            const uint32_t mapped = win_vk_to_hid_usage(static_cast<uint16_t>(k.VKey));
+            uint16_t vk = static_cast<uint16_t>(k.VKey);
+            const bool is_e0 = (k.Flags & RI_KEY_E0) != 0;
+            if (vk == VK_CONTROL) {
+                vk = is_e0 ? static_cast<uint16_t>(VK_RCONTROL) : static_cast<uint16_t>(VK_LCONTROL);
+            } else if (vk == VK_MENU) {
+                vk = is_e0 ? static_cast<uint16_t>(VK_RMENU) : static_cast<uint16_t>(VK_LMENU);
+            } else if (vk == VK_SHIFT) {
+                vk = (k.MakeCode == 0x36U) ? static_cast<uint16_t>(VK_RSHIFT) : static_cast<uint16_t>(VK_LSHIFT);
+            }
+            const uint32_t mapped = win_vk_to_hid_usage(vk);
             if (mapped == 0U) {
                 return;
             }
@@ -266,7 +275,7 @@ bool PlatformInputCapture::start(bool swap_cmd_ctrl, EventCallback cb) {
             return;
         }
 
-        impl_->hwnd = wnd;
+        impl_->hwnd.store(wnd);
         impl_->thread_id.store(GetCurrentThreadId());
         impl_->running.store(true);
         init_ok.store(true);
@@ -287,7 +296,7 @@ bool PlatformInputCapture::start(bool swap_cmd_ctrl, EventCallback cb) {
         remove_devices[1].dwFlags = RIDEV_REMOVE;
         RegisterRawInputDevices(remove_devices, 2, sizeof(RAWINPUTDEVICE));
 
-        impl_->hwnd = nullptr;
+        impl_->hwnd.store(nullptr);
         impl_->thread_id.store(0);
         impl_->running.store(false);
     });
@@ -306,7 +315,7 @@ bool PlatformInputCapture::start(bool swap_cmd_ctrl, EventCallback cb) {
 
 void PlatformInputCapture::stop() {
     if (impl_->running.load()) {
-        HWND wnd = impl_->hwnd;
+        HWND wnd = impl_->hwnd.load();
         if (wnd != nullptr) {
             PostMessageW(wnd, WM_CLOSE, 0, 0);
         } else {

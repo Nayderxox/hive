@@ -4,10 +4,11 @@
 #include "input_sink.hpp"
 #include "udp_input_channel.hpp"
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <iostream>
 #include <thread>
-#include <chrono>
 #include <vector>
 
 namespace {
@@ -285,7 +286,9 @@ void test_udp_reconfigure_epoch_and_tailscale_cgnat() {
         | static_cast<uint64_t>(pkt3[15]);
     expect(seq3 == 3ULL, "same key + same epoch preserves send_seq_ (seq == 3)");
 
-    // Lower epoch with same key must be rejected
+    // Lower epoch with same key must be rejected (both pre-check and configure)
+    expect(!ch.can_configure_keys(key, 4U), "can_configure_keys rejects lower epoch");
+    expect(ch.can_configure_keys(key, 5U), "can_configure_keys allows same epoch");
     expect(!ch.configure_keys(key, 4U), "same key + lower epoch rejected");
 
     // Higher epoch resets send_seq_ to 0 (next sealed packet seq == 1)
@@ -303,6 +306,64 @@ void test_udp_reconfigure_epoch_and_tailscale_cgnat() {
     expect(seq_new == 1ULL, "higher epoch resets send_seq_ (seq == 1)");
 }
 
+void test_udp_concurrent_thread_safety() {
+    uint8_t key[32];
+    for (size_t i = 0; i < 32; ++i) {
+        key[i] = static_cast<uint8_t>(0xA0U + i);
+    }
+
+    hive::input::UdpInputChannel ch;
+    expect(ch.configure_keys(key, 7U), "concurrent test configure_keys");
+
+    constexpr size_t kPerThread = 100;
+    std::vector<std::array<uint8_t, hive::input::kUdpInputPacketLen>> out_a(kPerThread);
+    std::vector<std::array<uint8_t, hive::input::kUdpInputPacketLen>> out_b(kPerThread);
+
+    auto worker = [&ch](std::vector<std::array<uint8_t, hive::input::kUdpInputPacketLen>>& dst, int32_t tag) {
+        for (size_t i = 0; i < kPerThread; ++i) {
+            hive::input::InputEvent ev;
+            ev.type = hive::input::InputEventType::kMouseMoveRel;
+            ev.dx = tag;
+            ev.dy = static_cast<int32_t>(i);
+            ch.seal_event_packet(ev, dst[i].data());
+        }
+    };
+
+    std::thread t1(worker, std::ref(out_a), 1);
+    std::thread t2(worker, std::ref(out_b), 2);
+    t1.join();
+    t2.join();
+
+    std::vector<uint64_t> seqs;
+    seqs.reserve(kPerThread * 2U);
+    auto extract_seq = [](const std::array<uint8_t, hive::input::kUdpInputPacketLen>& p) -> uint64_t {
+        return (static_cast<uint64_t>(p[8]) << 56U)
+            | (static_cast<uint64_t>(p[9]) << 48U)
+            | (static_cast<uint64_t>(p[10]) << 40U)
+            | (static_cast<uint64_t>(p[11]) << 32U)
+            | (static_cast<uint64_t>(p[12]) << 24U)
+            | (static_cast<uint64_t>(p[13]) << 16U)
+            | (static_cast<uint64_t>(p[14]) << 8U)
+            | static_cast<uint64_t>(p[15]);
+    };
+
+    for (const auto& p : out_a) {
+        seqs.push_back(extract_seq(p));
+    }
+    for (const auto& p : out_b) {
+        seqs.push_back(extract_seq(p));
+    }
+    std::sort(seqs.begin(), seqs.end());
+    bool all_unique = (seqs.size() == kPerThread * 2U);
+    for (size_t i = 0; i < seqs.size(); ++i) {
+        if (seqs[i] != static_cast<uint64_t>(i + 1U)) {
+            all_unique = false;
+            break;
+        }
+    }
+    expect(all_unique, "concurrent seal_event_packet produces unique strictly sequential nonces 1..200");
+}
+
 }  // namespace
 
 int main() {
@@ -313,6 +374,7 @@ int main() {
     test_reverse_hid_and_cmd_ctrl_swap();
     test_game_guard_and_sink_suppression();
     test_udp_reconfigure_epoch_and_tailscale_cgnat();
+    test_udp_concurrent_thread_safety();
     if (failures != 0) {
         std::cerr << failures << " test(s) failed.\n";
         return 1;

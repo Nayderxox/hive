@@ -465,9 +465,7 @@ int main(int argc, char** argv) {
                     input_capture.set_swap_cmd_ctrl(swap_cmd_ctrl);
                 } else {
                     input_capture.start(swap_cmd_ctrl, [&udp_channel](const hive::input::InputEvent& ev) {
-                        if (udp_channel.has_peer()) {
-                            udp_channel.send_event(ev);
-                        }
+                        udp_channel.send_event(ev);
                     });
                 }
             } else {
@@ -513,6 +511,13 @@ int main(int argc, char** argv) {
                 continue;
             }
 
+            if (!udp_channel.can_configure_keys(key_store.input_key.data(), static_cast<uint32_t>(epoch_raw))) {
+                if (!send_error(client, "Rejected UDP session_epoch rollback")) {
+                    break;
+                }
+                continue;
+            }
+
             uint16_t bound_port = 0;
             if (!udp_channel.bind_local(bind_ip, static_cast<uint16_t>(listen_port_raw), allow_loopback, &bound_port)) {
                 if (!send_error(client, "Failed to bind UDP input socket")) {
@@ -533,6 +538,7 @@ int main(int argc, char** argv) {
             }
 
             if (!udp_channel.configure_keys(key_store.input_key.data(), static_cast<uint32_t>(epoch_raw))) {
+                udp_channel.close_socket();
                 if (!send_error(client, "Rejected UDP session_epoch rollback")) {
                     break;
                 }

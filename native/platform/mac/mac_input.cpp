@@ -7,7 +7,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <cmath>
 #include <mutex>
 #include <thread>
 
@@ -18,6 +17,41 @@ namespace {
 uint64_t current_timestamp_us() {
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now).count());
+}
+
+// Public IOLLEvent device-dependent modifier bitmasks (macOS HID event flags).
+constexpr uint64_t kDevLeftCtrl = 0x00000001ULL;
+constexpr uint64_t kDevLeftShift = 0x00000002ULL;
+constexpr uint64_t kDevRightShift = 0x00000004ULL;
+constexpr uint64_t kDevLeftCmd = 0x00000008ULL;
+constexpr uint64_t kDevRightCmd = 0x00000010ULL;
+constexpr uint64_t kDevLeftAlt = 0x00000020ULL;
+constexpr uint64_t kDevRightAlt = 0x00000040ULL;
+constexpr uint64_t kDevRightCtrl = 0x00002000ULL;
+
+bool is_modifier_pressed(uint32_t hid_usage, CGEventFlags flags) {
+    const uint64_t raw = static_cast<uint64_t>(flags);
+    auto check_pair = [raw](uint64_t family_mask, uint64_t specific_dev, uint64_t pair_dev) -> bool {
+        if ((raw & family_mask) == 0ULL) {
+            return false;
+        }
+        if ((raw & pair_dev) != 0ULL) {
+            return (raw & specific_dev) != 0ULL;
+        }
+        return true;
+    };
+    switch (hid_usage) {
+        case 0xE0U: return check_pair(kCGEventFlagMaskControl, kDevLeftCtrl, kDevLeftCtrl | kDevRightCtrl);
+        case 0xE4U: return check_pair(kCGEventFlagMaskControl, kDevRightCtrl, kDevLeftCtrl | kDevRightCtrl);
+        case 0xE1U: return check_pair(kCGEventFlagMaskShift, kDevLeftShift, kDevLeftShift | kDevRightShift);
+        case 0xE5U: return check_pair(kCGEventFlagMaskShift, kDevRightShift, kDevLeftShift | kDevRightShift);
+        case 0xE2U: return check_pair(kCGEventFlagMaskAlternate, kDevLeftAlt, kDevLeftAlt | kDevRightAlt);
+        case 0xE6U: return check_pair(kCGEventFlagMaskAlternate, kDevRightAlt, kDevLeftAlt | kDevRightAlt);
+        case 0xE3U: return check_pair(kCGEventFlagMaskCommand, kDevLeftCmd, kDevLeftCmd | kDevRightCmd);
+        case 0xE7U: return check_pair(kCGEventFlagMaskCommand, kDevRightCmd, kDevLeftCmd | kDevRightCmd);
+        case 0x39U: return (raw & static_cast<uint64_t>(kCGEventFlagMaskAlphaShift)) != 0ULL;
+        default: return false;
+    }
 }
 
 }  // namespace
@@ -50,6 +84,7 @@ GameGuardStatus probe_platform_game_guard() {
 
 struct PlatformInputCapture::Impl {
     std::atomic<bool> running{false};
+    std::atomic<bool> stop_requested{false};
     std::atomic<bool> swap_cmd_ctrl{false};
     std::mutex state_mutex;
     std::mutex cb_mutex;
@@ -116,12 +151,11 @@ struct PlatformInputCapture::Impl {
                 } else if (type == kCGEventOtherMouseDown || type == kCGEventOtherMouseUp) {
                     btn = 3U;
                 }
-                const CGPoint loc = CGEventGetLocation(event);
+                // Keep x=0, y=0 so remote sinks click at their current cursor position
+                // rather than warping to sender-local desktop coordinates.
                 InputEvent ev;
                 ev.type = down ? InputEventType::kMouseButtonDown : InputEventType::kMouseButtonUp;
                 ev.timestamp_us = ts;
-                ev.x = static_cast<int32_t>(std::llround(loc.x));
-                ev.y = static_cast<int32_t>(std::llround(loc.y));
                 ev.code = btn;
                 self->emit(ev);
                 break;
@@ -152,6 +186,19 @@ struct PlatformInputCapture::Impl {
                 }
                 break;
             }
+            case kCGEventFlagsChanged: {
+                const int64_t keycode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+                const uint32_t mapped = mac_keycode_to_hid_usage(static_cast<int32_t>(keycode));
+                if (mapped != 0U) {
+                    const bool pressed = is_modifier_pressed(mapped, CGEventGetFlags(event));
+                    InputEvent ev;
+                    ev.type = pressed ? InputEventType::kKeyDown : InputEventType::kKeyUp;
+                    ev.timestamp_us = ts;
+                    ev.code = maybe_swap_cmd_ctrl(mapped, self->swap_cmd_ctrl.load());
+                    self->emit(ev);
+                }
+                break;
+            }
             default:
                 break;
         }
@@ -171,6 +218,7 @@ bool PlatformInputCapture::start(bool swap_cmd_ctrl, EventCallback cb) {
         return false;
     }
 
+    impl_->stop_requested.store(false);
     impl_->swap_cmd_ctrl.store(swap_cmd_ctrl);
     {
         std::lock_guard<std::mutex> lock(impl_->cb_mutex);
@@ -194,7 +242,8 @@ bool PlatformInputCapture::start(bool swap_cmd_ctrl, EventCallback cb) {
             | CGEventMaskBit(kCGEventOtherMouseUp)
             | CGEventMaskBit(kCGEventScrollWheel)
             | CGEventMaskBit(kCGEventKeyDown)
-            | CGEventMaskBit(kCGEventKeyUp);
+            | CGEventMaskBit(kCGEventKeyUp)
+            | CGEventMaskBit(kCGEventFlagsChanged);
 
         CFMachPortRef tap = CGEventTapCreate(
             kCGSessionEventTap,
@@ -234,7 +283,9 @@ bool PlatformInputCapture::start(bool swap_cmd_ctrl, EventCallback cb) {
         init_ok.store(true);
         init_done.store(true);
 
-        CFRunLoopRun();
+        while (!impl_->stop_requested.load()) {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+        }
 
         CFRunLoopRemoveSource(loop, source, kCFRunLoopCommonModes);
         {
@@ -269,6 +320,7 @@ bool PlatformInputCapture::start(bool swap_cmd_ctrl, EventCallback cb) {
 }
 
 void PlatformInputCapture::stop() {
+    impl_->stop_requested.store(true);
     {
         std::lock_guard<std::mutex> lock(impl_->state_mutex);
         if (impl_->run_loop != nullptr) {

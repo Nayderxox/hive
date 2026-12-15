@@ -182,6 +182,7 @@ UdpInputChannel::~UdpInputChannel() {
 }
 
 void UdpInputChannel::clear_keys() {
+    std::lock_guard<std::mutex> lock(mutex_);
     hive::ipc::secure_zero(key_.data(), key_.size());
     has_keys_ = false;
     session_epoch_ = 1;
@@ -190,7 +191,7 @@ void UdpInputChannel::clear_keys() {
     recv_bitmap_ = 0;
 }
 
-void UdpInputChannel::close_socket() {
+void UdpInputChannel::close_socket_locked() {
 #ifdef _WIN32
     if (sock_ != static_cast<uintptr_t>(INVALID_SOCKET)) {
         closesocket(static_cast<SOCKET>(sock_));
@@ -214,7 +215,12 @@ void UdpInputChannel::close_socket() {
     peer_addr_len_ = 0;
 }
 
-bool UdpInputChannel::is_bound() const {
+void UdpInputChannel::close_socket() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    close_socket_locked();
+}
+
+bool UdpInputChannel::is_bound_locked() const {
 #ifdef _WIN32
     return sock_ != static_cast<uintptr_t>(INVALID_SOCKET);
 #else
@@ -222,7 +228,28 @@ bool UdpInputChannel::is_bound() const {
 #endif
 }
 
+bool UdpInputChannel::is_bound() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return is_bound_locked();
+}
+
+bool UdpInputChannel::has_peer() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return has_peer_;
+}
+
+bool UdpInputChannel::has_keys() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return has_keys_;
+}
+
+uint16_t UdpInputChannel::bound_port() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return bound_port_;
+}
+
 uintptr_t UdpInputChannel::native_handle() const {
+    std::lock_guard<std::mutex> lock(mutex_);
 #ifdef _WIN32
     return sock_;
 #else
@@ -236,7 +263,8 @@ bool UdpInputChannel::bind_local(
     bool allow_loopback,
     uint16_t* out_bound_port
 ) {
-    close_socket();
+    std::lock_guard<std::mutex> lock(mutex_);
+    close_socket_locked();
     if (!is_allowed_bind_ip(bind_ip, allow_loopback)) {
         return false;
     }
@@ -275,25 +303,25 @@ bool UdpInputChannel::bind_local(
 
     SOCKET s = ::socket(family, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET) {
-        close_socket();
+        close_socket_locked();
         return false;
     }
     u_long nonblock = 1;
     if (ioctlsocket(s, FIONBIO, &nonblock) != 0) {
         closesocket(s);
-        close_socket();
+        close_socket_locked();
         return false;
     }
     if (::bind(s, reinterpret_cast<const sockaddr*>(&ss), static_cast<int>(ss_len)) == SOCKET_ERROR) {
         closesocket(s);
-        close_socket();
+        close_socket_locked();
         return false;
     }
     sockaddr_storage bound_ss{};
     int bound_len = sizeof(bound_ss);
     if (::getsockname(s, reinterpret_cast<sockaddr*>(&bound_ss), &bound_len) == SOCKET_ERROR) {
         closesocket(s);
-        close_socket();
+        close_socket_locked();
         return false;
     }
     sock_ = static_cast<uintptr_t>(s);
@@ -334,6 +362,7 @@ bool UdpInputChannel::bind_local(
 }
 
 bool UdpInputChannel::set_peer(std::string_view peer_ip, uint16_t peer_port, bool allow_loopback) {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (peer_port == 0U || !is_allowed_peer_ip(peer_ip, allow_loopback)) {
         return false;
     }
@@ -375,7 +404,7 @@ bool UdpInputChannel::set_peer(std::string_view peer_ip, uint16_t peer_port, boo
     return true;
 }
 
-bool UdpInputChannel::configure_keys(const uint8_t key[32], uint32_t session_epoch) {
+bool UdpInputChannel::can_configure_keys_locked(const uint8_t key[32], uint32_t session_epoch) const {
     if (key == nullptr) {
         return false;
     }
@@ -383,9 +412,22 @@ bool UdpInputChannel::configure_keys(const uint8_t key[32], uint32_t session_epo
         if (session_epoch < session_epoch_) {
             return false;
         }
-        if (session_epoch == session_epoch_) {
-            return true;
-        }
+    }
+    return true;
+}
+
+bool UdpInputChannel::can_configure_keys(const uint8_t key[32], uint32_t session_epoch) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return can_configure_keys_locked(key, session_epoch);
+}
+
+bool UdpInputChannel::configure_keys(const uint8_t key[32], uint32_t session_epoch) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!can_configure_keys_locked(key, session_epoch)) {
+        return false;
+    }
+    if (has_keys_ && hive::ipc::ct_equal(key_.data(), key, 32U) && session_epoch == session_epoch_) {
+        return true;
     }
     std::memcpy(key_.data(), key, 32U);
     has_keys_ = true;
@@ -396,7 +438,7 @@ bool UdpInputChannel::configure_keys(const uint8_t key[32], uint32_t session_epo
     return true;
 }
 
-bool UdpInputChannel::seal_event_packet(const InputEvent& ev, uint8_t out_packet[kUdpInputPacketLen]) {
+bool UdpInputChannel::seal_event_packet_locked(const InputEvent& ev, uint8_t out_packet[kUdpInputPacketLen]) {
     if (!has_keys_ || out_packet == nullptr) {
         return false;
     }
@@ -431,6 +473,11 @@ bool UdpInputChannel::seal_event_packet(const InputEvent& ev, uint8_t out_packet
     return true;
 }
 
+bool UdpInputChannel::seal_event_packet(const InputEvent& ev, uint8_t out_packet[kUdpInputPacketLen]) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return seal_event_packet_locked(ev, out_packet);
+}
+
 bool UdpInputChannel::accept_or_reject_seq(uint64_t seq, bool commit) {
     if (seq == 0ULL) {
         return false;
@@ -460,7 +507,7 @@ bool UdpInputChannel::accept_or_reject_seq(uint64_t seq, bool commit) {
     return true;
 }
 
-bool UdpInputChannel::open_event_packet(const uint8_t packet[kUdpInputPacketLen], InputEvent& out) {
+bool UdpInputChannel::open_event_packet_locked(const uint8_t packet[kUdpInputPacketLen], InputEvent& out) {
     if (!has_keys_ || packet == nullptr) {
         return false;
     }
@@ -500,12 +547,18 @@ bool UdpInputChannel::open_event_packet(const uint8_t packet[kUdpInputPacketLen]
     return true;
 }
 
+bool UdpInputChannel::open_event_packet(const uint8_t packet[kUdpInputPacketLen], InputEvent& out) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return open_event_packet_locked(packet, out);
+}
+
 bool UdpInputChannel::send_event(const InputEvent& ev) {
-    if (!is_bound() || !has_peer_) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!is_bound_locked() || !has_peer_) {
         return false;
     }
     uint8_t packet[kUdpInputPacketLen]{};
-    if (!seal_event_packet(ev, packet)) {
+    if (!seal_event_packet_locked(ev, packet)) {
         return false;
     }
 #ifdef _WIN32
@@ -532,7 +585,8 @@ bool UdpInputChannel::send_event(const InputEvent& ev) {
 }
 
 bool UdpInputChannel::recv_event(InputEvent& out) {
-    if (!is_bound()) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!is_bound_locked()) {
         return false;
     }
     uint8_t packet[kUdpInputPacketLen + 1]{};
@@ -570,7 +624,7 @@ bool UdpInputChannel::recv_event(InputEvent& out) {
         return false;
     }
 #endif
-    return open_event_packet(packet, out);
+    return open_event_packet_locked(packet, out);
 }
 
 }  // namespace hive::input

@@ -208,6 +208,16 @@ public final class NativeEngineSupervisor implements AutoCloseable {
 
     public void setInputTarget(String targetNodeId, String displayId, String mode, boolean dryRun)
         throws IOException {
+        setInputTarget(targetNodeId, displayId, mode, dryRun, false);
+    }
+
+    public void setInputTarget(
+        String targetNodeId,
+        String displayId,
+        String mode,
+        boolean dryRun,
+        boolean swapCmdCtrl
+    ) throws IOException {
         String validPeerId = Security.validateNodeId(targetNodeId);
         String validDisplayId = Security.validateCliLabel(displayId, "display_id", false);
         if (validDisplayId.indexOf('"') >= 0 || validDisplayId.indexOf('\\') >= 0) {
@@ -219,6 +229,7 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         body.put("display_id", validDisplayId);
         body.put("mode", mode);
         body.put("dry_run", dryRun);
+        body.put("swap_cmd_ctrl", swapCmdCtrl);
         byte[] jsonBytes = Json.stringify(body).getBytes(StandardCharsets.UTF_8);
 
         synchronized (ioLock) {

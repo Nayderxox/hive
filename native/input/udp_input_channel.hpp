@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <string_view>
 
@@ -30,6 +31,10 @@ public:
     // and loopback (unless allow_loopback=true).
     bool set_peer(std::string_view peer_ip, uint16_t peer_port, bool allow_loopback);
 
+    // Returns false if key is null or if the same key attempts a session_epoch rollback
+    // without mutating channel state.
+    bool can_configure_keys(const uint8_t key[32], uint32_t session_epoch) const;
+
     // Configures the 32-byte ChaCha20-Poly1305 key and session epoch.
     // Returns false if key is null or if the same key attempts a session_epoch rollback.
     // Same key + same epoch preserves send_seq_ and replay state to prevent nonce reuse.
@@ -39,9 +44,9 @@ public:
     void close_socket();
 
     bool is_bound() const;
-    bool has_peer() const { return has_peer_; }
-    bool has_keys() const { return has_keys_; }
-    uint16_t bound_port() const { return bound_port_; }
+    bool has_peer() const;
+    bool has_keys() const;
+    uint16_t bound_port() const;
     uintptr_t native_handle() const;
 
     // Encrypts and sends an InputEvent to the configured peer.
@@ -55,8 +60,14 @@ public:
     bool open_event_packet(const uint8_t packet[kUdpInputPacketLen], InputEvent& out);
 
 private:
+    bool is_bound_locked() const;
+    void close_socket_locked();
+    bool can_configure_keys_locked(const uint8_t key[32], uint32_t session_epoch) const;
+    bool seal_event_packet_locked(const InputEvent& ev, uint8_t out_packet[kUdpInputPacketLen]);
+    bool open_event_packet_locked(const uint8_t packet[kUdpInputPacketLen], InputEvent& out);
     bool accept_or_reject_seq(uint64_t seq, bool commit);
 
+    mutable std::mutex mutex_;
     std::array<uint8_t, 32> key_{};
     bool has_keys_ = false;
     uint32_t session_epoch_ = 1;
