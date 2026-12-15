@@ -2,13 +2,16 @@ package dev.hive;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import dev.hive.config.ScreenEdge;
 import dev.hive.ipc.NativeEngineLocator;
 import dev.hive.ipc.NativeEngineSupervisor;
 import dev.hive.mesh.GlobalSceneGraph;
 import dev.hive.mesh.MonitorRect;
 import dev.hive.mesh.WindowTeleportCoordinator;
+import java.io.IOException;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -170,6 +173,185 @@ final class WindowTeleportTest {
             @SuppressWarnings("unchecked")
             List<Map<String, Object>> finalDisplays = (List<Map<String, Object>>) engineFinal.get("displays");
             assertTrue(finalDisplays.isEmpty());
+        }
+    }
+
+    @Test
+    void edgeDragHotkeyTeleportHomeUnproxyAndVdisplayRefcountGuard(@TempDir Path tempDir) throws Exception {
+        Optional<Path> enginePath = NativeEngineLocator.findDefault();
+        Assumptions.assumeTrue(enginePath.isPresent(), "hive-engine binary not built");
+
+        GlobalSceneGraph graph = new GlobalSceneGraph();
+        graph.updateNodeMonitors(
+            MAC_NODE,
+            List.of(new MonitorRect(
+                MAC_NODE,
+                "mac-retina",
+                "M1 Built-in Retina",
+                0,
+                0,
+                2560,
+                1600,
+                0.0,
+                0.0,
+                304.0,
+                190.0,
+                2.0,
+                60,
+                true,
+                false
+            ))
+        );
+        graph.updateNodeMonitors(
+            WIN_NODE,
+            List.of(new MonitorRect(
+                WIN_NODE,
+                "win-1440p",
+                "Windows 1440p",
+                2560,
+                0,
+                2560,
+                1440,
+                304.0,
+                0.0,
+                597.0,
+                336.0,
+                1.0,
+                144,
+                true,
+                false
+            ))
+        );
+
+        try (NativeEngineSupervisor sup = new NativeEngineSupervisor(enginePath.get(), tempDir, new long[]{50L})) {
+            sup.start();
+            WindowTeleportCoordinator coordinator = new WindowTeleportCoordinator(graph, sup, true);
+
+            // 1. Live edge-drag teleport from Windows 1440p LEFT onto Mac M1 Retina (2.0x HiDPI)
+            Optional<Map<String, Object>> dragRes = coordinator.teleportWindowByEdgeDrag(
+                "win-edge-1",
+                WIN_NODE,
+                WIN_NODE,
+                "win-1440p",
+                ScreenEdge.LEFT,
+                0.5,
+                "VS Code - Hive",
+                3001L,
+                1280,
+                800
+            );
+            assertTrue(dragRes.isPresent());
+            Map<String, Object> dragTp = dragRes.get();
+            assertEquals("active_remote_proxy", dragTp.get("state"));
+            assertEquals(2559, ((Number) dragTp.get("x")).intValue());
+            assertEquals(1415, ((Number) dragTp.get("y")).intValue());
+            assertEquals(2000, ((Number) dragTp.get("dpi_scale_milli")).intValue());
+            String activeVdKey = (String) dragTp.get("vdisplay_key");
+            assertFalse(activeVdKey.isEmpty());
+
+            // Engine-side rejection of destroyVirtualDisplay while window references it
+            IOException vdErr = assertThrows(IOException.class, () -> sup.destroyVirtualDisplay(activeVdKey));
+            assertTrue(vdErr.getMessage().contains("referenced"));
+
+            Map<String, Object> pwList = sup.listProxyWindows(1000L);
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> enginePws = (List<Map<String, Object>>) pwList.get("windows");
+            assertEquals(1, enginePws.size());
+            assertEquals("win-edge-1", enginePws.get(0).get("window_id"));
+            assertEquals(2559, ((Number) enginePws.get(0).get("x")).intValue());
+            assertEquals(1415, ((Number) enginePws.get(0).get("y")).intValue());
+            assertEquals(2000, ((Number) enginePws.get(0).get("dpi_scale_milli")).intValue());
+
+            // 2. Instant home un-proxy on edge-drag back to Windows
+            Optional<Map<String, Object>> unproxyRes = coordinator.teleportWindowByEdgeDrag(
+                "win-edge-1",
+                WIN_NODE,
+                MAC_NODE,
+                "mac-retina",
+                ScreenEdge.RIGHT,
+                0.5,
+                "VS Code - Hive",
+                3001L,
+                1280,
+                800
+            );
+            assertTrue(unproxyRes.isPresent());
+            assertEquals("local_native", unproxyRes.get().get("state"));
+            assertEquals(Boolean.TRUE, unproxyRes.get().get("zero_ms_native"));
+
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> pwsAfterUnproxy =
+                (List<Map<String, Object>>) sup.listProxyWindows(1000L).get("windows");
+            assertTrue(pwsAfterUnproxy.isEmpty());
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> vdsAfterUnproxy =
+                (List<Map<String, Object>>) sup.listVirtualDisplays(1000L).get("displays");
+            assertTrue(vdsAfterUnproxy.isEmpty());
+
+            // 3. Super+Shift+Arrow hotkey teleport across screens + frame presentation update + back home
+            Optional<Map<String, Object>> hkRes = coordinator.teleportWindowByHotkey(
+                "win-hk-1",
+                WIN_NODE,
+                WIN_NODE,
+                "win-1440p",
+                ScreenEdge.LEFT,
+                "Terminal",
+                3002L,
+                1024,
+                768
+            );
+            assertTrue(hkRes.isPresent());
+            assertEquals("active_remote_proxy", hkRes.get().get("state"));
+
+            Map<String, Object> upd1 = coordinator.updateProxyWindowGeometry(
+                "win-hk-1", 100, 120, 1200, 800, true, true, true, 16667L
+            );
+            assertEquals(1L, ((Number) upd1.get("frames_presented")).longValue());
+            Map<String, Object> upd2 = coordinator.updateProxyWindowGeometry(
+                "win-hk-1", 120, 140, 1200, 800, true, true, true, 33334L
+            );
+            assertEquals(2L, ((Number) upd2.get("frames_presented")).longValue());
+            assertEquals(33334L, ((Number) upd2.get("last_pts_us")).longValue());
+
+            // Hotkey back home
+            Optional<Map<String, Object>> hkHome = coordinator.teleportWindowByHotkey(
+                "win-hk-1",
+                WIN_NODE,
+                MAC_NODE,
+                "mac-retina",
+                ScreenEdge.RIGHT,
+                "Terminal",
+                3002L,
+                1200,
+                800
+            );
+            assertTrue(hkHome.isPresent());
+            assertEquals("local_native", hkHome.get().get("state"));
+
+            // 4. Peer disconnect proxy cleanup
+            Optional<Map<String, Object>> dcTp = coordinator.teleportWindowByHotkey(
+                "win-dc-1",
+                WIN_NODE,
+                WIN_NODE,
+                "win-1440p",
+                ScreenEdge.LEFT,
+                "Browser",
+                3003L,
+                1280,
+                720
+            );
+            assertTrue(dcTp.isPresent());
+            List<String> returned = coordinator.onPeerDisconnected(MAC_NODE);
+            assertEquals(List.of("win-dc-1"), returned);
+
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> pwsFinal =
+                (List<Map<String, Object>>) sup.listProxyWindows(1000L).get("windows");
+            assertTrue(pwsFinal.isEmpty());
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> snapPwsFinal =
+                (List<Map<String, Object>>) coordinator.snapshot().get("proxy_windows");
+            assertTrue(snapPwsFinal.isEmpty());
         }
     }
 }

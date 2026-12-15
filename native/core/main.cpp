@@ -6,6 +6,7 @@
 #include "input_sink.hpp"
 #include "ipc_frame.hpp"
 #include "nal_format.hpp"
+#include "proxy_window.hpp"
 #include "qoi_codec.hpp"
 #include "teleport_state.hpp"
 #include "udp_input_channel.hpp"
@@ -277,6 +278,25 @@ std::string format_teleport_window_json(const hive::proxy::TeleportWindowRecord&
         + ",\"zero_ms_native\":" + std::string(rec.zero_ms_native ? "true" : "false") + "}";
 }
 
+std::string format_proxy_window_json(const hive::proxy::ProxyWindowInfo& info) {
+    return "{\"window_id\":\"" + escape_json_string(info.window_id)
+        + "\",\"owner_node_id\":\"" + escape_json_string(info.owner_node_id)
+        + "\",\"title\":\"" + escape_json_string(info.title)
+        + "\",\"native_handle_id\":" + std::to_string(info.native_handle_id)
+        + ",\"x\":" + std::to_string(info.x)
+        + ",\"y\":" + std::to_string(info.y)
+        + ",\"width\":" + std::to_string(info.width)
+        + ",\"height\":" + std::to_string(info.height)
+        + ",\"dpi_scale_milli\":" + std::to_string(info.dpi_scale_milli)
+        + ",\"visible\":" + std::string(info.visible ? "true" : "false")
+        + ",\"focused\":" + std::string(info.focused ? "true" : "false")
+        + ",\"chroma444_enabled\":" + std::string(info.chroma444_enabled ? "true" : "false")
+        + ",\"dry_run\":" + std::string(info.dry_run ? "true" : "false")
+        + ",\"backend\":\"" + escape_json_string(info.backend)
+        + "\",\"frames_presented\":" + std::to_string(info.frames_presented)
+        + ",\"last_pts_us\":" + std::to_string(info.last_pts_us) + "}";
+}
+
 void wait_ipc_or_udp(
     uintptr_t ipc_handle,
     uintptr_t input_udp_handle,
@@ -472,6 +492,7 @@ int main(int argc, char** argv) {
     hive::stream::PlatformAudioPipeline audio_pipeline;
     hive::proxy::VirtualDisplayManager vdisplay_manager;
     hive::proxy::TeleportStateMachine teleport_sm;
+    hive::proxy::ProxyWindowManager proxy_windows;
     SessionKeyStore key_store;
     uint64_t qoi_tiles_decoded = 0;
     uint64_t qoi_tile_errors = 0;
@@ -1308,6 +1329,12 @@ int main(int argc, char** argv) {
                 }
                 continue;
             }
+            if (teleport_sm.vdisplay_refcount(display_key) > 0U) {
+                if (!send_error(client, "Virtual display is still referenced by active teleported windows")) {
+                    break;
+                }
+                continue;
+            }
             const bool destroyed = vdisplay_manager.destroy(display_key);
             const std::string ack_body = "{\"display_key\":\""
                 + escape_json_string(display_key)
@@ -1393,6 +1420,16 @@ int main(int argc, char** argv) {
             cmd.height = static_cast<uint32_t>(height_raw);
             cmd.dpi_scale_milli = static_cast<uint32_t>(dpi_raw);
 
+            if (cmd.action == hive::proxy::TeleportAction::kProvision) {
+                hive::proxy::VirtualDisplayInfo vd_info{};
+                if (cmd.vdisplay_key.empty() || !vdisplay_manager.find(cmd.vdisplay_key, vd_info)) {
+                    if (!send_error(client, "Unknown vdisplay_key for provision")) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+
             if (cmd.action == hive::proxy::TeleportAction::kCommitRemote) {
                 hive::proxy::TeleportWindowRecord existing{};
                 const bool found_win = teleport_sm.find(cmd.window_id, existing);
@@ -1451,11 +1488,160 @@ int main(int argc, char** argv) {
             continue;
         }
 
+        if (req.type == hive::ipc::kMsgProxyWindowCreate) {
+            std::string_view json(reinterpret_cast<const char*>(req.payload.data()), req.payload.size());
+            const int64_t x_raw = extract_json_int64(json, "x", 0LL);
+            const int64_t y_raw = extract_json_int64(json, "y", 0LL);
+            const uint64_t width_raw = extract_json_uint64(json, "width", 640ULL);
+            const uint64_t height_raw = extract_json_uint64(json, "height", 480ULL);
+            const uint64_t dpi_raw = extract_json_uint64(json, "dpi_scale_milli", 1000ULL);
+            if (x_raw < hive::proxy::kMinWindowCoord || x_raw > hive::proxy::kMaxWindowCoord
+                || y_raw < hive::proxy::kMinWindowCoord || y_raw > hive::proxy::kMaxWindowCoord
+                || width_raw > 0xFFFFFFFFULL || height_raw > 0xFFFFFFFFULL || dpi_raw > 0xFFFFFFFFULL) {
+                if (!send_error(client, "PROXY_WINDOW_CREATE parameter out of range")) {
+                    break;
+                }
+                continue;
+            }
+
+            hive::proxy::ProxyWindowSpec spec{};
+            spec.window_id = extract_json_string(json, "window_id");
+            spec.owner_node_id = extract_json_string(json, "owner_node_id");
+            spec.title = extract_json_string(json, "title");
+            spec.x = static_cast<int32_t>(x_raw);
+            spec.y = static_cast<int32_t>(y_raw);
+            spec.width = static_cast<uint32_t>(width_raw);
+            spec.height = static_cast<uint32_t>(height_raw);
+            spec.dpi_scale_milli = static_cast<uint32_t>(dpi_raw);
+            spec.chroma444_enabled = extract_json_bool(json, "chroma444_enabled", false);
+            spec.visible = extract_json_bool(json, "visible", true);
+            spec.focused = extract_json_bool(json, "focused", true);
+            spec.dry_run = extract_json_bool(json, "dry_run", true);
+
+            hive::proxy::ProxyWindowInfo info{};
+            std::string err;
+            if (!proxy_windows.create(spec, info, err)) {
+                if (!send_error(client, err.empty() ? "Failed to create proxy window" : err)) {
+                    break;
+                }
+                continue;
+            }
+
+            const std::string ack_body = format_proxy_window_json(info);
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgProxyAck;
+            ack.flags = 0;
+            ack.payload.assign(ack_body.begin(), ack_body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgProxyWindowUpdate) {
+            std::string_view json(reinterpret_cast<const char*>(req.payload.data()), req.payload.size());
+            const int64_t x_raw = extract_json_int64(json, "x", 0LL);
+            const int64_t y_raw = extract_json_int64(json, "y", 0LL);
+            const uint64_t width_raw = extract_json_uint64(json, "width", 640ULL);
+            const uint64_t height_raw = extract_json_uint64(json, "height", 480ULL);
+            if (x_raw < hive::proxy::kMinWindowCoord || x_raw > hive::proxy::kMaxWindowCoord
+                || y_raw < hive::proxy::kMinWindowCoord || y_raw > hive::proxy::kMaxWindowCoord
+                || width_raw > 0xFFFFFFFFULL || height_raw > 0xFFFFFFFFULL) {
+                if (!send_error(client, "PROXY_WINDOW_UPDATE parameter out of range")) {
+                    break;
+                }
+                continue;
+            }
+
+            hive::proxy::ProxyWindowUpdate upd{};
+            upd.window_id = extract_json_string(json, "window_id");
+            upd.x = static_cast<int32_t>(x_raw);
+            upd.y = static_cast<int32_t>(y_raw);
+            upd.width = static_cast<uint32_t>(width_raw);
+            upd.height = static_cast<uint32_t>(height_raw);
+            upd.visible = extract_json_bool(json, "visible", true);
+            upd.focused = extract_json_bool(json, "focused", true);
+            upd.present_frame = extract_json_bool(json, "present_frame", false);
+            upd.frame_pts_us = extract_json_uint64(json, "frame_pts_us", 0ULL);
+
+            hive::proxy::ProxyWindowInfo info{};
+            std::string err;
+            if (!proxy_windows.update(upd, info, err)) {
+                if (!send_error(client, err.empty() ? "Failed to update proxy window" : err)) {
+                    break;
+                }
+                continue;
+            }
+
+            const std::string ack_body = format_proxy_window_json(info);
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgProxyAck;
+            ack.flags = 0;
+            ack.payload.assign(ack_body.begin(), ack_body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgProxyWindowDestroy) {
+            std::string_view json(reinterpret_cast<const char*>(req.payload.data()), req.payload.size());
+            const std::string window_id = extract_json_string(json, "window_id");
+            if (!hive::proxy::is_valid_proxy_label(window_id)) {
+                if (!send_error(client, "Invalid PROXY_WINDOW_DESTROY window_id")) {
+                    break;
+                }
+                continue;
+            }
+            const bool destroyed = proxy_windows.destroy(window_id);
+            const std::string ack_body = "{\"window_id\":\""
+                + escape_json_string(window_id)
+                + "\",\"destroyed\":" + std::string(destroyed ? "true" : "false") + "}";
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgProxyAck;
+            ack.flags = 0;
+            ack.payload.assign(ack_body.begin(), ack_body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgProxyWindowListReq) {
+            const hive::proxy::ProxyWindowCapabilities caps = proxy_windows.probe_capabilities();
+            const std::vector<hive::proxy::ProxyWindowInfo> windows = proxy_windows.list();
+            std::string body = "{\"capabilities\":{\"platform\":\""
+                + escape_json_string(caps.platform)
+                + "\",\"backend\":\"" + escape_json_string(caps.backend)
+                + "\",\"gpu_compositor_available\":" + std::string(caps.gpu_compositor_available ? "true" : "false")
+                + ",\"chroma444_shader_ready\":" + std::string(caps.chroma444_shader_ready ? "true" : "false")
+                + ",\"sip_safe\":" + std::string(caps.sip_safe ? "true" : "false")
+                + ",\"max_proxy_windows\":" + std::to_string(caps.max_proxy_windows)
+                + ",\"notes\":\"" + escape_json_string(caps.notes)
+                + "\"},\"windows\":[";
+            for (size_t i = 0; i < windows.size(); ++i) {
+                if (i > 0U) {
+                    body += ",";
+                }
+                body += format_proxy_window_json(windows[i]);
+            }
+            body += "]}";
+            hive::ipc::IpcFrame resp;
+            resp.type = hive::ipc::kMsgProxyWindowListResp;
+            resp.flags = 0;
+            resp.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(resp, 2000)) {
+                break;
+            }
+            continue;
+        }
+
         if (!send_error(client, "Unsupported IPC message type")) {
             break;
         }
     }
 
+    proxy_windows.destroy_all();
     vdisplay_manager.destroy_all();
     audio_pipeline.stop();
     video_pipeline.stop();

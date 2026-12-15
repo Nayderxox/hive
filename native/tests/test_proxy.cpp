@@ -1,3 +1,4 @@
+#include "proxy_window.hpp"
 #include "teleport_state.hpp"
 #include "virtual_display.hpp"
 
@@ -238,7 +239,159 @@ void test_teleport_state_machine() {
     HIVE_CHECK(rel.orphaned_vdisplay_keys[0] == "vdisp-remote-1");
     HIVE_CHECK(sm.vdisplay_refcount("vdisp-remote-1") == 0U);
 
+    // Task 5A hardening: remote begin_drag preserves vdisplay_refcount, and cancel rolls back cleanly
+    hive::proxy::TeleportCommandRequest win3{};
+    win3.action = hive::proxy::TeleportAction::kBeginDrag;
+    win3.window_id = "win-3";
+    win3.owner_node_id = "aaaa1111bbbb2222";
+    win3.host_node_id = "aaaa1111bbbb2222";
+    win3.x = 10;
+    win3.y = 20;
+    win3.width = 1000;
+    win3.height = 700;
+    win3.dpi_scale_milli = 1000;
+    HIVE_CHECK(sm.apply(win3, rec, err));
+
+    win3.action = hive::proxy::TeleportAction::kProvision;
+    win3.host_node_id = "cccc3333dddd4444";
+    win3.vdisplay_key = "vdisp-remote-2";
+    HIVE_CHECK(sm.apply(win3, rec, err));
+
+    win3.action = hive::proxy::TeleportAction::kCommitRemote;
+    HIVE_CHECK(sm.apply(win3, rec, err));
+    HIVE_CHECK(sm.vdisplay_refcount("vdisp-remote-2") == 1U);
+
+    // Atomic commit_remote: invalid dimensions must not mutate existing record
+    hive::proxy::TeleportCommandRequest bad_commit = win3;
+    bad_commit.width = 20000;
+    bad_commit.height = 700;
+    HIVE_CHECK(!sm.apply(bad_commit, rec, err));
+    hive::proxy::TeleportWindowRecord check_win3{};
+    HIVE_CHECK(sm.find("win-3", check_win3));
+    HIVE_CHECK(check_win3.width == 1000U);
+    HIVE_CHECK(check_win3.state == hive::proxy::TeleportWindowState::kActiveRemoteProxy);
+
+    // Begin drag from active_remote_proxy -> preserves vdisplay_key and host_node_id
+    hive::proxy::TeleportCommandRequest remote_drag{};
+    remote_drag.action = hive::proxy::TeleportAction::kBeginDrag;
+    remote_drag.window_id = "win-3";
+    remote_drag.owner_node_id = "aaaa1111bbbb2222";
+    remote_drag.x = 50;
+    remote_drag.y = 60;
+    remote_drag.width = 1000;
+    remote_drag.height = 700;
+    remote_drag.dpi_scale_milli = 1000;
+    HIVE_CHECK(sm.apply(remote_drag, rec, err));
+    HIVE_CHECK(rec.state == hive::proxy::TeleportWindowState::kDraggingEdge);
+    HIVE_CHECK(rec.vdisplay_key == "vdisp-remote-2");
+    HIVE_CHECK(rec.host_node_id == "cccc3333dddd4444");
+    HIVE_CHECK(sm.vdisplay_refcount("vdisp-remote-2") == 1U);
+
+    // Cancel while dragging from remote -> rolls back cleanly to local_native and drops refcount
+    hive::proxy::TeleportCommandRequest cancel_req{};
+    cancel_req.action = hive::proxy::TeleportAction::kCancel;
+    cancel_req.window_id = "win-3";
+    cancel_req.owner_node_id = "aaaa1111bbbb2222";
+    HIVE_CHECK(sm.apply(cancel_req, rec, err));
+    HIVE_CHECK(rec.state == hive::proxy::TeleportWindowState::kLocalNative);
+    HIVE_CHECK(rec.zero_ms_native);
+    HIVE_CHECK(rec.vdisplay_key.empty());
+    HIVE_CHECK(sm.vdisplay_refcount("vdisp-remote-2") == 0U);
+
     std::cout << "[PASS] test_teleport_state_machine\n";
+}
+
+void test_proxy_window_manager_lifecycle() {
+    const hive::proxy::ProxyWindowCapabilities caps = hive::proxy::probe_proxy_window_capabilities();
+    HIVE_CHECK(caps.sip_safe);
+    HIVE_CHECK(!caps.platform.empty());
+    HIVE_CHECK(!caps.backend.empty());
+    HIVE_CHECK(caps.max_proxy_windows == hive::proxy::kMaxProxyWindows);
+
+    hive::proxy::ProxyWindowManager mgr;
+    std::string err;
+
+    hive::proxy::ProxyWindowSpec spec{};
+    spec.window_id = "pw-1";
+    spec.owner_node_id = "aaaa1111bbbb2222";
+    spec.title = std::string("Hive\x01\x02Proxy ") + std::string(150, 'X');
+    spec.x = 100;
+    spec.y = 200;
+    spec.width = 1280;
+    spec.height = 800;
+    spec.dpi_scale_milli = 2000;
+    spec.chroma444_enabled = true;
+    spec.visible = true;
+    spec.focused = true;
+    spec.dry_run = true;
+
+    hive::proxy::ProxyWindowInfo info{};
+    HIVE_CHECK(mgr.create(spec, info, err));
+    HIVE_CHECK(info.native_handle_id != 0ULL);
+    HIVE_CHECK(info.dry_run);
+    HIVE_CHECK(info.chroma444_enabled);
+    HIVE_CHECK(info.title.size() == hive::proxy::kMaxWindowTitleLen);
+    HIVE_CHECK(info.title.find('\x01') == std::string::npos);
+
+    // Duplicate window_id rejected
+    hive::proxy::ProxyWindowInfo dup{};
+    HIVE_CHECK(!mgr.create(spec, dup, err));
+    HIVE_CHECK(!err.empty());
+
+    // Update with negative multi-monitor coords, visibility/focus toggle, and present_frame
+    hive::proxy::ProxyWindowUpdate upd{};
+    upd.window_id = "pw-1";
+    upd.x = -1200;
+    upd.y = -40;
+    upd.width = 1440;
+    upd.height = 900;
+    upd.visible = false;
+    upd.focused = false;
+    upd.present_frame = true;
+    upd.frame_pts_us = 16667ULL;
+    HIVE_CHECK(mgr.update(upd, info, err));
+    HIVE_CHECK(info.x == -1200);
+    HIVE_CHECK(info.y == -40);
+    HIVE_CHECK(info.width == 1440U);
+    HIVE_CHECK(info.height == 900U);
+    HIVE_CHECK(!info.visible);
+    HIVE_CHECK(!info.focused);
+    HIVE_CHECK(info.frames_presented == 1ULL);
+    HIVE_CHECK(info.last_pts_us == 16667ULL);
+
+    upd.visible = true;
+    upd.focused = true;
+    upd.frame_pts_us = 33334ULL;
+    HIVE_CHECK(mgr.update(upd, info, err));
+    HIVE_CHECK(info.frames_presented == 2ULL);
+    HIVE_CHECK(info.last_pts_us == 33334ULL);
+
+    // Fill up to kMaxProxyWindows (with a second owner for destroy_by_owner)
+    for (size_t i = 1; i < hive::proxy::kMaxProxyWindows; ++i) {
+        hive::proxy::ProxyWindowSpec s = spec;
+        s.window_id = "pw-" + std::to_string(i + 1U);
+        s.owner_node_id = (i <= 3U) ? "cccc3333dddd4444" : "aaaa1111bbbb2222";
+        s.title = "Window " + std::to_string(i + 1U);
+        HIVE_CHECK(mgr.create(s, info, err));
+    }
+    HIVE_CHECK(mgr.list().size() == hive::proxy::kMaxProxyWindows);
+
+    // Cap enforcement
+    hive::proxy::ProxyWindowSpec overflow = spec;
+    overflow.window_id = "pw-overflow";
+    HIVE_CHECK(!mgr.create(overflow, info, err));
+
+    // destroy_by_owner
+    HIVE_CHECK(mgr.destroy_by_owner("cccc3333dddd4444") == 3U);
+    HIVE_CHECK(mgr.list().size() == hive::proxy::kMaxProxyWindows - 3U);
+    HIVE_CHECK(!mgr.find("pw-2", info));
+    HIVE_CHECK(mgr.find("pw-1", info));
+
+    // destroy_all
+    mgr.destroy_all();
+    HIVE_CHECK(mgr.list().empty());
+
+    std::cout << "[PASS] test_proxy_window_manager_lifecycle\n";
 }
 
 }  // namespace
@@ -247,5 +400,6 @@ int main() {
     test_virtual_display_dpi_math();
     test_virtual_display_manager_lifecycle();
     test_teleport_state_machine();
+    test_proxy_window_manager_lifecycle();
     return 0;
 }

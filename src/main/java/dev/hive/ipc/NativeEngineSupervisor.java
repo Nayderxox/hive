@@ -723,6 +723,63 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         );
     }
 
+    public Map<String, Object> createProxyWindow(ProxyWindowSpec spec) throws IOException {
+        Objects.requireNonNull(spec, "spec");
+        return sendProxyJsonExpectAck(IpcMessageType.PROXY_WINDOW_CREATE, spec.toMap(), HANDSHAKE_TIMEOUT_MS);
+    }
+
+    public Map<String, Object> updateProxyWindow(
+        String windowId,
+        int x,
+        int y,
+        int width,
+        int height,
+        boolean visible,
+        boolean focused,
+        boolean presentFrame,
+        long framePtsUs
+    ) throws IOException {
+        String validWinId = TeleportCommand.validateRequiredLabel(windowId, "windowId");
+        if (x < ProxyWindowSpec.MIN_COORD || x > ProxyWindowSpec.MAX_COORD
+            || y < ProxyWindowSpec.MIN_COORD || y > ProxyWindowSpec.MAX_COORD) {
+            throw new IllegalArgumentException("Proxy window coordinates out of bounds");
+        }
+        if (width < ProxyWindowSpec.MIN_WIDTH || width > ProxyWindowSpec.MAX_WIDTH
+            || height < ProxyWindowSpec.MIN_HEIGHT || height > ProxyWindowSpec.MAX_HEIGHT) {
+            throw new IllegalArgumentException("Proxy window dimensions out of bounds");
+        }
+        if (framePtsUs < 0L) {
+            throw new IllegalArgumentException("framePtsUs must be non-negative");
+        }
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("window_id", validWinId);
+        body.put("x", x);
+        body.put("y", y);
+        body.put("width", width);
+        body.put("height", height);
+        body.put("visible", visible);
+        body.put("focused", focused);
+        body.put("present_frame", presentFrame);
+        body.put("frame_pts_us", framePtsUs);
+        return sendProxyJsonExpectAck(IpcMessageType.PROXY_WINDOW_UPDATE, body, HANDSHAKE_TIMEOUT_MS);
+    }
+
+    public Map<String, Object> destroyProxyWindow(String windowId) throws IOException {
+        String validWinId = TeleportCommand.validateRequiredLabel(windowId, "windowId");
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("window_id", validWinId);
+        return sendProxyJsonExpectAck(IpcMessageType.PROXY_WINDOW_DESTROY, body, HANDSHAKE_TIMEOUT_MS);
+    }
+
+    public Map<String, Object> listProxyWindows(long timeoutMs) throws IOException {
+        return sendProxyEmptyExpectType(
+            IpcMessageType.PROXY_WINDOW_LIST_REQ,
+            IpcMessageType.PROXY_WINDOW_LIST_RESP,
+            timeoutMs
+        );
+    }
+
     private Map<String, Object> sendProxyJsonExpectAck(
         int msgType,
         Map<String, Object> body,

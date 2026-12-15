@@ -13,6 +13,7 @@ import dev.hive.ipc.IpcFrame;
 import dev.hive.ipc.IpcMessageType;
 import dev.hive.ipc.NativeEngineLocator;
 import dev.hive.ipc.NativeEngineSupervisor;
+import dev.hive.ipc.ProxyWindowSpec;
 import dev.hive.ipc.TeleportCommand;
 import dev.hive.protocol.SessionKeyExchange;
 import dev.hive.security.Security;
@@ -1012,6 +1013,10 @@ final class IpcFrameAndSupervisorTest {
             assertEquals(-240, ((Number) commitAck.get("x")).intValue());
             assertEquals(Boolean.FALSE, commitAck.get("zero_ms_native"));
 
+            // Engine rejects destroying virtual display while a window is committed to it
+            IOException vdBusy = assertThrows(IOException.class, () -> sup.destroyVirtualDisplay("vd-e2e-1"));
+            assertTrue(vdBusy.getMessage().contains("referenced"));
+
             Map<String, Object> retAck = sup.sendTeleportCommand(new TeleportCommand(
                 "return_home",
                 "win-e2e",
@@ -1038,6 +1043,67 @@ final class IpcFrameAndSupervisorTest {
 
             Map<String, Object> destroyed = sup.destroyVirtualDisplay("vd-e2e-1");
             assertEquals(Boolean.TRUE, destroyed.get("destroyed"));
+        }
+    }
+
+    @Test
+    void liveNativeEngineE2eProxyWindowLifecycle(@TempDir Path tempDir) throws Exception {
+        Optional<Path> enginePath = NativeEngineLocator.findDefault();
+        Assumptions.assumeTrue(enginePath.isPresent(), "hive-engine binary not built");
+
+        try (NativeEngineSupervisor sup = new NativeEngineSupervisor(enginePath.get(), tempDir, new long[]{50L})) {
+            sup.start();
+
+            Map<String, Object> created = sup.createProxyWindow(new ProxyWindowSpec(
+                "pw-e2e-1",
+                "aaaa1111bbbb2222",
+                "Hive Proxy\u0007 Test",
+                -150,
+                80,
+                1280,
+                800,
+                2000,
+                true,
+                true,
+                true,
+                true
+            ));
+            assertEquals("pw-e2e-1", created.get("window_id"));
+            assertEquals("Hive Proxy Test", created.get("title"));
+            assertEquals(Boolean.TRUE, created.get("dry_run"));
+            assertTrue(((Number) created.get("native_handle_id")).longValue() > 0L);
+
+            Map<String, Object> updated = sup.updateProxyWindow(
+                "pw-e2e-1",
+                -300,
+                120,
+                1440,
+                900,
+                true,
+                false,
+                true,
+                42000L
+            );
+            assertEquals(-300, ((Number) updated.get("x")).intValue());
+            assertEquals(1440, ((Number) updated.get("width")).intValue());
+            assertEquals(Boolean.FALSE, updated.get("focused"));
+            assertEquals(1L, ((Number) updated.get("frames_presented")).longValue());
+            assertEquals(42000L, ((Number) updated.get("last_pts_us")).longValue());
+
+            Map<String, Object> listed = sup.listProxyWindows(1000L);
+            @SuppressWarnings("unchecked")
+            java.util.List<Map<String, Object>> windows =
+                (java.util.List<Map<String, Object>>) listed.get("windows");
+            assertEquals(1, windows.size());
+            assertEquals("pw-e2e-1", windows.get(0).get("window_id"));
+
+            Map<String, Object> destroyed = sup.destroyProxyWindow("pw-e2e-1");
+            assertEquals(Boolean.TRUE, destroyed.get("destroyed"));
+
+            @SuppressWarnings("unchecked")
+            java.util.List<Map<String, Object>> afterDestroy =
+                (java.util.List<Map<String, Object>>) sup.listProxyWindows(1000L).get("windows");
+            assertTrue(afterDestroy.isEmpty());
         }
     }
 }

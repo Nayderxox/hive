@@ -155,16 +155,26 @@ bool TeleportStateMachine::apply(const TeleportCommandRequest& req, TeleportWind
     switch (req.action) {
         case TeleportAction::kBeginDrag: {
             if (exists && it->state != TeleportWindowState::kLocalNative
-                && it->state != TeleportWindowState::kDraggingEdge) {
-                err = "begin_drag only allowed from local_native or dragging_edge";
+                && it->state != TeleportWindowState::kDraggingEdge
+                && it->state != TeleportWindowState::kActiveRemoteProxy) {
+                err = "begin_drag only allowed from local_native, dragging_edge, or active_remote_proxy";
                 return false;
             }
             TeleportWindowRecord next = exists ? *it : TeleportWindowRecord{};
             next.window_id = req.window_id;
             next.owner_node_id = req.owner_node_id;
-            next.host_node_id = req.host_node_id.empty() ? req.owner_node_id : req.host_node_id;
-            next.target_display_id = req.target_display_id;
-            next.vdisplay_key.clear();
+            const bool preserve_remote = exists
+                && (it->state == TeleportWindowState::kActiveRemoteProxy
+                    || (it->state == TeleportWindowState::kDraggingEdge && !it->vdisplay_key.empty()));
+            if (preserve_remote) {
+                if (!req.target_display_id.empty()) {
+                    next.target_display_id = req.target_display_id;
+                }
+            } else {
+                next.host_node_id = req.host_node_id.empty() ? req.owner_node_id : req.host_node_id;
+                next.target_display_id = req.target_display_id;
+                next.vdisplay_key.clear();
+            }
             if (!apply_geometry(next, true)) {
                 return false;
             }
@@ -227,16 +237,18 @@ bool TeleportStateMachine::apply(const TeleportCommandRequest& req, TeleportWind
                     err = "Window not found for home commit";
                     return false;
                 }
+                TeleportWindowRecord next = *it;
                 if (has_req_dims) {
-                    it->width = req.width;
-                    it->height = req.height;
+                    next.width = req.width;
+                    next.height = req.height;
                 }
-                it->x = req.x;
-                it->y = req.y;
+                next.x = req.x;
+                next.y = req.y;
                 if (req.dpi_scale_milli != 0U) {
-                    it->dpi_scale_milli = req.dpi_scale_milli;
+                    next.dpi_scale_milli = req.dpi_scale_milli;
                 }
-                transition_to_local_native(*it);
+                transition_to_local_native(next);
+                *it = next;
                 out = *it;
                 err.clear();
                 return true;
@@ -259,17 +271,19 @@ bool TeleportStateMachine::apply(const TeleportCommandRequest& req, TeleportWind
                 return false;
             }
 
-            it->host_node_id = effective_host;
-            it->vdisplay_key = effective_vdisplay;
+            TeleportWindowRecord next = *it;
+            next.host_node_id = effective_host;
+            next.vdisplay_key = effective_vdisplay;
             if (!req.target_display_id.empty()) {
-                it->target_display_id = req.target_display_id;
+                next.target_display_id = req.target_display_id;
             }
-            if (!apply_geometry(*it, true)) {
+            if (!apply_geometry(next, true)) {
                 return false;
             }
-            it->state = TeleportWindowState::kActiveRemoteProxy;
-            it->zero_ms_native = false;
-            ++it->generation;
+            next.state = TeleportWindowState::kActiveRemoteProxy;
+            next.zero_ms_native = false;
+            ++next.generation;
+            *it = next;
             out = *it;
             err.clear();
             return true;

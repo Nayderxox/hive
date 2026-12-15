@@ -1,5 +1,6 @@
 #include "virtual_display.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -69,7 +70,9 @@ public:
         : queue_(dispatch_queue_create("dev.hive.proxy.vdisplay", DISPATCH_QUEUE_SERIAL)) {}
 
     ~MacVirtualDisplayBackend() override {
-        active_displays_.clear();
+        @autoreleasepool {
+            active_displays_.clear();
+        }
     }
 
     VirtualDisplayCapabilities probe_capabilities() const override {
@@ -126,19 +129,28 @@ public:
                 return false;
             }
 
+            const uint32_t max_wide =
+                std::max(mode.pixel_width, mode.hidpi ? mode.logical_width * 2U : mode.pixel_width);
+            const uint32_t max_high =
+                std::max(mode.pixel_height, mode.hidpi ? mode.logical_height * 2U : mode.pixel_height);
+
             const uint32_t serial = live_seq_++;
             [desc setVendorID:kHiveVendorId];
             [desc setProductID:kHiveProductId];
             [desc setSerialNum:serial];
             [desc setName:@"Hive Virtual Display"];
-            [desc setMaxPixelsWide:mode.pixel_width];
-            [desc setMaxPixelsHigh:mode.pixel_height];
+            [desc setMaxPixelsWide:max_wide];
+            [desc setMaxPixelsHigh:max_high];
             [desc setSizeInMillimeters:CGSizeMake(mode.physical_width_mm, mode.physical_height_mm)];
             [desc setDispatchQueue:queue_];
 
-            id mode_alloc = [cls.mode alloc];
-            if (mode_alloc == nil || ![mode_alloc respondsToSelector:@selector(initWithWidth:height:refreshRate:)]) {
+            if (![cls.mode instancesRespondToSelector:@selector(initWithWidth:height:refreshRate:)]) {
                 out_err = "CGVirtualDisplayMode missing initWithWidth:height:refreshRate:";
+                return false;
+            }
+            id mode_alloc = [cls.mode alloc];
+            if (mode_alloc == nil) {
+                out_err = "Failed to allocate CGVirtualDisplayMode";
                 return false;
             }
             id<HiveCGVirtualDisplayMode> vmode = [static_cast<id<HiveCGVirtualDisplayMode>>(mode_alloc)
@@ -161,9 +173,13 @@ public:
             [settings setHiDPI:(mode.hidpi ? YES : NO)];
             [settings setModes:@[ vmode ]];
 
-            id disp_alloc = [cls.display alloc];
-            if (disp_alloc == nil || ![disp_alloc respondsToSelector:@selector(initWithDescriptor:)]) {
+            if (![cls.display instancesRespondToSelector:@selector(initWithDescriptor:)]) {
                 out_err = "CGVirtualDisplay missing initWithDescriptor:";
+                return false;
+            }
+            id disp_alloc = [cls.display alloc];
+            if (disp_alloc == nil) {
+                out_err = "Failed to allocate CGVirtualDisplay";
                 return false;
             }
             id<HiveCGVirtualDisplay> disp =

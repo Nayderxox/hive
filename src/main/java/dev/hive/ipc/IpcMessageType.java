@@ -40,6 +40,11 @@ public final class IpcMessageType {
     public static final int TELEPORT_COMMAND = 0x0065;
     public static final int TELEPORT_STATE_REQ = 0x0066;
     public static final int TELEPORT_STATE_RESP = 0x0067;
+    public static final int PROXY_WINDOW_CREATE = 0x0068;
+    public static final int PROXY_WINDOW_UPDATE = 0x0069;
+    public static final int PROXY_WINDOW_DESTROY = 0x006A;
+    public static final int PROXY_WINDOW_LIST_REQ = 0x006B;
+    public static final int PROXY_WINDOW_LIST_RESP = 0x006C;
     public static final int ERROR = 0x00FF;
 
     public static final int FLAG_ACK_REQUIRED = 0x0001;

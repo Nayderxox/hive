@@ -46,6 +46,11 @@ inline constexpr uint16_t kMsgProxyAck = 0x0064U;
 inline constexpr uint16_t kMsgTeleportCommand = 0x0065U;
 inline constexpr uint16_t kMsgTeleportStateReq = 0x0066U;
 inline constexpr uint16_t kMsgTeleportStateResp = 0x0067U;
+inline constexpr uint16_t kMsgProxyWindowCreate = 0x0068U;
+inline constexpr uint16_t kMsgProxyWindowUpdate = 0x0069U;
+inline constexpr uint16_t kMsgProxyWindowDestroy = 0x006AU;
+inline constexpr uint16_t kMsgProxyWindowListReq = 0x006BU;
+inline constexpr uint16_t kMsgProxyWindowListResp = 0x006CU;
 inline constexpr uint16_t kMsgError = 0x00FFU;
 
 inline constexpr uint16_t kFlagAckRequired = 0x0001U;

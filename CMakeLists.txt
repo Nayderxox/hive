@@ -112,13 +112,23 @@ endif()
 set(HIVE_PROXY_SOURCES
     native/proxy/virtual_display.cpp
     native/proxy/teleport_state.cpp
+    native/proxy/proxy_window.cpp
 )
 if(APPLE)
-    list(APPEND HIVE_PROXY_SOURCES native/platform/mac/mac_virtual_display.mm)
+    list(APPEND HIVE_PROXY_SOURCES
+        native/platform/mac/mac_virtual_display.mm
+        native/platform/mac/mac_proxy_window.mm
+    )
 elseif(WIN32)
-    list(APPEND HIVE_PROXY_SOURCES native/platform/win/win_virtual_display.cpp)
+    list(APPEND HIVE_PROXY_SOURCES
+        native/platform/win/win_virtual_display.cpp
+        native/platform/win/win_proxy_window.cpp
+    )
 else()
-    list(APPEND HIVE_PROXY_SOURCES native/platform/linux/linux_virtual_display.cpp)
+    list(APPEND HIVE_PROXY_SOURCES
+        native/platform/linux/linux_virtual_display.cpp
+        native/platform/linux/linux_proxy_window.cpp
+    )
 endif()
 
 add_library(hive_proxy STATIC
@@ -128,7 +138,13 @@ target_include_directories(hive_proxy PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/native/
 target_link_libraries(hive_proxy PUBLIC hive_core)
 hive_apply_warnings(hive_proxy)
 if(APPLE)
-    target_link_libraries(hive_proxy PUBLIC "-framework CoreGraphics" "-framework Foundation")
+    target_link_libraries(hive_proxy PUBLIC
+        "-framework AppKit"
+        "-framework QuartzCore"
+        "-framework Metal"
+        "-framework CoreGraphics"
+        "-framework Foundation"
+    )
 elseif(WIN32)
     target_link_libraries(hive_proxy PUBLIC user32)
 endif()
