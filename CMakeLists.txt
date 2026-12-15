@@ -25,10 +25,22 @@ if(WIN32)
     target_link_libraries(hive_core PUBLIC ws2_32)
 endif()
 
+add_library(hive_input STATIC
+    native/input/input_event.cpp
+    native/input/input_sink.cpp
+)
+target_include_directories(hive_input PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/native/input)
+hive_apply_warnings(hive_input)
+if(APPLE)
+    target_link_libraries(hive_input PUBLIC "-framework CoreGraphics" "-framework CoreFoundation")
+elseif(WIN32)
+    target_link_libraries(hive_input PUBLIC user32)
+endif()
+
 add_executable(hive-engine
     native/core/main.cpp
 )
-target_link_libraries(hive-engine PRIVATE hive_core)
+target_link_libraries(hive-engine PRIVATE hive_core hive_input)
 hive_apply_warnings(hive-engine)
 
 enable_testing()
@@ -38,3 +50,10 @@ add_executable(hive_core_tests
 target_link_libraries(hive_core_tests PRIVATE hive_core)
 hive_apply_warnings(hive_core_tests)
 add_test(NAME hive_core_tests COMMAND hive_core_tests)
+
+add_executable(hive_input_tests
+    native/tests/test_input.cpp
+)
+target_link_libraries(hive_input_tests PRIVATE hive_input)
+hive_apply_warnings(hive_input_tests)
+add_test(NAME hive_input_tests COMMAND hive_input_tests)

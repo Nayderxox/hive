@@ -1,4 +1,6 @@
 #include "hmac_sha256.hpp"
+#include "input_event.hpp"
+#include "input_sink.hpp"
 #include "ipc_frame.hpp"
 #include "unix_ipc_client.hpp"
 
@@ -34,6 +36,29 @@ std::string extract_json_string(std::string_view json, std::string_view key) {
         return {};
     }
     return std::string(json.substr(pos + 1, end - pos - 1));
+}
+
+bool extract_json_bool(std::string_view json, std::string_view key, bool fallback) {
+    std::string pattern = "\"" + std::string(key) + "\"";
+    size_t pos = json.find(pattern);
+    if (pos == std::string_view::npos) {
+        return fallback;
+    }
+    pos = json.find(':', pos + pattern.size());
+    if (pos == std::string_view::npos) {
+        return fallback;
+    }
+    ++pos;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) {
+        ++pos;
+    }
+    if (json.substr(pos, 4) == "true") {
+        return true;
+    }
+    if (json.substr(pos, 5) == "false") {
+        return false;
+    }
+    return fallback;
 }
 
 }  // namespace
@@ -128,6 +153,7 @@ int main(int argc, char** argv) {
     }
 
     const uint32_t pid = hive::ipc::current_pid();
+    hive::input::InputSink input_sink;
     while (true) {
         hive::ipc::IpcFrame req;
         if (!client.recv_frame(req, -1)) {
@@ -200,6 +226,83 @@ int main(int argc, char** argv) {
             ack.flags = 0;
             ack.payload.assign(session_id.begin(), session_id.end());
             if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgInputTargetSet) {
+            std::string_view json(reinterpret_cast<const char*>(req.payload.data()), req.payload.size());
+            std::string target_node_id = extract_json_string(json, "target_node_id");
+            std::string display_id = extract_json_string(json, "display_id");
+            std::string mode_str = extract_json_string(json, "mode");
+            bool dry_run = extract_json_bool(json, "dry_run", true);
+
+            hive::input::InputMode mode = hive::input::InputMode::kIdle;
+            if (!hive::input::parse_input_mode(mode_str, mode)) {
+                hive::ipc::IpcFrame err;
+                err.type = hive::ipc::kMsgError;
+                err.flags = hive::ipc::kFlagError;
+                const std::string msg = "Invalid input mode";
+                err.payload.assign(msg.begin(), msg.end());
+                if (!client.send_frame(err, 2000)) {
+                    break;
+                }
+                continue;
+            }
+
+            input_sink.set_target(target_node_id, display_id, mode, dry_run);
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgInputTargetAck;
+            ack.flags = 0;
+            const std::string ack_body = "{\"mode\":\"" + std::string(hive::input::input_mode_name(mode)) + "\"}";
+            ack.payload.assign(ack_body.begin(), ack_body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgInputEvent) {
+            hive::input::InputEvent ev;
+            if (!hive::input::deserialize_input_event(req.payload.data(), req.payload.size(), ev)) {
+                hive::ipc::IpcFrame err;
+                err.type = hive::ipc::kMsgError;
+                err.flags = hive::ipc::kFlagError;
+                const std::string msg = "Malformed input event frame";
+                err.payload.assign(msg.begin(), msg.end());
+                if (!client.send_frame(err, 2000)) {
+                    break;
+                }
+                continue;
+            }
+            const bool ok = input_sink.inject(ev);
+            if ((req.flags & hive::ipc::kFlagAckRequired) != 0U) {
+                hive::ipc::IpcFrame ack;
+                ack.type = hive::ipc::kMsgInputTargetAck;
+                ack.flags = 0;
+                const std::string body = ok ? "{\"injected\":true}" : "{\"injected\":false}";
+                ack.payload.assign(body.begin(), body.end());
+                if (!client.send_frame(ack, 2000)) {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgInputStatsReq) {
+            const hive::input::InputStats st = input_sink.stats();
+            const std::string body = "{\"mode\":\"" + std::string(hive::input::input_mode_name(st.mode))
+                + "\",\"dry_run\":" + std::string(st.dry_run ? "true" : "false")
+                + ",\"active_target\":\"" + st.active_target
+                + "\",\"display_id\":\"" + st.display_id
+                + "\",\"events_injected\":" + std::to_string(st.events_injected)
+                + ",\"events_dropped\":" + std::to_string(st.events_dropped) + "}";
+            hive::ipc::IpcFrame resp;
+            resp.type = hive::ipc::kMsgInputStatsResp;
+            resp.flags = 0;
+            resp.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(resp, 2000)) {
                 break;
             }
             continue;

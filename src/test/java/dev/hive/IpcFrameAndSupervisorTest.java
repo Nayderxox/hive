@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.hive.ipc.EngineState;
+import dev.hive.ipc.InputEvent;
 import dev.hive.ipc.IpcFrame;
 import dev.hive.ipc.IpcMessageType;
 import dev.hive.ipc.NativeEngineLocator;
@@ -25,6 +26,7 @@ import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Assumptions;
@@ -170,6 +172,53 @@ final class IpcFrameAndSupervisorTest {
             supervisor.stop();
             assertEquals(EngineState.STOPPED, supervisor.getState());
             assertFalse(Files.exists(sockPath), "Socket file must be deleted on stop");
+        }
+    }
+
+    @Test
+    void inputEventEncodeDecodeAndInvalidRejection() {
+        InputEvent ev = new InputEvent(
+            123456789L,
+            InputEvent.Type.MOUSE_SCROLL,
+            1920,
+            1080,
+            -10,
+            25,
+            3,
+            0x04
+        );
+        byte[] encoded = ev.encode();
+        assertEquals(InputEvent.WIRE_LEN, encoded.length);
+        InputEvent decoded = InputEvent.decode(encoded);
+        assertEquals(ev, decoded);
+
+        assertThrows(IllegalArgumentException.class, () -> InputEvent.decode(new byte[10]));
+        byte[] badType = encoded.clone();
+        badType[8] = 99;
+        assertThrows(IllegalArgumentException.class, () -> InputEvent.decode(badType));
+    }
+
+    @Test
+    void liveNativeEngineInputSinkTargetAndStats(@TempDir Path tempDir) throws Exception {
+        Optional<Path> enginePath = NativeEngineLocator.findDefault();
+        Assumptions.assumeTrue(enginePath.isPresent(), "hive-engine binary not built");
+
+        try (NativeEngineSupervisor supervisor = new NativeEngineSupervisor(
+            enginePath.get(),
+            tempDir,
+            new long[] {50L}
+        )) {
+            supervisor.start();
+            supervisor.setInputTarget("0000000000000002", "display-1", "sink", true);
+            boolean injected = supervisor.sendInputEvent(
+                new InputEvent(999L, InputEvent.Type.MOUSE_MOVE_ABS, 640, 480, 0, 0, 0, 0),
+                true
+            );
+            assertTrue(injected);
+            Map<String, Object> stats = supervisor.getInputStats(1000L);
+            assertEquals("sink", stats.get("mode"));
+            assertEquals(1L, ((Number) stats.get("events_injected")).longValue());
+            assertEquals(0L, ((Number) stats.get("events_dropped")).longValue());
         }
     }
 

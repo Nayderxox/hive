@@ -3,7 +3,9 @@ package dev.hive.dashboard;
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import dev.hive.config.ScreenEdge;
 import dev.hive.host.HiveHost;
+import dev.hive.mesh.MonitorRect;
 import dev.hive.security.Security;
 import dev.hive.util.Json;
 import java.io.ByteArrayOutputStream;
@@ -14,8 +16,10 @@ import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -232,6 +236,13 @@ public final class DashboardServer implements AutoCloseable {
             sendJson(exchange, host.getStatus(reveal), 200);
             return;
         }
+        if ("/api/topology".equals(route)) {
+            if (!checkRequest(exchange, true, true, false)) {
+                return;
+            }
+            sendJson(exchange, host.getTopologySnapshot(), 200);
+            return;
+        }
         sendJson(exchange, Map.of("error", "Not found"), 404);
     }
 
@@ -282,6 +293,16 @@ public final class DashboardServer implements AutoCloseable {
                     triggerShutdown = true;
                 }
                 case "/api/config" -> responsePayload = host.updateConfig(body);
+                case "/api/topology/monitors" -> responsePayload = host.updateTopologyMonitors(
+                    requireString(body, "node_id"),
+                    parseMonitorsList(body.get("monitors"))
+                );
+                case "/api/topology/edge-test" -> responsePayload = host.testTopologyEdgeCrossing(
+                    requireString(body, "src_node_id"),
+                    requireString(body, "src_display_id"),
+                    ScreenEdge.fromWire(requireString(body, "edge")),
+                    Json.asDouble(body.get("norm_pos"), 0.5)
+                );
                 default -> {
                     sendJson(exchange, Map.of("error", "Not found"), 404);
                     return;
@@ -538,6 +559,21 @@ public final class DashboardServer implements AutoCloseable {
             );
         }
         return map;
+    }
+
+    private static List<MonitorRect> parseMonitorsList(Object rawList) {
+        if (!(rawList instanceof List<?> items)) {
+            throw new IllegalArgumentException("monitors must be a JSON array");
+        }
+        List<MonitorRect> monitors = new ArrayList<>(items.size());
+        for (Object item : items) {
+            Map<String, Object> itemMap = Json.asMap(item);
+            if (itemMap == null) {
+                throw new IllegalArgumentException("Each monitor entry must be a JSON object");
+            }
+            monitors.add(MonitorRect.fromMap(itemMap));
+        }
+        return monitors;
     }
 
     private static byte[] loadResource(String path, boolean required) throws IOException {

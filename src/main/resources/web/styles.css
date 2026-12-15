@@ -115,3 +115,27 @@ label.chk {
   color: var(--muted);
   cursor: pointer;
 }
+.topo-canvas {
+  position: relative;
+  min-height: 170px;
+  background: #10141d;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  padding: 12px;
+}
+.topo-monitor {
+  position: absolute;
+  border: 1px solid #4c6ef5;
+  background: rgba(76, 110, 245, 0.16);
+  border-radius: 6px;
+  padding: 4px 6px;
+  font-size: 0.72rem;
+  color: var(--text);
+  box-sizing: border-box;
+  overflow: hidden;
+}
+.topo-monitor.active {
+  border-color: var(--ok);
+  background: rgba(46, 204, 113, 0.18);
+}

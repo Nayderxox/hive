@@ -339,6 +339,7 @@ async function refresh(force = false) {
     if (!daemonStopped) {
       render(status);
     }
+    await refreshTopology();
   } catch (e) {
     if (!daemonStopped) {
       toast(e.message, true);
@@ -405,6 +406,72 @@ document.getElementById("clipAuto").addEventListener("change", (e) => saveCfg({ 
 document.getElementById("btnSendFile").addEventListener("click", sendFile);
 document.getElementById("btnBench").addEventListener("click", runBench);
 document.getElementById("btnSetIp").addEventListener("click", () => saveProtectedField("peer_ip", "peerIp", "peer_ip_configured"));
+document.getElementById("btnTopoRefresh").addEventListener("click", () => refreshTopology());
+
+async function refreshTopology() {
+  const canvas = document.getElementById("topoCanvas");
+  const summary = document.getElementById("topoSummary");
+  const modePill = document.getElementById("topoModePill");
+  if (!canvas || !summary || !modePill) {
+    return;
+  }
+  try {
+    const topo = await api("/api/topology");
+    const router = topo.input_router || {};
+    const graph = topo.scene_graph || {};
+    const nodes = graph.nodes || {};
+    modePill.textContent = router.local_mode || "idle";
+
+    const rects = [];
+    for (const nodeId of Object.keys(nodes)) {
+      const list = Array.isArray(nodes[nodeId]) ? nodes[nodeId] : [];
+      for (const r of list) {
+        rects.push(r);
+      }
+    }
+
+    canvas.replaceChildren();
+    if (!rects.length) {
+      summary.textContent = "No displays registered in GlobalSceneGraph.";
+      return;
+    }
+
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const r of rects) {
+      minX = Math.min(minX, r.origin_x_mm);
+      minY = Math.min(minY, r.origin_y_mm);
+      maxX = Math.max(maxX, r.origin_x_mm + r.physical_width_mm);
+      maxY = Math.max(maxY, r.origin_y_mm + r.physical_height_mm);
+    }
+    const spanW = Math.max(1, maxX - minX);
+    const spanH = Math.max(1, maxY - minY);
+    const boxW = Math.max(240, canvas.clientWidth - 24);
+    const boxH = Math.max(130, canvas.clientHeight - 24);
+    const scale = Math.min(boxW / spanW, boxH / spanH);
+
+    for (const r of rects) {
+      const el = document.createElement("div");
+      const isActive = router.active_node_id === r.node_id && router.active_display_id === r.display_id;
+      el.className = isActive ? "topo-monitor active" : "topo-monitor";
+      el.style.left = (12 + (r.origin_x_mm - minX) * scale) + "px";
+      el.style.top = (12 + (r.origin_y_mm - minY) * scale) + "px";
+      el.style.width = Math.max(40, r.physical_width_mm * scale) + "px";
+      el.style.height = Math.max(30, r.physical_height_mm * scale) + "px";
+      const label = (r.name || r.display_id) + " (" + Math.round(r.physical_width_mm) + "x" + Math.round(r.physical_height_mm) + "mm)";
+      el.textContent = label;
+      canvas.appendChild(el);
+    }
+
+    summary.textContent = "Rev " + (graph.revision || 0)
+      + " | Active: " + (router.active_node_id || "--") + "/" + (router.active_display_id || "--")
+      + " | Transitions: " + (router.transition_count || 0);
+  } catch (e) {
+    summary.textContent = "Topology unavailable: " + e.message;
+  }
+}
 
 syncInputMasking(false);
 refresh().then(scheduleNextPoll);

@@ -18,6 +18,12 @@ inline constexpr uint16_t kMsgPong = 0x0011U;
 inline constexpr uint16_t kMsgSessionKeysPush = 0x0020U;
 inline constexpr uint16_t kMsgSessionKeysAck = 0x0021U;
 inline constexpr uint16_t kMsgShutdown = 0x0030U;
+inline constexpr uint16_t kMsgInputEvent = 0x0040U;
+inline constexpr uint16_t kMsgInputEdgeHit = 0x0041U;
+inline constexpr uint16_t kMsgInputTargetSet = 0x0042U;
+inline constexpr uint16_t kMsgInputTargetAck = 0x0043U;
+inline constexpr uint16_t kMsgInputStatsReq = 0x0044U;
+inline constexpr uint16_t kMsgInputStatsResp = 0x0045U;
 inline constexpr uint16_t kMsgError = 0x00FFU;
 
 inline constexpr uint16_t kFlagAckRequired = 0x0001U;

@@ -9,6 +9,9 @@ import dev.hive.config.WorkspaceMode;
 import dev.hive.drivers.Drivers;
 import dev.hive.drivers.UsbIpDevice;
 import dev.hive.launcher.Launcher;
+import dev.hive.mesh.BidirectionalInputRouter;
+import dev.hive.mesh.GlobalSceneGraph;
+import dev.hive.mesh.MonitorRect;
 import dev.hive.protocol.BenchServer;
 import dev.hive.protocol.DiscoveryBeacon;
 import dev.hive.protocol.HiveCrypto;
@@ -31,6 +34,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -111,6 +115,8 @@ public final class HiveHost implements AutoCloseable {
     private final WorkspaceController workspaceController;
     private final ClipboardSyncController clipboardController;
     private final HostStatusService statusService;
+    private final GlobalSceneGraph sceneGraph = new GlobalSceneGraph();
+    private final BidirectionalInputRouter inputRouter;
 
     private DiscoveryBeacon beacon;
     private RpcServer rpcServer;
@@ -213,6 +219,28 @@ public final class HiveHost implements AutoCloseable {
         this.keyRing = HiveCrypto.KeyRing.forToken(initial.getPairToken());
         this.configPath = configPath != null ? configPath : HiveConfig.defaultConfigPath();
         this.configDir = SecureFiles.resolveParentDir(this.configPath);
+        String localId = Security.bytesToHex(HiveCrypto.localSenderId());
+        this.sceneGraph.updateNodeMonitors(
+            localId,
+            List.of(new MonitorRect(
+                localId,
+                "display-1",
+                initial.getNodeName(),
+                0,
+                0,
+                1920,
+                1080,
+                0.0,
+                0.0,
+                597.0,
+                336.0,
+                1.0,
+                60,
+                true,
+                false
+            ))
+        );
+        this.inputRouter = new BidirectionalInputRouter(localId, this.sceneGraph, true);
         this.allowLoopbackPeers = allowLoopbackPeers;
         this.peer = new PeerState(initial.getPeerIp(), initial.getRpcPort(), initial.getBenchPort(), System::nanoTime);
         this.rpcCallerOverride = rpcCallerOverride;
@@ -923,6 +951,44 @@ public final class HiveHost implements AutoCloseable {
     }
 
     /** Assembles status completely off {@code configLock} so slow probes never block mutations or RPCs. */
+    public Map<String, Object> getTopologySnapshot() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("scene_graph", sceneGraph.toMap());
+        out.put("input_router", inputRouter.getStateSnapshot());
+        return out;
+    }
+
+    public Map<String, Object> updateTopologyMonitors(String nodeId, List<MonitorRect> monitors) {
+        sceneGraph.updateNodeMonitors(nodeId, monitors);
+        return getTopologySnapshot();
+    }
+
+    public Map<String, Object> testTopologyEdgeCrossing(
+        String srcNodeId,
+        String srcDisplayId,
+        ScreenEdge edge,
+        double normPos
+    ) throws IOException {
+        Optional<GlobalSceneGraph.EdgeCrossingResult> hit = inputRouter.handleEdgeHit(
+            srcNodeId,
+            srcDisplayId,
+            edge,
+            normPos
+        );
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("matched", hit.isPresent());
+        if (hit.isPresent()) {
+            GlobalSceneGraph.EdgeCrossingResult target = hit.get();
+            out.put("target_node_id", target.targetNodeId());
+            out.put("target_display_id", target.targetDisplayId());
+            out.put("target_x_px", target.targetXPx());
+            out.put("target_y_px", target.targetYPx());
+            out.put("target_physical_mm", target.targetPhysicalMm());
+        }
+        out.put("topology", getTopologySnapshot());
+        return out;
+    }
+
     public Map<String, Object> getStatus(boolean revealSensitive) {
         HiveConfig cfgSnap = currentConfig();
         PeerState.PeerSnapshot peerSnap = peer.snapshot();

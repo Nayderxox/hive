@@ -1,0 +1,188 @@
+#include "input_sink.hpp"
+
+#include <utility>
+
+#if defined(_WIN32)
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <CoreGraphics/CoreGraphics.h>
+#endif
+
+namespace hive::input {
+
+std::string_view input_mode_name(InputMode mode) {
+    switch (mode) {
+        case InputMode::kCapture:
+            return "capture";
+        case InputMode::kSink:
+            return "sink";
+        case InputMode::kIdle:
+        default:
+            return "idle";
+    }
+}
+
+bool parse_input_mode(std::string_view value, InputMode& out) {
+    if (value == "idle") {
+        out = InputMode::kIdle;
+        return true;
+    }
+    if (value == "capture") {
+        out = InputMode::kCapture;
+        return true;
+    }
+    if (value == "sink") {
+        out = InputMode::kSink;
+        return true;
+    }
+    return false;
+}
+
+void InputSink::set_target(
+    std::string target_node_id,
+    std::string display_id,
+    InputMode mode,
+    bool dry_run
+) {
+    stats_.active_target = std::move(target_node_id);
+    stats_.display_id = std::move(display_id);
+    stats_.mode = mode;
+    stats_.dry_run = dry_run;
+}
+
+bool InputSink::inject(const InputEvent& ev) {
+    if (stats_.mode != InputMode::kSink) {
+        ++stats_.events_dropped;
+        return false;
+    }
+    if (stats_.dry_run) {
+        stats_.last_event = ev;
+        ++stats_.events_injected;
+        return true;
+    }
+    if (!platform_inject(ev)) {
+        ++stats_.events_dropped;
+        return false;
+    }
+    stats_.last_event = ev;
+    ++stats_.events_injected;
+    return true;
+}
+
+InputStats InputSink::stats() const {
+    return stats_;
+}
+
+bool InputSink::platform_inject(const InputEvent& ev) const {
+#if defined(_WIN32)
+    INPUT inp{};
+    switch (ev.type) {
+        case InputEventType::kMouseMoveAbs: {
+            const int screen_w = GetSystemMetrics(SM_CXSCREEN);
+            const int screen_h = GetSystemMetrics(SM_CYSCREEN);
+            if (screen_w <= 1 || screen_h <= 1) {
+                return false;
+            }
+            inp.type = INPUT_MOUSE;
+            inp.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+            inp.mi.dx = static_cast<LONG>((static_cast<long long>(ev.x) * 65535LL) / (screen_w - 1));
+            inp.mi.dy = static_cast<LONG>((static_cast<long long>(ev.y) * 65535LL) / (screen_h - 1));
+            return SendInput(1, &inp, sizeof(INPUT)) == 1;
+        }
+        case InputEventType::kMouseMoveRel:
+            inp.type = INPUT_MOUSE;
+            inp.mi.dwFlags = MOUSEEVENTF_MOVE;
+            inp.mi.dx = static_cast<LONG>(ev.dx);
+            inp.mi.dy = static_cast<LONG>(ev.dy);
+            return SendInput(1, &inp, sizeof(INPUT)) == 1;
+        case InputEventType::kMouseButtonDown:
+        case InputEventType::kMouseButtonUp: {
+            const bool down = ev.type == InputEventType::kMouseButtonDown;
+            inp.type = INPUT_MOUSE;
+            if (ev.code == 1U) {
+                inp.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+            } else if (ev.code == 2U) {
+                inp.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
+            } else if (ev.code == 3U) {
+                inp.mi.dwFlags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
+            } else {
+                return false;
+            }
+            return SendInput(1, &inp, sizeof(INPUT)) == 1;
+        }
+        case InputEventType::kMouseScroll:
+            inp.type = INPUT_MOUSE;
+            inp.mi.dwFlags = MOUSEEVENTF_WHEEL;
+            inp.mi.mouseData = static_cast<DWORD>(ev.dy);
+            return SendInput(1, &inp, sizeof(INPUT)) == 1;
+        case InputEventType::kKeyDown:
+        case InputEventType::kKeyUp:
+            inp.type = INPUT_KEYBOARD;
+            inp.ki.wVk = static_cast<WORD>(ev.code & 0xFFFFU);
+            inp.ki.dwFlags = ev.type == InputEventType::kKeyUp ? KEYEVENTF_KEYUP : 0;
+            return SendInput(1, &inp, sizeof(INPUT)) == 1;
+        default:
+            return false;
+    }
+#elif defined(__APPLE__)
+    const CGPoint pt = CGPointMake(static_cast<CGFloat>(ev.x), static_cast<CGFloat>(ev.y));
+    CGEventRef cg_ev = nullptr;
+    switch (ev.type) {
+        case InputEventType::kMouseMoveAbs:
+            cg_ev = CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+            break;
+        case InputEventType::kMouseMoveRel:
+            cg_ev = CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+            if (cg_ev != nullptr) {
+                CGEventSetIntegerValueField(cg_ev, kCGMouseEventDeltaX, ev.dx);
+                CGEventSetIntegerValueField(cg_ev, kCGMouseEventDeltaY, ev.dy);
+            }
+            break;
+        case InputEventType::kMouseButtonDown:
+        case InputEventType::kMouseButtonUp: {
+            const bool down = ev.type == InputEventType::kMouseButtonDown;
+            CGEventType cg_type = down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp;
+            CGMouseButton btn = kCGMouseButtonLeft;
+            if (ev.code == 2U) {
+                cg_type = down ? kCGEventRightMouseDown : kCGEventRightMouseUp;
+                btn = kCGMouseButtonRight;
+            } else if (ev.code == 3U) {
+                cg_type = down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
+                btn = kCGMouseButtonCenter;
+            }
+            cg_ev = CGEventCreateMouseEvent(nullptr, cg_type, pt, btn);
+            break;
+        }
+        case InputEventType::kMouseScroll:
+            cg_ev = CGEventCreateScrollWheelEvent(
+                nullptr,
+                kCGScrollEventUnitPixel,
+                2,
+                static_cast<int32_t>(ev.dy),
+                static_cast<int32_t>(ev.dx)
+            );
+            break;
+        case InputEventType::kKeyDown:
+        case InputEventType::kKeyUp:
+            cg_ev = CGEventCreateKeyboardEvent(
+                nullptr,
+                static_cast<CGKeyCode>(ev.code & 0xFFFFU),
+                ev.type == InputEventType::kKeyDown
+            );
+            break;
+        default:
+            return false;
+    }
+    if (cg_ev == nullptr) {
+        return false;
+    }
+    CGEventPost(kCGHIDEventTap, cg_ev);
+    CFRelease(cg_ev);
+    return true;
+#else
+    (void)ev;
+    return false;
+#endif
+}
+
+}  // namespace hive::input

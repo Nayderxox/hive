@@ -12,6 +12,12 @@ public final class IpcMessageType {
     public static final int SESSION_KEYS_PUSH = 0x0020;
     public static final int SESSION_KEYS_ACK = 0x0021;
     public static final int SHUTDOWN = 0x0030;
+    public static final int INPUT_EVENT = 0x0040;
+    public static final int INPUT_EDGE_HIT = 0x0041;
+    public static final int INPUT_TARGET_SET = 0x0042;
+    public static final int INPUT_TARGET_ACK = 0x0043;
+    public static final int INPUT_STATS_REQ = 0x0044;
+    public static final int INPUT_STATS_RESP = 0x0045;
     public static final int ERROR = 0x00FF;
 
     public static final int FLAG_ACK_REQUIRED = 0x0001;

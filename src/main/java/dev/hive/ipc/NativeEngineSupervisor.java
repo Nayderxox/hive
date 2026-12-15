@@ -206,6 +206,69 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         }
     }
 
+    public void setInputTarget(String targetNodeId, String displayId, String mode, boolean dryRun)
+        throws IOException {
+        String validPeerId = Security.validateNodeId(targetNodeId);
+        Objects.requireNonNull(displayId, "displayId");
+        Objects.requireNonNull(mode, "mode");
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("target_node_id", validPeerId);
+        body.put("display_id", displayId);
+        body.put("mode", mode);
+        body.put("dry_run", dryRun);
+        byte[] jsonBytes = Json.stringify(body).getBytes(StandardCharsets.UTF_8);
+
+        synchronized (ioLock) {
+            SocketChannel ch = requireReadyChannel();
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HANDSHAKE_TIMEOUT_MS);
+            new IpcFrame(IpcMessageType.INPUT_TARGET_SET, IpcMessageType.FLAG_ACK_REQUIRED, jsonBytes)
+                .writeTo(ch, deadline);
+            IpcFrame ack = IpcFrame.readFrom(ch, deadline);
+            if (ack.type() != IpcMessageType.INPUT_TARGET_ACK) {
+                throw new IOException("Unexpected INPUT_TARGET_ACK type=" + ack.type());
+            }
+        }
+    }
+
+    public boolean sendInputEvent(InputEvent event, boolean requireAck) throws IOException {
+        Objects.requireNonNull(event, "event");
+        byte[] payload = event.encode();
+        int flags = requireAck ? IpcMessageType.FLAG_ACK_REQUIRED : 0;
+
+        synchronized (ioLock) {
+            SocketChannel ch = requireReadyChannel();
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HANDSHAKE_TIMEOUT_MS);
+            new IpcFrame(IpcMessageType.INPUT_EVENT, flags, payload).writeTo(ch, deadline);
+            if (!requireAck) {
+                return true;
+            }
+            IpcFrame ack = IpcFrame.readFrom(ch, deadline);
+            if (ack.type() != IpcMessageType.INPUT_TARGET_ACK) {
+                throw new IOException("Unexpected INPUT_EVENT ack type=" + ack.type());
+            }
+            Map<String, Object> parsed = Json.parseObject(new String(ack.payload(), StandardCharsets.UTF_8));
+            return Json.asBoolean(parsed.get("injected"), false);
+        }
+    }
+
+    public Map<String, Object> getInputStats(long timeoutMs) throws IOException {
+        if (timeoutMs <= 0L) {
+            throw new IllegalArgumentException("timeoutMs must be positive");
+        }
+        synchronized (ioLock) {
+            SocketChannel ch = requireReadyChannel();
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+            new IpcFrame(IpcMessageType.INPUT_STATS_REQ, IpcMessageType.FLAG_ACK_REQUIRED, new byte[0])
+                .writeTo(ch, deadline);
+            IpcFrame resp = IpcFrame.readFrom(ch, deadline);
+            if (resp.type() != IpcMessageType.INPUT_STATS_RESP) {
+                throw new IOException("Unexpected INPUT_STATS_RESP type=" + resp.type());
+            }
+            Map<String, Object> parsed = Json.parseObject(new String(resp.payload(), StandardCharsets.UTF_8));
+            return new LinkedHashMap<>(parsed);
+        }
+    }
+
     public static void authenticateServerChannel(SocketChannel channel, byte[] ipcSecret, long deadlineNanos)
         throws IOException {
         byte[] challenge = Security.randomBytes(32);
