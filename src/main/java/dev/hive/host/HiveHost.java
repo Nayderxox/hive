@@ -26,6 +26,7 @@ import dev.hive.security.FileInbox;
 import dev.hive.security.SecureFiles;
 import dev.hive.security.Security;
 import dev.hive.transfer.FileTransferService;
+import dev.hive.transfer.LazyFileBroker;
 import dev.hive.util.Json;
 import dev.hive.util.ProcessUtil;
 import java.io.IOException;
@@ -127,6 +128,8 @@ public final class HiveHost implements AutoCloseable {
     private final CrossOsAppIndex appIndex = appIndexRef.get();
     private final NotificationMirrorService notificationService = new NotificationMirrorService();
     private final UnifiedLauncherService launcherService;
+    private final AtomicReference<LazyFileBroker> lazyFileBrokerRef = new AtomicReference<>();
+    private final LazyFileBroker lazyFileBroker;
 
     private DiscoveryBeacon beacon;
     private RpcServer rpcServer;
@@ -252,6 +255,8 @@ public final class HiveHost implements AutoCloseable {
         );
         this.inputRouter = new BidirectionalInputRouter(localId, this.sceneGraph, true);
         this.launcherService = new UnifiedLauncherService(localId, this.appIndex, this.sceneGraph, null);
+        this.lazyFileBroker = new LazyFileBroker(localId, this.configDir.resolve("vfs-cache"), null, false);
+        this.lazyFileBrokerRef.set(this.lazyFileBroker);
         this.allowLoopbackPeers = allowLoopbackPeers;
         this.peer = new PeerState(initial.getPeerIp(), initial.getRpcPort(), initial.getBenchPort(), System::nanoTime);
         this.rpcCallerOverride = rpcCallerOverride;
@@ -1024,6 +1029,22 @@ public final class HiveHost implements AutoCloseable {
 
     public NotificationMirrorService getNotificationService() {
         return notificationService;
+    }
+
+    public LazyFileBroker getLazyFileBroker() {
+        return lazyFileBrokerRef.get();
+    }
+
+    public Map<String, Object> getVfsStubsSnapshot() {
+        return lazyFileBroker.snapshot();
+    }
+
+    public Map<String, Object> removeVfsStub(String stubId) throws IOException {
+        boolean removed = lazyFileBroker.removeStub(stubId);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("stub_id", stubId);
+        out.put("removed", removed);
+        return out;
     }
 
     public Map<String, Object> searchLauncherApps(String query, String cursorNodeId, int limit) {

@@ -929,6 +929,77 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         );
     }
 
+    public Map<String, Object> createVirtualFileStub(VirtualFileStubSpec spec) throws IOException {
+        Objects.requireNonNull(spec, "spec");
+        return sendProxyJsonExpectType(
+            IpcMessageType.VFS_STUB_CREATE,
+            IpcMessageType.VFS_ACK,
+            spec.toMap(),
+            HANDSHAKE_TIMEOUT_MS
+        );
+    }
+
+    public Map<String, Object> recordVirtualFileHydrated(String stubId, long offset, long length) throws IOException {
+        if (stubId == null || stubId.isBlank()) {
+            throw new IllegalArgumentException("stubId cannot be blank");
+        }
+        if (offset < 0L || length < 0L) {
+            throw new IllegalArgumentException("offset and length must be non-negative");
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("stub_id", stubId.trim());
+        body.put("offset", offset);
+        body.put("length", length);
+        return sendProxyJsonExpectType(
+            IpcMessageType.VFS_STUB_HYDRATE,
+            IpcMessageType.VFS_ACK,
+            body,
+            HANDSHAKE_TIMEOUT_MS
+        );
+    }
+
+    public Map<String, Object> queryMissingVirtualFileRanges(String stubId, long offset, long length) throws IOException {
+        if (stubId == null || stubId.isBlank()) {
+            throw new IllegalArgumentException("stubId cannot be blank");
+        }
+        if (offset < 0L || length < 0L) {
+            throw new IllegalArgumentException("offset and length must be non-negative");
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("stub_id", stubId.trim());
+        body.put("offset", offset);
+        body.put("length", length);
+        return sendProxyJsonExpectType(
+            IpcMessageType.VFS_STUB_MISSING_REQ,
+            IpcMessageType.VFS_ACK,
+            body,
+            HANDSHAKE_TIMEOUT_MS
+        );
+    }
+
+    public Map<String, Object> removeVirtualFileStub(String stubId, boolean dryRun) throws IOException {
+        if (stubId == null || stubId.isBlank()) {
+            throw new IllegalArgumentException("stubId cannot be blank");
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("stub_id", stubId.trim());
+        body.put("dry_run", dryRun);
+        return sendProxyJsonExpectType(
+            IpcMessageType.VFS_STUB_REMOVE,
+            IpcMessageType.VFS_ACK,
+            body,
+            HANDSHAKE_TIMEOUT_MS
+        );
+    }
+
+    public Map<String, Object> listVirtualFileStubs(long timeoutMs) throws IOException {
+        return sendProxyEmptyExpectType(
+            IpcMessageType.VFS_LIST_REQ,
+            IpcMessageType.VFS_LIST_RESP,
+            timeoutMs
+        );
+    }
+
     private Map<String, Object> sendLayoutJsonExpectAck(
         int msgType,
         Map<String, Object> body,

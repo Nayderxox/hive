@@ -322,12 +322,13 @@ public final class CrossOsAppIndex {
                     String fileName = fileNamePath.toString();
                     String fileLower = fileName.toLowerCase(Locale.ROOT);
 
+                    String nodePrefix = validNodeId.substring(0, 8) + ":";
                     AppEntry entry = null;
                     if (isMac) {
                         if (fileLower.endsWith(".app") && Files.isDirectory(p)) {
                             String display = fileName.substring(0, fileName.length() - 4);
                             entry = buildDiscoveredEntry(
-                                "mac:" + slug(display),
+                                nodePrefix + "mac:" + slug(display),
                                 validNodeId,
                                 effectiveOs,
                                 display,
@@ -340,7 +341,7 @@ public final class CrossOsAppIndex {
                         if ((fileLower.endsWith(".lnk") || fileLower.endsWith(".exe")) && Files.isRegularFile(p)) {
                             String display = fileName.substring(0, fileName.length() - 4);
                             entry = buildDiscoveredEntry(
-                                "win:" + slug(display),
+                                nodePrefix + "win:" + slug(display),
                                 validNodeId,
                                 effectiveOs,
                                 display,
@@ -401,7 +402,7 @@ public final class CrossOsAppIndex {
                         }
                     }
                     case "Name" -> name = val;
-                    case "Exec" -> exec = DESKTOP_FIELD_CODE_RE.matcher(val).replaceAll("").trim();
+                    case "Exec" -> exec = extractExecutableToken(val);
                     case "Categories" -> {
                         for (String c : val.split(";")) {
                             if (!c.isBlank()) {
@@ -425,8 +426,9 @@ public final class CrossOsAppIndex {
                 return null;
             }
             keywords.add(name.toLowerCase(Locale.ROOT));
+            String nodePrefix = nodeId.substring(0, 8) + ":";
             return buildDiscoveredEntry(
-                "linux:" + slug(name),
+                nodePrefix + "linux:" + slug(name),
                 nodeId,
                 osName,
                 name,
@@ -453,6 +455,26 @@ public final class CrossOsAppIndex {
         } catch (IllegalArgumentException ignored) {
             return null;
         }
+    }
+
+    private static String extractExecutableToken(String rawExec) {
+        String cleaned = DESKTOP_FIELD_CODE_RE.matcher(rawExec).replaceAll("").trim();
+        if (cleaned.isEmpty()) {
+            return "";
+        }
+        char first = cleaned.charAt(0);
+        if (first == '"' || first == '\'') {
+            int close = cleaned.indexOf(first, 1);
+            if (close > 1) {
+                return cleaned.substring(1, close).trim();
+            }
+            return cleaned.substring(1).trim();
+        }
+        int ws = 0;
+        while (ws < cleaned.length() && !Character.isWhitespace(cleaned.charAt(ws))) {
+            ws++;
+        }
+        return cleaned.substring(0, ws);
     }
 
     private static String slug(String raw) {

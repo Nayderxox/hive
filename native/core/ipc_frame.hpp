@@ -63,6 +63,13 @@ inline constexpr uint16_t kMsgLayoutStateResp = 0x0075U;
 inline constexpr uint16_t kMsgLayoutBezierEvalReq = 0x0076U;
 inline constexpr uint16_t kMsgLayoutBezierEvalResp = 0x0077U;
 inline constexpr uint16_t kMsgLayoutAck = 0x0078U;
+inline constexpr uint16_t kMsgVfsStubCreate = 0x0080U;
+inline constexpr uint16_t kMsgVfsStubHydrate = 0x0081U;
+inline constexpr uint16_t kMsgVfsStubMissingReq = 0x0082U;
+inline constexpr uint16_t kMsgVfsStubRemove = 0x0083U;
+inline constexpr uint16_t kMsgVfsListReq = 0x0084U;
+inline constexpr uint16_t kMsgVfsListResp = 0x0085U;
+inline constexpr uint16_t kMsgVfsAck = 0x0086U;
 inline constexpr uint16_t kMsgError = 0x00FFU;
 
 inline constexpr uint16_t kFlagAckRequired = 0x0001U;

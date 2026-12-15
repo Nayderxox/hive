@@ -269,6 +269,13 @@ public final class DashboardServer implements AutoCloseable {
             sendJson(exchange, host.getNotificationsSnapshot(includeDismissed), 200);
             return;
         }
+        if ("/api/vfs/stubs".equals(route)) {
+            if (!checkRequest(exchange, true, true, false)) {
+                return;
+            }
+            sendJson(exchange, host.getVfsStubsSnapshot(), 200);
+            return;
+        }
         sendJson(exchange, Map.of("error", "Not found"), 404);
     }
 
@@ -349,6 +356,9 @@ public final class DashboardServer implements AutoCloseable {
                 );
                 case "/api/notifications/dismiss" -> responsePayload = host.dismissMirroredNotification(
                     requireString(body, "notification_id")
+                );
+                case "/api/vfs/remove" -> responsePayload = host.removeVfsStub(
+                    requireString(body, "stub_id")
                 );
                 default -> {
                     sendJson(exchange, Map.of("error", "Not found"), 404);

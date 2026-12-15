@@ -208,6 +208,41 @@ final class HiveNodeIntegrationTest {
             Map<String, Object> dismissed = nodeA.dismissNotificationOnPeer("127.0.0.1", portsB[0], "rpc-notif-1");
             assertEquals(Boolean.TRUE, dismissed.get("dismissed"));
             assertEquals(0, nodeB.getNotificationService().listActive(false).size());
+
+            // Task 6C: End-to-end lazy virtual file drag-and-drop across 2 loopback peers
+            java.nio.file.Path dragDir = java.nio.file.Files.createTempDirectory("hive-vfs-it-");
+            java.nio.file.Path dragFile = dragDir.resolve("shared_model.bin");
+            byte[] dragBytes = new byte[96 * 1024];
+            for (int i = 0; i < dragBytes.length; i++) {
+                dragBytes[i] = (byte) ((i * 13 + 3) & 0xFF);
+            }
+            java.nio.file.Files.write(dragFile, dragBytes);
+
+            dev.hive.ipc.VirtualFileStubSpec stubSpec = nodeA.exportFileForDrag(dragFile, 32_768);
+            Map<String, Object> offered = nodeA.offerVirtualFileToPeer("127.0.0.1", portsB[0], stubSpec);
+            assertEquals("stub_ready", offered.get("state"));
+
+            byte[] midRead = nodeB.fetchVirtualFileRangeFromPeer(
+                "127.0.0.1",
+                portsA[0],
+                stubSpec.stubId(),
+                35_000L,
+                8_000
+            );
+            org.junit.jupiter.api.Assertions.assertArrayEquals(
+                java.util.Arrays.copyOfRange(dragBytes, 35_000, 43_000),
+                midRead
+            );
+
+            // Revoke export on A and verify subsequent remote range read fails
+            assertTrue(nodeA.getLazyFileBroker().revokeExport(stubSpec.stubId()));
+            assertThrows(java.io.IOException.class, () -> nodeB.fetchVirtualFileRangeFromPeer(
+                "127.0.0.1",
+                portsA[0],
+                stubSpec.stubId(),
+                0L,
+                1024
+            ));
         }
     }
 }

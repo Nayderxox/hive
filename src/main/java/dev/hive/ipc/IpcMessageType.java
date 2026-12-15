@@ -57,6 +57,13 @@ public final class IpcMessageType {
     public static final int LAYOUT_BEZIER_EVAL_REQ = 0x0076;
     public static final int LAYOUT_BEZIER_EVAL_RESP = 0x0077;
     public static final int LAYOUT_ACK = 0x0078;
+    public static final int VFS_STUB_CREATE = 0x0080;
+    public static final int VFS_STUB_HYDRATE = 0x0081;
+    public static final int VFS_STUB_MISSING_REQ = 0x0082;
+    public static final int VFS_STUB_REMOVE = 0x0083;
+    public static final int VFS_LIST_REQ = 0x0084;
+    public static final int VFS_LIST_RESP = 0x0085;
+    public static final int VFS_ACK = 0x0086;
     public static final int ERROR = 0x00FF;
 
     public static final int FLAG_ACK_REQUIRED = 0x0001;

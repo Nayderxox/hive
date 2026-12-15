@@ -270,4 +270,35 @@ class UnifiedLauncherAndNotificationTest {
         }
         assertEquals(NotificationMirrorService.MAX_HISTORY, service.listActive(true).size());
     }
+
+    @Test
+    void task6bMicroHardeningNodePrefixedAppIdsAndWindowsLnk(@TempDir Path tmp) throws Exception {
+        Path appsA = tmp.resolve("apps-a");
+        Path appsB = tmp.resolve("apps-b");
+        Files.createDirectories(appsA.resolve("Notes.app"));
+        Files.createDirectories(appsB.resolve("Notes.app"));
+
+        List<AppEntry> discoveredA = CrossOsAppIndex.discoverLocalApps(MAC_NODE, "Darwin", List.of(appsA));
+        List<AppEntry> discoveredB = CrossOsAppIndex.discoverLocalApps(WIN_NODE, "Darwin", List.of(appsB));
+        assertEquals(1, discoveredA.size());
+        assertEquals(1, discoveredB.size());
+        assertTrue(discoveredA.get(0).appId().startsWith(MAC_NODE.substring(0, 8) + ":mac:"));
+        assertTrue(discoveredB.get(0).appId().startsWith(WIN_NODE.substring(0, 8) + ":mac:"));
+        assertFalse(discoveredA.get(0).appId().equals(discoveredB.get(0).appId()));
+
+        AppEntry winLnk = new AppEntry(
+            "win:code-lnk",
+            WIN_NODE,
+            "Windows",
+            "VS Code",
+            "C:\\Users\\Public\\Desktop\\VS Code.lnk",
+            "app",
+            List.of(),
+            true
+        );
+        assertEquals(
+            List.of("explorer.exe", "C:\\Users\\Public\\Desktop\\VS Code.lnk"),
+            UnifiedLauncherService.buildDirectLaunchCommand(winLnk)
+        );
+    }
 }

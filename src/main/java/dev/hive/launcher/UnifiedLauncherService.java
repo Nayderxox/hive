@@ -220,13 +220,16 @@ public final class UnifiedLauncherService {
         };
     }
 
-    static List<String> buildDirectLaunchCommand(AppEntry app) {
+    public static List<String> buildDirectLaunchCommand(AppEntry app) {
         String osLower = app.osName().toLowerCase(Locale.ROOT);
         String target = app.launchTarget();
         if (osLower.contains("mac") || osLower.contains("darwin")) {
             return List.of("open", "-a", target);
         }
         if (osLower.contains("win")) {
+            if (target.toLowerCase(Locale.ROOT).endsWith(".lnk")) {
+                return List.of("explorer.exe", target);
+            }
             return List.of(target);
         }
         if (target.endsWith(".desktop")) {

@@ -186,10 +186,32 @@ elseif(WIN32)
     target_link_libraries(hive_layout PUBLIC user32)
 endif()
 
+set(HIVE_TRANSFER_SOURCES
+    native/transfer/virtual_file_stub.cpp
+    native/transfer/virtual_fs_backend.cpp
+)
+if(APPLE)
+    list(APPEND HIVE_TRANSFER_SOURCES native/platform/mac/mac_vfs.mm)
+elseif(WIN32)
+    list(APPEND HIVE_TRANSFER_SOURCES native/platform/win/win_vfs.cpp)
+else()
+    list(APPEND HIVE_TRANSFER_SOURCES native/platform/linux/linux_vfs.cpp)
+endif()
+
+add_library(hive_transfer STATIC
+    ${HIVE_TRANSFER_SOURCES}
+)
+target_include_directories(hive_transfer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/native/transfer)
+target_link_libraries(hive_transfer PUBLIC hive_core)
+hive_apply_warnings(hive_transfer)
+if(APPLE)
+    target_link_libraries(hive_transfer PUBLIC "-framework Foundation")
+endif()
+
 add_executable(hive-engine
     native/core/main.cpp
 )
-target_link_libraries(hive-engine PRIVATE hive_input hive_stream hive_proxy hive_layout)
+target_link_libraries(hive-engine PRIVATE hive_input hive_stream hive_proxy hive_layout hive_transfer)
 hive_apply_warnings(hive-engine)
 
 enable_testing()
@@ -227,3 +249,10 @@ add_executable(hive_layout_tests
 target_link_libraries(hive_layout_tests PRIVATE hive_layout)
 hive_apply_warnings(hive_layout_tests)
 add_test(NAME hive_layout_tests COMMAND hive_layout_tests)
+
+add_executable(hive_transfer_tests
+    native/tests/test_transfer.cpp
+)
+target_link_libraries(hive_transfer_tests PRIVATE hive_transfer)
+hive_apply_warnings(hive_transfer_tests)
+add_test(NAME hive_transfer_tests COMMAND hive_transfer_tests)

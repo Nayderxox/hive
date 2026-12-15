@@ -578,6 +578,56 @@ class DashboardServerTest {
             );
             assertEquals(200, dismissNotif.statusCode());
             assertTrue(dismissNotif.body().contains("\"dismissed\":true"));
+
+            // Task 6C: /api/vfs/stubs and /api/vfs/remove with CSRF/auth checks
+            host.getLazyFileBroker().dropRemoteStub(new dev.hive.ipc.VirtualFileStubSpec(
+                "dash-stub-1",
+                "1111222233334444",
+                "report.pdf",
+                8192L,
+                4096,
+                "",
+                "application/pdf",
+                true
+            ));
+
+            HttpResponse<String> vfsList = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/vfs/stubs"))
+                    .header("Cookie", authCookie)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .GET()
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, vfsList.statusCode());
+            assertTrue(vfsList.body().contains("dash-stub-1"));
+
+            HttpResponse<String> vfsNoCsrf = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/vfs/remove"))
+                    .header("Cookie", authCookie)
+                    .header("Origin", "http://127.0.0.1:" + port)
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"stub_id\":\"dash-stub-1\"}"))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(403, vfsNoCsrf.statusCode());
+
+            HttpResponse<String> vfsRemove = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/vfs/remove"))
+                    .header("Cookie", authCookie)
+                    .header("Origin", "http://127.0.0.1:" + port)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"stub_id\":\"dash-stub-1\"}"))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, vfsRemove.statusCode());
+            assertTrue(vfsRemove.body().contains("\"removed\":true"));
         }
     }
 

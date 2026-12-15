@@ -20,6 +20,7 @@
 #include "unix_ipc_client.hpp"
 #include "video_pipeline.hpp"
 #include "virtual_display.hpp"
+#include "virtual_file_stub.hpp"
 
 #include <array>
 #include <cctype>
@@ -622,6 +623,7 @@ int main(int argc, char** argv) {
     hive::proxy::PopupTreeManager popup_tree;
     hive::layout::LayoutEngine layout_engine;
     hive::layout::PlatformTiler platform_tiler;
+    hive::transfer::VirtualFileRegistry vfs_registry;
     SessionKeyStore key_store;
     uint64_t qoi_tiles_decoded = 0;
     uint64_t qoi_tile_errors = 0;
@@ -2275,11 +2277,175 @@ int main(int argc, char** argv) {
             continue;
         }
 
+        auto format_vfs_stub_json = [&](const hive::transfer::VirtualFileStubInfo& info) -> std::string {
+            return "{\"stub_id\":\"" + escape_json_string(info.stub_id)
+                + "\",\"owner_node_id\":\"" + escape_json_string(info.owner_node_id)
+                + "\",\"display_name\":\"" + escape_json_string(info.display_name)
+                + "\",\"file_size_bytes\":" + std::to_string(info.file_size_bytes)
+                + ",\"chunk_size_bytes\":" + std::to_string(info.chunk_size_bytes)
+                + ",\"sha256_hex\":\"" + escape_json_string(info.sha256_hex)
+                + "\",\"mime_type\":\"" + escape_json_string(info.mime_type)
+                + "\",\"state\":\"" + std::string(hive::transfer::stub_state_name(info.state))
+                + "\",\"bytes_hydrated\":" + std::to_string(info.bytes_hydrated)
+                + ",\"hydrated_range_count\":" + std::to_string(info.hydrated_range_count)
+                + ",\"virtual_path\":\"" + escape_json_string(info.virtual_path)
+                + "\",\"backend\":\"" + escape_json_string(info.backend)
+                + "\",\"dry_run\":" + std::string(info.dry_run ? "true" : "false") + "}";
+        };
+
+        if (req.type == hive::ipc::kMsgVfsStubCreate) {
+            std::string_view json(reinterpret_cast<const char*>(req.payload.data()), req.payload.size());
+            hive::transfer::VirtualFileStubSpec spec{};
+            spec.stub_id = extract_json_string(json, "stub_id");
+            spec.owner_node_id = extract_json_string(json, "owner_node_id");
+            spec.display_name = extract_json_string(json, "display_name");
+            spec.file_size_bytes = extract_json_uint64(json, "file_size_bytes", 0ULL);
+            const uint64_t chunk_raw = extract_json_uint64(
+                json,
+                "chunk_size_bytes",
+                static_cast<uint64_t>(hive::transfer::kDefaultChunkBytes)
+            );
+            if (chunk_raw < static_cast<uint64_t>(hive::transfer::kMinChunkBytes)
+                || chunk_raw > static_cast<uint64_t>(hive::transfer::kMaxChunkBytes)) {
+                if (!send_error(client, "chunk_size_bytes out of bounds (4 KiB..4 MiB)")) {
+                    break;
+                }
+                continue;
+            }
+            spec.chunk_size_bytes = static_cast<uint32_t>(chunk_raw);
+            spec.sha256_hex = extract_json_string(json, "sha256_hex");
+            spec.mime_type = extract_json_string(json, "mime_type");
+            spec.dry_run = extract_json_bool(json, "dry_run", true);
+
+            hive::transfer::VirtualFileStubInfo info{};
+            std::string err;
+            if (!vfs_registry.register_stub(spec, info, err)) {
+                if (!send_error(client, err.empty() ? "Failed to register virtual file stub" : err)) {
+                    break;
+                }
+                continue;
+            }
+            const std::string body = format_vfs_stub_json(info);
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgVfsAck;
+            ack.flags = 0;
+            ack.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgVfsStubHydrate) {
+            std::string_view json(reinterpret_cast<const char*>(req.payload.data()), req.payload.size());
+            const std::string stub_id = extract_json_string(json, "stub_id");
+            const uint64_t offset = extract_json_uint64(json, "offset", 0ULL);
+            const uint64_t length = extract_json_uint64(json, "length", 0ULL);
+            hive::transfer::VirtualFileStubInfo info{};
+            std::string err;
+            if (!vfs_registry.record_range_hydrated(stub_id, offset, length, info, err)) {
+                if (!send_error(client, err.empty() ? "Failed to record hydrated range" : err)) {
+                    break;
+                }
+                continue;
+            }
+            const std::string body = format_vfs_stub_json(info);
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgVfsAck;
+            ack.flags = 0;
+            ack.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgVfsStubMissingReq) {
+            std::string_view json(reinterpret_cast<const char*>(req.payload.data()), req.payload.size());
+            const std::string stub_id = extract_json_string(json, "stub_id");
+            const uint64_t offset = extract_json_uint64(json, "offset", 0ULL);
+            const uint64_t length = extract_json_uint64(json, "length", 0ULL);
+            std::vector<hive::transfer::ByteRange> missing;
+            std::string err;
+            if (!vfs_registry.compute_missing_ranges(stub_id, offset, length, missing, err)) {
+                if (!send_error(client, err.empty() ? "Failed to compute missing ranges" : err)) {
+                    break;
+                }
+                continue;
+            }
+            std::string missing_json = "[";
+            for (size_t i = 0; i < missing.size(); ++i) {
+                if (i > 0U) {
+                    missing_json += ",";
+                }
+                missing_json += "{\"offset\":" + std::to_string(missing[i].offset)
+                    + ",\"length\":" + std::to_string(missing[i].length) + "}";
+            }
+            missing_json += "]";
+            const std::string body = "{\"stub_id\":\"" + escape_json_string(stub_id)
+                + "\",\"missing\":" + missing_json + "}";
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgVfsAck;
+            ack.flags = 0;
+            ack.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgVfsStubRemove) {
+            std::string_view json(reinterpret_cast<const char*>(req.payload.data()), req.payload.size());
+            const std::string stub_id = extract_json_string(json, "stub_id");
+            const bool dry_run = extract_json_bool(json, "dry_run", true);
+            const bool removed = vfs_registry.remove_stub(stub_id, dry_run);
+            const std::string body = "{\"stub_id\":\"" + escape_json_string(stub_id)
+                + "\",\"removed\":" + std::string(removed ? "true" : "false") + "}";
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgVfsAck;
+            ack.flags = 0;
+            ack.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgVfsListReq) {
+            const hive::transfer::VirtualFsCapabilities caps = vfs_registry.probe_capabilities();
+            const auto stubs = vfs_registry.list();
+            std::string stubs_json = "[";
+            for (size_t i = 0; i < stubs.size(); ++i) {
+                if (i > 0U) {
+                    stubs_json += ",";
+                }
+                stubs_json += format_vfs_stub_json(stubs[i]);
+            }
+            stubs_json += "]";
+            const std::string caps_json = "{\"platform\":\"" + escape_json_string(caps.platform)
+                + "\",\"backend\":\"" + escape_json_string(caps.backend)
+                + "\",\"provider_available\":" + std::string(caps.provider_available ? "true" : "false")
+                + ",\"sip_safe\":" + std::string(caps.sip_safe ? "true" : "false")
+                + ",\"kernel_intact\":" + std::string(caps.kernel_intact ? "true" : "false")
+                + ",\"supports_on_demand_hydration\":" + std::string(caps.supports_on_demand_hydration ? "true" : "false")
+                + ",\"notes\":\"" + escape_json_string(caps.notes) + "\"}";
+            const std::string body = "{\"capabilities\":" + caps_json + ",\"stubs\":" + stubs_json + "}";
+            hive::ipc::IpcFrame resp;
+            resp.type = hive::ipc::kMsgVfsListResp;
+            resp.flags = 0;
+            resp.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(resp, 2000)) {
+                break;
+            }
+            continue;
+        }
+
         if (!send_error(client, "Unsupported IPC message type")) {
             break;
         }
     }
 
+    vfs_registry.clear();
     popup_tree.clear();
     proxy_windows.destroy_all();
     vdisplay_manager.destroy_all();

@@ -2,6 +2,7 @@ package dev.hive.mesh;
 
 import dev.hive.config.HiveConfig;
 import dev.hive.config.NodeRole;
+import dev.hive.ipc.VirtualFileStubSpec;
 import dev.hive.launcher.AppEntry;
 import dev.hive.launcher.CrossOsAppIndex;
 import dev.hive.launcher.MirroredNotification;
@@ -15,10 +16,12 @@ import dev.hive.protocol.ProtocolAuthException;
 import dev.hive.protocol.RpcServer;
 import dev.hive.protocol.SessionKeyExchange;
 import dev.hive.security.Security;
+import dev.hive.transfer.LazyFileBroker;
 import dev.hive.transport.LinkCandidate;
 import dev.hive.transport.LinkProber;
 import dev.hive.util.Json;
 import java.io.IOException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
@@ -51,6 +54,8 @@ public final class HiveNode implements AutoCloseable {
     private final CrossOsAppIndex appIndex = appIndexRef.get();
     private final NotificationMirrorService notificationService;
     private final UnifiedLauncherService launcherService;
+    private final AtomicReference<LazyFileBroker> lazyFileBrokerRef = new AtomicReference<>();
+    private final LazyFileBroker lazyFileBroker;
     private final ConcurrentHashMap<String, SessionKeyExchange.SessionKeys> peerSessions = new ConcurrentHashMap<>();
     private final Set<String> connectingPeers = ConcurrentHashMap.newKeySet();
 
@@ -96,6 +101,13 @@ public final class HiveNode implements AutoCloseable {
             UnifiedLauncherService.defaultLocalExecutor(),
             this::launchAppOnPeer
         );
+        this.lazyFileBroker = new LazyFileBroker(
+            this.config.getNodeId(),
+            Path.of(System.getProperty("java.io.tmpdir"), "hive-vfs-cache", this.config.getNodeId()),
+            null,
+            false
+        );
+        this.lazyFileBrokerRef.set(this.lazyFileBroker);
         this.activeRpcPort = this.config.getRpcPort();
         this.activeBenchPort = this.config.getBenchPort();
     }
@@ -284,6 +296,9 @@ public final class HiveNode implements AutoCloseable {
             case "mesh_app_launch" -> handleMeshAppLaunch(safeParams);
             case "mesh_notify_push" -> handleMeshNotifyPush(safeParams);
             case "mesh_notify_dismiss" -> handleMeshNotifyDismiss(safeParams);
+            case "mesh_vfs_offer" -> handleMeshVfsOffer(safeParams);
+            case "mesh_vfs_read_chunk" -> handleMeshVfsReadChunk(safeParams);
+            case "mesh_vfs_revoke" -> handleMeshVfsRevoke(safeParams);
             case "status" -> buildStatusSnapshot();
             default -> throw new IllegalArgumentException("Unknown RPC method: " + method);
         };
@@ -291,6 +306,9 @@ public final class HiveNode implements AutoCloseable {
 
     private Map<String, Object> handleMeshAppIndexSync(Map<String, Object> params) {
         String nodeId = Security.validateNodeId(Json.asString(params.get("node_id"), ""));
+        if (config.getNodeId().equals(nodeId)) {
+            throw new IllegalArgumentException("Remote peer cannot overwrite local node app catalog");
+        }
         List<AppEntry> entries = CrossOsAppIndex.parseEntriesList(params.get("apps"));
         long rev = appIndex.replaceNodeApps(nodeId, entries);
         Map<String, Object> out = new LinkedHashMap<>();
@@ -301,6 +319,10 @@ public final class HiveNode implements AutoCloseable {
 
     private Map<String, Object> handleMeshAppLaunch(Map<String, Object> params) {
         String appId = Json.asString(params.get("app_id"), "");
+        Optional<AppEntry> existing = appIndex.findById(appId);
+        if (existing.isPresent() && !config.getNodeId().equals(existing.get().nodeId())) {
+            throw new IllegalArgumentException("Remote mesh_app_launch must target an app owned by this node");
+        }
         String cursorNodeId = Json.asString(params.get("cursor_node_id"), config.getNodeId());
         String cursorDisplayId = Json.asString(params.get("cursor_display_id"), "display-1");
         boolean dryRun = Json.asBoolean(params.get("dry_run"), false);
@@ -331,6 +353,110 @@ public final class HiveNode implements AutoCloseable {
         out.put("notification_id", notificationId.trim());
         out.put("dismissed", dismissed);
         return out;
+    }
+
+    private Map<String, Object> handleMeshVfsOffer(Map<String, Object> params) {
+        VirtualFileStubSpec spec = VirtualFileStubSpec.fromMap(params);
+        if (config.getNodeId().equals(spec.ownerNodeId())) {
+            throw new IllegalArgumentException("Remote peer cannot spoof local nodeId as VFS owner");
+        }
+        try {
+            return lazyFileBroker.dropRemoteStub(spec);
+        } catch (IOException e) {
+            throw new IllegalStateException("VFS offer failed: " + e.getMessage(), e);
+        }
+    }
+
+    private Map<String, Object> handleMeshVfsReadChunk(Map<String, Object> params) {
+        String stubId = Json.asString(params.get("stub_id"), "");
+        long offset = Json.asLong(params.get("offset"), -1L);
+        int length = Json.asInt(params.get("length"), -1);
+        if (offset < 0L || length < 1 || length > LazyFileBroker.MAX_RPC_CHUNK_BYTES) {
+            throw new IllegalArgumentException("Invalid chunk offset or length");
+        }
+        try {
+            LazyFileBroker.ChunkPayload payload = lazyFileBroker.readExportedChunk(stubId, offset, length);
+            byte[] data = payload.data();
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("stub_id", payload.stubId());
+            out.put("offset", payload.offset());
+            out.put("length", data.length);
+            out.put("data_b64", Base64.getEncoder().encodeToString(data));
+            out.put("sha256_hex", payload.sha256Hex());
+            out.put("eof", payload.eof());
+            return out;
+        } catch (IOException e) {
+            throw new IllegalStateException("VFS chunk read failed: " + e.getMessage(), e);
+        }
+    }
+
+    private Map<String, Object> handleMeshVfsRevoke(Map<String, Object> params) {
+        String stubId = Json.asString(params.get("stub_id"), "");
+        if (stubId.isBlank()) {
+            throw new IllegalArgumentException("stub_id cannot be blank");
+        }
+        try {
+            boolean removedStub = lazyFileBroker.removeStub(stubId);
+            boolean revokedExport = lazyFileBroker.revokeExport(stubId);
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("stub_id", stubId.trim());
+            out.put("removed", removedStub || revokedExport);
+            return out;
+        } catch (IOException e) {
+            throw new IllegalStateException("VFS revoke failed: " + e.getMessage(), e);
+        }
+    }
+
+    public VirtualFileStubSpec exportFileForDrag(Path file, int chunkSizeBytes) throws IOException {
+        return lazyFileBroker.exportLocalFile(file, chunkSizeBytes);
+    }
+
+    public Map<String, Object> offerVirtualFileToPeer(
+        String ip,
+        int rpcPort,
+        VirtualFileStubSpec spec
+    ) throws IOException {
+        Objects.requireNonNull(spec, "spec");
+        String validIp = Security.validateIpAddress(ip, false, true, allowLoopbackPeers);
+        int validPort = Security.validateTcpPort(rpcPort);
+        return unwrapRpcResult(
+            Protocol.rpcCall(validIp, validPort, keyRing, "mesh_vfs_offer", spec.toMap(), 2.0, localSenderId())
+        );
+    }
+
+    public byte[] fetchVirtualFileRangeFromPeer(
+        String ip,
+        int rpcPort,
+        String stubId,
+        long offset,
+        int length
+    ) throws IOException {
+        String validIp = Security.validateIpAddress(ip, false, true, allowLoopbackPeers);
+        int validPort = Security.validateTcpPort(rpcPort);
+        return lazyFileBroker.readRangeOnDemand(stubId, offset, length, (ownerId, sid, off, len) -> {
+            Map<String, Object> req = new LinkedHashMap<>();
+            req.put("stub_id", sid);
+            req.put("offset", off);
+            req.put("length", len);
+            Map<String, Object> resp = unwrapRpcResult(Protocol.rpcCall(
+                validIp,
+                validPort,
+                keyRing,
+                "mesh_vfs_read_chunk",
+                req,
+                5.0,
+                localSenderId()
+            ));
+            String b64 = Json.asString(resp.get("data_b64"), "");
+            if (b64.isEmpty()) {
+                return new byte[0];
+            }
+            return Base64.getDecoder().decode(b64);
+        });
+    }
+
+    public LazyFileBroker getLazyFileBroker() {
+        return lazyFileBrokerRef.get();
     }
 
     private Map<String, Object> launchAppOnPeer(
