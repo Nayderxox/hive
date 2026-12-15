@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import dev.hive.config.ScreenEdge;
 import dev.hive.ipc.NativeEngineLocator;
 import dev.hive.ipc.NativeEngineSupervisor;
+import dev.hive.ipc.PopupWindowSpec;
 import dev.hive.mesh.GlobalSceneGraph;
 import dev.hive.mesh.MonitorRect;
 import dev.hive.mesh.WindowTeleportCoordinator;
@@ -352,6 +353,206 @@ final class WindowTeleportTest {
             List<Map<String, Object>> snapPwsFinal =
                 (List<Map<String, Object>>) coordinator.snapshot().get("proxy_windows");
             assertTrue(snapPwsFinal.isEmpty());
+        }
+    }
+
+    @Test
+    void task5bHardeningAndTransientPopupTreeAndDrmGuardE2e(@TempDir Path tempDir) throws Exception {
+        Optional<Path> enginePath = NativeEngineLocator.findDefault();
+        Assumptions.assumeTrue(enginePath.isPresent(), "hive-engine binary not built");
+
+        GlobalSceneGraph graph = new GlobalSceneGraph();
+        graph.updateNodeMonitors(
+            MAC_NODE,
+            List.of(new MonitorRect(
+                MAC_NODE,
+                "mac-retina",
+                "Mac Retina",
+                0,
+                0,
+                2560,
+                1600,
+                0.0,
+                0.0,
+                304.0,
+                190.0,
+                2.0,
+                60,
+                true,
+                false
+            ))
+        );
+        graph.updateNodeMonitors(
+            WIN_NODE,
+            List.of(new MonitorRect(
+                WIN_NODE,
+                "win-1440p",
+                "Windows 1440p",
+                2560,
+                0,
+                2560,
+                1440,
+                304.0,
+                0.0,
+                597.0,
+                336.0,
+                1.0,
+                144,
+                true,
+                false
+            ))
+        );
+
+        try (NativeEngineSupervisor sup = new NativeEngineSupervisor(enginePath.get(), tempDir, new long[]{50L})) {
+            sup.start();
+            WindowTeleportCoordinator coordinator = new WindowTeleportCoordinator(graph, sup, true);
+
+            // 1. Task 5B hardening: beginEdgeDrag on an already-remote window preserves vdisplay_key
+            Optional<Map<String, Object>> tp = coordinator.teleportWindowByEdgeDrag(
+                "win-hard-1",
+                WIN_NODE,
+                WIN_NODE,
+                "win-1440p",
+                ScreenEdge.LEFT,
+                0.5,
+                "IntelliJ IDEA",
+                4100L,
+                1280,
+                800
+            );
+            assertTrue(tp.isPresent());
+            String vdKey = (String) tp.get().get("vdisplay_key");
+            assertFalse(vdKey.isEmpty());
+
+            coordinator.beginEdgeDrag("win-hard-1", WIN_NODE, 4100L, 100, 100, 1280, 800, 2000);
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> snapWindows =
+                (List<Map<String, Object>>) coordinator.snapshot().get("windows");
+            assertEquals(1, snapWindows.size());
+            assertEquals("dragging_edge", snapWindows.get(0).get("state"));
+            assertEquals(vdKey, snapWindows.get(0).get("vdisplay_key"));
+            assertEquals(Boolean.FALSE, snapWindows.get(0).get("zero_ms_native"));
+
+            coordinator.returnWindowHome("win-hard-1", WIN_NODE);
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> vdsAfterReturn =
+                (List<Map<String, Object>>) sup.listVirtualDisplays(1000L).get("displays");
+            assertTrue(vdsAfterReturn.isEmpty());
+
+            // 2. Transient popup tree E2E: teleport -> attach context_menu & tooltip -> move parent -> un-proxy home
+            Optional<Map<String, Object>> tp2 = coordinator.teleportWindowByEdgeDrag(
+                "win-pop-1",
+                WIN_NODE,
+                WIN_NODE,
+                "win-1440p",
+                ScreenEdge.LEFT,
+                0.5,
+                "Code",
+                4101L,
+                1280,
+                800
+            );
+            assertTrue(tp2.isPresent());
+
+            coordinator.syncTransientPopup(new PopupWindowSpec(
+                "pop-ctx-1",
+                "win-pop-1",
+                WIN_NODE,
+                "context_menu",
+                30,
+                40,
+                220,
+                180,
+                2,
+                true,
+                true,
+                true
+            ));
+            coordinator.syncTransientPopup(new PopupWindowSpec(
+                "pop-tip-1",
+                "win-pop-1",
+                WIN_NODE,
+                "tooltip",
+                -10,
+                15,
+                180,
+                48,
+                1,
+                false,
+                true,
+                true
+            ));
+
+            coordinator.updateProxyWindowGeometry("win-pop-1", 600, 320, 1280, 800, true, true, false, 0L);
+
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> enginePopups =
+                (List<Map<String, Object>>) sup.listPopupWindows("win-pop-1", 1000L).get("popups");
+            assertEquals(2, enginePopups.size());
+            assertEquals(630, ((Number) enginePopups.get(0).get("screen_x")).intValue());
+            assertEquals(360, ((Number) enginePopups.get(0).get("screen_y")).intValue());
+            assertEquals(590, ((Number) enginePopups.get(1).get("screen_x")).intValue());
+            assertEquals(335, ((Number) enginePopups.get(1).get("screen_y")).intValue());
+
+            coordinator.returnWindowHome("win-pop-1", WIN_NODE);
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> enginePopupsAfter =
+                (List<Map<String, Object>>) sup.listPopupWindows("", 1000L).get("popups");
+            assertTrue(enginePopupsAfter.isEmpty());
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> snapPopupsAfter =
+                (List<Map<String, Object>>) coordinator.snapshot().get("popups");
+            assertTrue(snapPopupsAfter.isEmpty());
+
+            // 3. HDCP/DRM guard E2E: protected Netflix window blocked; normal IDE window allowed
+            Optional<Map<String, Object>> drmBlocked = coordinator.teleportWindowByEdgeDragWithDrmGuard(
+                "win-drm-1",
+                WIN_NODE,
+                WIN_NODE,
+                "win-1440p",
+                ScreenEdge.LEFT,
+                0.5,
+                "Safari",
+                "Netflix - Watch Movies",
+                4200L,
+                1280,
+                800,
+                true,
+                false,
+                0
+            );
+            assertTrue(drmBlocked.isPresent());
+            assertEquals(Boolean.TRUE, drmBlocked.get().get("blocked_by_drm"));
+            assertEquals("local_native", drmBlocked.get().get("state"));
+            assertFalse(((String) drmBlocked.get().get("toast_message")).isEmpty());
+
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> vdsAfterBlock =
+                (List<Map<String, Object>>) sup.listVirtualDisplays(1000L).get("displays");
+            assertTrue(vdsAfterBlock.isEmpty());
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> pwsAfterBlock =
+                (List<Map<String, Object>>) sup.listProxyWindows(1000L).get("windows");
+            assertTrue(pwsAfterBlock.isEmpty());
+
+            Optional<Map<String, Object>> ideAllowed = coordinator.teleportWindowByEdgeDragWithDrmGuard(
+                "win-ide-ok",
+                WIN_NODE,
+                WIN_NODE,
+                "win-1440p",
+                ScreenEdge.LEFT,
+                0.5,
+                "Code",
+                "Hive - Visual Studio Code",
+                4201L,
+                1280,
+                800,
+                false,
+                false,
+                0
+            );
+            assertTrue(ideAllowed.isPresent());
+            assertEquals("active_remote_proxy", ideAllowed.get().get("state"));
         }
     }
 }

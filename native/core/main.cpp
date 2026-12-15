@@ -1,11 +1,13 @@
 #include "audio_pipeline.hpp"
 #include "dirty_tile_snap.hpp"
+#include "drm_guard.hpp"
 #include "hmac_sha256.hpp"
 #include "input_capture.hpp"
 #include "input_event.hpp"
 #include "input_sink.hpp"
 #include "ipc_frame.hpp"
 #include "nal_format.hpp"
+#include "popup_tree.hpp"
 #include "proxy_window.hpp"
 #include "qoi_codec.hpp"
 #include "teleport_state.hpp"
@@ -297,6 +299,34 @@ std::string format_proxy_window_json(const hive::proxy::ProxyWindowInfo& info) {
         + ",\"last_pts_us\":" + std::to_string(info.last_pts_us) + "}";
 }
 
+std::string format_popup_json(const hive::proxy::PopupWindowInfo& info) {
+    return "{\"popup_id\":\"" + escape_json_string(info.popup_id)
+        + "\",\"parent_window_id\":\"" + escape_json_string(info.parent_window_id)
+        + "\",\"owner_node_id\":\"" + escape_json_string(info.owner_node_id)
+        + "\",\"kind\":\"" + escape_json_string(hive::proxy::popup_kind_name(info.kind))
+        + "\",\"offset_x\":" + std::to_string(info.offset_x)
+        + ",\"offset_y\":" + std::to_string(info.offset_y)
+        + ",\"screen_x\":" + std::to_string(info.screen_x)
+        + ",\"screen_y\":" + std::to_string(info.screen_y)
+        + ",\"width\":" + std::to_string(info.width)
+        + ",\"height\":" + std::to_string(info.height)
+        + ",\"z_order\":" + std::to_string(info.z_order)
+        + ",\"focusable\":" + std::string(info.focusable ? "true" : "false")
+        + ",\"visible\":" + std::string(info.visible ? "true" : "false")
+        + ",\"generation\":" + std::to_string(info.generation) + "}";
+}
+
+std::string format_drm_guard_json(const hive::proxy::DrmGuardResult& res) {
+    return "{\"window_id\":\"" + escape_json_string(res.window_id)
+        + "\",\"protected_content\":" + std::string(res.protected_content ? "true" : "false")
+        + ",\"reason\":\"" + escape_json_string(hive::proxy::drm_reason_name(res.reason))
+        + "\",\"action\":\"" + escape_json_string(res.action)
+        + "\",\"toast_message\":\"" + escape_json_string(res.toast_message)
+        + "\",\"platform\":\"" + escape_json_string(res.platform)
+        + "\",\"popup_hook_backend\":\"" + escape_json_string(res.popup_hook_backend)
+        + "\",\"popup_hook_ready\":" + std::string(res.popup_hook_ready ? "true" : "false") + "}";
+}
+
 void wait_ipc_or_udp(
     uintptr_t ipc_handle,
     uintptr_t input_udp_handle,
@@ -493,6 +523,7 @@ int main(int argc, char** argv) {
     hive::proxy::VirtualDisplayManager vdisplay_manager;
     hive::proxy::TeleportStateMachine teleport_sm;
     hive::proxy::ProxyWindowManager proxy_windows;
+    hive::proxy::PopupTreeManager popup_tree;
     SessionKeyStore key_store;
     uint64_t qoi_tiles_decoded = 0;
     uint64_t qoi_tile_errors = 0;
@@ -1572,6 +1603,7 @@ int main(int argc, char** argv) {
                 }
                 continue;
             }
+            popup_tree.reposition_for_parent(info.window_id, info.x, info.y);
 
             const std::string ack_body = format_proxy_window_json(info);
             hive::ipc::IpcFrame ack;
@@ -1594,6 +1626,9 @@ int main(int argc, char** argv) {
                 continue;
             }
             const bool destroyed = proxy_windows.destroy(window_id);
+            if (destroyed) {
+                popup_tree.dismiss_children(window_id);
+            }
             const std::string ack_body = "{\"window_id\":\""
                 + escape_json_string(window_id)
                 + "\",\"destroyed\":" + std::string(destroyed ? "true" : "false") + "}";
@@ -1636,11 +1671,173 @@ int main(int argc, char** argv) {
             continue;
         }
 
+        if (req.type == hive::ipc::kMsgPopupSync) {
+            std::string_view json(reinterpret_cast<const char*>(req.payload.data()), req.payload.size());
+            const std::string op = extract_json_string(json, "op");
+            if (op == "upsert") {
+                const int64_t ox_raw = extract_json_int64(json, "offset_x", 0LL);
+                const int64_t oy_raw = extract_json_int64(json, "offset_y", 0LL);
+                const uint64_t w_raw = extract_json_uint64(json, "width", 160ULL);
+                const uint64_t h_raw = extract_json_uint64(json, "height", 120ULL);
+                const uint64_t z_raw = extract_json_uint64(json, "z_order", 1ULL);
+                if (ox_raw < hive::proxy::kMinWindowCoord || ox_raw > hive::proxy::kMaxWindowCoord
+                    || oy_raw < hive::proxy::kMinWindowCoord || oy_raw > hive::proxy::kMaxWindowCoord
+                    || w_raw > 0xFFFFFFFFULL || h_raw > 0xFFFFFFFFULL || z_raw > 0xFFFFULL) {
+                    if (!send_error(client, "POPUP_SYNC parameter out of range")) {
+                        break;
+                    }
+                    continue;
+                }
+                const std::string kind_str = extract_json_string(json, "kind");
+                hive::proxy::PopupKind kind = hive::proxy::PopupKind::kContextMenu;
+                if (!kind_str.empty() && !hive::proxy::parse_popup_kind(kind_str, kind)) {
+                    if (!send_error(client, "Invalid POPUP_SYNC kind")) {
+                        break;
+                    }
+                    continue;
+                }
+
+                hive::proxy::PopupWindowSpec spec{};
+                spec.popup_id = extract_json_string(json, "popup_id");
+                spec.parent_window_id = extract_json_string(json, "parent_window_id");
+                spec.owner_node_id = extract_json_string(json, "owner_node_id");
+                spec.kind = kind;
+                spec.offset_x = static_cast<int32_t>(ox_raw);
+                spec.offset_y = static_cast<int32_t>(oy_raw);
+                spec.width = static_cast<uint32_t>(w_raw);
+                spec.height = static_cast<uint32_t>(h_raw);
+                spec.z_order = static_cast<uint16_t>(z_raw);
+                spec.focusable = extract_json_bool(json, "focusable", true);
+                spec.visible = extract_json_bool(json, "visible", true);
+                spec.dry_run = extract_json_bool(json, "dry_run", true);
+
+                hive::proxy::ProxyWindowInfo parent_info{};
+                if (!proxy_windows.find(spec.parent_window_id, parent_info)) {
+                    if (!send_error(client, "Parent proxy window not found")) {
+                        break;
+                    }
+                    continue;
+                }
+
+                hive::proxy::PopupWindowInfo popup_info{};
+                std::string err;
+                if (!popup_tree.upsert(spec, parent_info.x, parent_info.y, popup_info, err)) {
+                    if (!send_error(client, err.empty() ? "Failed to upsert popup" : err)) {
+                        break;
+                    }
+                    continue;
+                }
+
+                const std::string ack_body = format_popup_json(popup_info);
+                hive::ipc::IpcFrame ack;
+                ack.type = hive::ipc::kMsgProxyAck;
+                ack.flags = 0;
+                ack.payload.assign(ack_body.begin(), ack_body.end());
+                if (!client.send_frame(ack, 2000)) {
+                    break;
+                }
+                continue;
+            }
+
+            if (op == "dismiss") {
+                const std::string popup_id = extract_json_string(json, "popup_id");
+                if (!hive::proxy::is_valid_proxy_label(popup_id)) {
+                    if (!send_error(client, "Invalid POPUP_SYNC popup_id")) {
+                        break;
+                    }
+                    continue;
+                }
+                const bool dismissed = popup_tree.dismiss(popup_id);
+                const std::string ack_body = "{\"popup_id\":\""
+                    + escape_json_string(popup_id)
+                    + "\",\"dismissed\":" + std::string(dismissed ? "true" : "false") + "}";
+                hive::ipc::IpcFrame ack;
+                ack.type = hive::ipc::kMsgProxyAck;
+                ack.flags = 0;
+                ack.payload.assign(ack_body.begin(), ack_body.end());
+                if (!client.send_frame(ack, 2000)) {
+                    break;
+                }
+                continue;
+            }
+
+            if (op == "list") {
+                const std::string parent_window_id = extract_json_string(json, "parent_window_id");
+                if (!parent_window_id.empty() && !hive::proxy::is_valid_proxy_label(parent_window_id)) {
+                    if (!send_error(client, "Invalid POPUP_SYNC parent_window_id")) {
+                        break;
+                    }
+                    continue;
+                }
+                const std::vector<hive::proxy::PopupWindowInfo> popups = popup_tree.list(parent_window_id);
+                std::string body = "{\"popups\":[";
+                for (size_t i = 0; i < popups.size(); ++i) {
+                    if (i > 0U) {
+                        body += ",";
+                    }
+                    body += format_popup_json(popups[i]);
+                }
+                body += "]}";
+                hive::ipc::IpcFrame ack;
+                ack.type = hive::ipc::kMsgProxyAck;
+                ack.flags = 0;
+                ack.payload.assign(body.begin(), body.end());
+                if (!client.send_frame(ack, 2000)) {
+                    break;
+                }
+                continue;
+            }
+
+            if (!send_error(client, "Unsupported POPUP_SYNC op")) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgDrmGuardCheckReq) {
+            std::string_view json(reinterpret_cast<const char*>(req.payload.data()), req.payload.size());
+            const uint64_t pid_raw = extract_json_uint64(json, "app_pid", 0ULL);
+            const uint64_t black_raw = extract_json_uint64(json, "consecutive_black_frames", 0ULL);
+            if (pid_raw > 0xFFFFFFFFULL || black_raw > 0xFFFFFFFFULL) {
+                if (!send_error(client, "DRM_GUARD_CHECK_REQ parameter out of range")) {
+                    break;
+                }
+                continue;
+            }
+            hive::proxy::DrmCheckInput input{};
+            input.window_id = extract_json_string(json, "window_id");
+            if (!hive::proxy::is_valid_proxy_label(input.window_id)) {
+                if (!send_error(client, "Invalid DRM_GUARD_CHECK_REQ window_id")) {
+                    break;
+                }
+                continue;
+            }
+            input.app_pid = static_cast<uint32_t>(pid_raw);
+            input.process_name = extract_json_string(json, "process_name");
+            input.title = extract_json_string(json, "title");
+            input.display_affinity_protected = extract_json_bool(json, "display_affinity_protected", false);
+            input.hdcp_active = extract_json_bool(json, "hdcp_active", false);
+            input.consecutive_black_frames = static_cast<uint32_t>(black_raw);
+            input.dry_run = extract_json_bool(json, "dry_run", true);
+
+            const hive::proxy::DrmGuardResult res = hive::proxy::check_window_drm_guard(std::move(input));
+            const std::string body = format_drm_guard_json(res);
+            hive::ipc::IpcFrame resp;
+            resp.type = hive::ipc::kMsgDrmGuardCheckResp;
+            resp.flags = 0;
+            resp.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(resp, 2000)) {
+                break;
+            }
+            continue;
+        }
+
         if (!send_error(client, "Unsupported IPC message type")) {
             break;
         }
     }
 
+    popup_tree.clear();
     proxy_windows.destroy_all();
     vdisplay_manager.destroy_all();
     audio_pipeline.stop();

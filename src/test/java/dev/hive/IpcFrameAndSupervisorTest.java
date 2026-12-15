@@ -13,6 +13,7 @@ import dev.hive.ipc.IpcFrame;
 import dev.hive.ipc.IpcMessageType;
 import dev.hive.ipc.NativeEngineLocator;
 import dev.hive.ipc.NativeEngineSupervisor;
+import dev.hive.ipc.PopupWindowSpec;
 import dev.hive.ipc.ProxyWindowSpec;
 import dev.hive.ipc.TeleportCommand;
 import dev.hive.protocol.SessionKeyExchange;
@@ -1104,6 +1105,91 @@ final class IpcFrameAndSupervisorTest {
             java.util.List<Map<String, Object>> afterDestroy =
                 (java.util.List<Map<String, Object>>) sup.listProxyWindows(1000L).get("windows");
             assertTrue(afterDestroy.isEmpty());
+        }
+    }
+
+    @Test
+    void liveNativeEngineE2ePopupSyncAndDrmGuard(@TempDir Path tempDir) throws Exception {
+        Optional<Path> enginePath = NativeEngineLocator.findDefault();
+        Assumptions.assumeTrue(enginePath.isPresent(), "hive-engine binary not built");
+
+        try (NativeEngineSupervisor sup = new NativeEngineSupervisor(enginePath.get(), tempDir, new long[]{50L})) {
+            sup.start();
+
+            sup.createProxyWindow(new ProxyWindowSpec(
+                "pw-pop-parent",
+                "aaaa1111bbbb2222",
+                "Editor",
+                400,
+                200,
+                1280,
+                800,
+                2000,
+                true,
+                true,
+                true,
+                true
+            ));
+
+            Map<String, Object> upserted = sup.upsertPopupWindow(new PopupWindowSpec(
+                "pop-e2e-1",
+                "pw-pop-parent",
+                "aaaa1111bbbb2222",
+                "dropdown",
+                25,
+                35,
+                240,
+                160,
+                3,
+                true,
+                true,
+                true
+            ));
+            assertEquals("pop-e2e-1", upserted.get("popup_id"));
+            assertEquals(425, ((Number) upserted.get("screen_x")).intValue());
+            assertEquals(235, ((Number) upserted.get("screen_y")).intValue());
+
+            @SuppressWarnings("unchecked")
+            java.util.List<Map<String, Object>> popups =
+                (java.util.List<Map<String, Object>>) sup.listPopupWindows("pw-pop-parent", 1000L).get("popups");
+            assertEquals(1, popups.size());
+
+            Map<String, Object> dismissed = sup.dismissPopupWindow("pop-e2e-1");
+            assertEquals(Boolean.TRUE, dismissed.get("dismissed"));
+
+            @SuppressWarnings("unchecked")
+            java.util.List<Map<String, Object>> popupsAfter =
+                (java.util.List<Map<String, Object>>) sup.listPopupWindows("pw-pop-parent", 1000L).get("popups");
+            assertTrue(popupsAfter.isEmpty());
+
+            Map<String, Object> allowedDrm = sup.checkDrmGuard(
+                "win-ide",
+                5001L,
+                "Code",
+                "main.cpp - Hive",
+                false,
+                false,
+                0,
+                true
+            );
+            assertEquals(Boolean.FALSE, allowedDrm.get("protected_content"));
+            assertEquals("allow", allowedDrm.get("action"));
+            assertEquals(Boolean.TRUE, allowedDrm.get("popup_hook_ready"));
+
+            Map<String, Object> blockedDrm = sup.checkDrmGuard(
+                "win-netflix",
+                5002L,
+                "Google Chrome",
+                "Netflix",
+                false,
+                true,
+                0,
+                true
+            );
+            assertEquals(Boolean.TRUE, blockedDrm.get("protected_content"));
+            assertEquals("block_with_toast", blockedDrm.get("action"));
+            assertEquals("hdcp_protected", blockedDrm.get("reason"));
+            assertFalse(((String) blockedDrm.get("toast_message")).isEmpty());
         }
     }
 }

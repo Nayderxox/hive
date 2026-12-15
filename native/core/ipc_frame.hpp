@@ -51,6 +51,9 @@ inline constexpr uint16_t kMsgProxyWindowUpdate = 0x0069U;
 inline constexpr uint16_t kMsgProxyWindowDestroy = 0x006AU;
 inline constexpr uint16_t kMsgProxyWindowListReq = 0x006BU;
 inline constexpr uint16_t kMsgProxyWindowListResp = 0x006CU;
+inline constexpr uint16_t kMsgPopupSync = 0x006DU;
+inline constexpr uint16_t kMsgDrmGuardCheckReq = 0x006EU;
+inline constexpr uint16_t kMsgDrmGuardCheckResp = 0x006FU;
 inline constexpr uint16_t kMsgError = 0x00FFU;
 
 inline constexpr uint16_t kFlagAckRequired = 0x0001U;

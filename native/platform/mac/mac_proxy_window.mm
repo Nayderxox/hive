@@ -12,12 +12,31 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 
+#include <algorithm>
+
+@interface HiveBorderlessProxyWindow : NSWindow
+@end
+
+@implementation HiveBorderlessProxyWindow
+- (BOOL)canBecomeKeyWindow {
+    return YES;
+}
+- (BOOL)canBecomeMainWindow {
+    return YES;
+}
+@end
+
 namespace hive::proxy::detail {
 
 namespace {
 
 constexpr uint64_t kMacDryRunBaseHandle = 0x4D500001ULL;
 constexpr uint64_t kMacLiveBaseHandle = 0x4D508001ULL;
+
+struct MacWindowEntry {
+    NSWindow* window = nil;
+    CGFloat dpi_scale = 1.0;
+};
 
 template <typename Fn>
 void run_on_main_sync(Fn&& fn) {
@@ -50,7 +69,7 @@ public:
                 run_on_main_sync([&]() {
                     @autoreleasepool {
                         for (auto& kv : windows_copy) {
-                            NSWindow* win = kv.second;
+                            NSWindow* win = kv.second.window;
                             if (win != nil) {
                                 [win orderOut:nil];
                                 [win close];
@@ -102,6 +121,7 @@ public:
         bool ok = false;
         std::string local_err;
         NSWindow* created_win = nil;
+        const CGFloat scale = std::max<CGFloat>(0.5, static_cast<CGFloat>(spec.dpi_scale_milli) / 1000.0);
 
         run_on_main_sync([&]() {
             @autoreleasepool {
@@ -114,10 +134,10 @@ public:
                 const NSRect frame = NSMakeRect(
                     static_cast<CGFloat>(spec.x),
                     static_cast<CGFloat>(spec.y),
-                    static_cast<CGFloat>(spec.width),
-                    static_cast<CGFloat>(spec.height)
+                    static_cast<CGFloat>(spec.width) / scale,
+                    static_cast<CGFloat>(spec.height) / scale
                 );
-                NSWindow* win = [[NSWindow alloc]
+                HiveBorderlessProxyWindow* win = [[HiveBorderlessProxyWindow alloc]
                     initWithContentRect:frame
                               styleMask:NSWindowStyleMaskBorderless
                                 backing:NSBackingStoreBuffered
@@ -139,7 +159,7 @@ public:
 
                 CAMetalLayer* metal_layer = [CAMetalLayer layer];
                 metal_layer.device = MTLCreateSystemDefaultDevice();
-                metal_layer.contentsScale = static_cast<CGFloat>(spec.dpi_scale_milli) / 1000.0;
+                metal_layer.contentsScale = scale;
                 metal_layer.drawableSize = CGSizeMake(
                     static_cast<CGFloat>(spec.width),
                     static_cast<CGFloat>(spec.height)
@@ -167,7 +187,7 @@ public:
         }
 
         const uint64_t handle = kMacLiveBaseHandle + live_seq_++;
-        active_windows_[handle] = created_win;
+        active_windows_[handle] = MacWindowEntry{created_win, scale};
         out_handle_id = handle;
         out_backend = "metal-cametallayer";
         return true;
@@ -183,7 +203,8 @@ public:
             return true;
         }
 
-        NSWindow* win = it->second;
+        NSWindow* win = it->second.window;
+        const CGFloat scale = it->second.dpi_scale;
         if (win == nil) {
             out_err = "Invalid macOS NSWindow handle";
             return false;
@@ -194,14 +215,15 @@ public:
                 const NSRect frame = NSMakeRect(
                     static_cast<CGFloat>(upd.x),
                     static_cast<CGFloat>(upd.y),
-                    static_cast<CGFloat>(upd.width),
-                    static_cast<CGFloat>(upd.height)
+                    static_cast<CGFloat>(upd.width) / scale,
+                    static_cast<CGFloat>(upd.height) / scale
                 );
                 [win setFrame:frame display:YES];
 
                 CALayer* layer = [[win contentView] layer];
                 if ([layer isKindOfClass:[CAMetalLayer class]]) {
                     CAMetalLayer* metal_layer = static_cast<CAMetalLayer*>(layer);
+                    metal_layer.contentsScale = scale;
                     metal_layer.drawableSize = CGSizeMake(
                         static_cast<CGFloat>(upd.width),
                         static_cast<CGFloat>(upd.height)
@@ -229,7 +251,7 @@ public:
         if (it == active_windows_.end()) {
             return;
         }
-        NSWindow* win = it->second;
+        NSWindow* win = it->second.window;
         active_windows_.erase(it);
         if (win != nil) {
             run_on_main_sync([&]() {
@@ -244,7 +266,7 @@ public:
 private:
     uint64_t dry_run_seq_ = 0;
     uint64_t live_seq_ = 0;
-    std::unordered_map<uint64_t, NSWindow*> active_windows_;
+    std::unordered_map<uint64_t, MacWindowEntry> active_windows_;
 };
 
 }  // namespace

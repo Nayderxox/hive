@@ -45,6 +45,9 @@ public final class IpcMessageType {
     public static final int PROXY_WINDOW_DESTROY = 0x006A;
     public static final int PROXY_WINDOW_LIST_REQ = 0x006B;
     public static final int PROXY_WINDOW_LIST_RESP = 0x006C;
+    public static final int POPUP_SYNC = 0x006D;
+    public static final int DRM_GUARD_CHECK_REQ = 0x006E;
+    public static final int DRM_GUARD_CHECK_RESP = 0x006F;
     public static final int ERROR = 0x00FF;
 
     public static final int FLAG_ACK_REQUIRED = 0x0001;

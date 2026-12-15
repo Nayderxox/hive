@@ -1,3 +1,5 @@
+#include "drm_guard.hpp"
+#include "popup_tree.hpp"
 #include "proxy_window.hpp"
 #include "teleport_state.hpp"
 #include "virtual_display.hpp"
@@ -394,6 +396,165 @@ void test_proxy_window_manager_lifecycle() {
     std::cout << "[PASS] test_proxy_window_manager_lifecycle\n";
 }
 
+void test_popup_tree_lifecycle() {
+    hive::proxy::PopupTreeManager tree;
+    std::string err;
+    hive::proxy::PopupWindowInfo info{};
+
+    hive::proxy::PopupWindowSpec menu{};
+    menu.popup_id = "pop-menu-1";
+    menu.parent_window_id = "pw-1";
+    menu.owner_node_id = "aaaa1111bbbb2222";
+    menu.kind = hive::proxy::PopupKind::kContextMenu;
+    menu.offset_x = 40;
+    menu.offset_y = 25;
+    menu.width = 220;
+    menu.height = 180;
+    menu.z_order = 2;
+    menu.focusable = true;
+    menu.visible = true;
+    menu.dry_run = true;
+
+    HIVE_CHECK(tree.upsert(menu, 200, 100, info, err));
+    HIVE_CHECK(info.screen_x == 240);
+    HIVE_CHECK(info.screen_y == 125);
+    HIVE_CHECK(info.generation == 1ULL);
+
+    hive::proxy::PopupWindowSpec dropdown = menu;
+    dropdown.popup_id = "pop-drop-1";
+    dropdown.kind = hive::proxy::PopupKind::kDropdown;
+    dropdown.offset_x = -15;
+    dropdown.offset_y = 60;
+    dropdown.z_order = 1;
+    HIVE_CHECK(tree.upsert(dropdown, 200, 100, info, err));
+    HIVE_CHECK(info.screen_x == 185);
+    HIVE_CHECK(info.screen_y == 160);
+
+    hive::proxy::PopupWindowSpec tooltip = menu;
+    tooltip.popup_id = "pop-tip-1";
+    tooltip.kind = hive::proxy::PopupKind::kTooltip;
+    tooltip.offset_x = 12;
+    tooltip.offset_y = -20;
+    tooltip.focusable = false;
+    HIVE_CHECK(tree.upsert(tooltip, 200, 100, info, err));
+    HIVE_CHECK(info.screen_x == 212);
+    HIVE_CHECK(info.screen_y == 80);
+
+    // Reposition parent pw-1 -> (500, 300) and verify children shift in lockstep
+    HIVE_CHECK(tree.reposition_for_parent("pw-1", 500, 300) == 3U);
+    const std::vector<hive::proxy::PopupWindowInfo> shifted = tree.list("pw-1");
+    HIVE_CHECK(shifted.size() == 3U);
+    HIVE_CHECK(shifted[0].screen_x == 540);
+    HIVE_CHECK(shifted[0].screen_y == 325);
+    HIVE_CHECK(shifted[0].generation == 2ULL);
+    HIVE_CHECK(shifted[1].screen_x == 485);
+    HIVE_CHECK(shifted[1].screen_y == 360);
+    HIVE_CHECK(shifted[2].screen_x == 512);
+    HIVE_CHECK(shifted[2].screen_y == 280);
+
+    // Mismatched parent_window_id or owner_node_id rejected on update
+    hive::proxy::PopupWindowSpec bad_parent = menu;
+    bad_parent.parent_window_id = "pw-other";
+    HIVE_CHECK(!tree.upsert(bad_parent, 500, 300, info, err));
+    HIVE_CHECK(!err.empty());
+
+    hive::proxy::PopupWindowSpec bad_owner = menu;
+    bad_owner.owner_node_id = "cccc3333dddd4444";
+    HIVE_CHECK(!tree.upsert(bad_owner, 500, 300, info, err));
+    HIVE_CHECK(!err.empty());
+
+    // Fill up to kMaxPopupsPerParent for pw-1, then verify cap rejection
+    for (size_t i = 3; i < hive::proxy::kMaxPopupsPerParent; ++i) {
+        hive::proxy::PopupWindowSpec extra = menu;
+        extra.popup_id = "pop-extra-" + std::to_string(i);
+        HIVE_CHECK(tree.upsert(extra, 500, 300, info, err));
+    }
+    hive::proxy::PopupWindowSpec overflow = menu;
+    overflow.popup_id = "pop-overflow";
+    HIVE_CHECK(!tree.upsert(overflow, 500, 300, info, err));
+    HIVE_CHECK(!err.empty());
+
+    // Add popup for another parent/owner, then test dismiss_children and dismiss_by_owner
+    hive::proxy::PopupWindowSpec other = menu;
+    other.popup_id = "pop-other-1";
+    other.parent_window_id = "pw-2";
+    other.owner_node_id = "cccc3333dddd4444";
+    HIVE_CHECK(tree.upsert(other, 10, 20, info, err));
+
+    HIVE_CHECK(tree.dismiss_children("pw-1") == hive::proxy::kMaxPopupsPerParent);
+    HIVE_CHECK(tree.list("pw-1").empty());
+    HIVE_CHECK(tree.list().size() == 1U);
+
+    HIVE_CHECK(tree.dismiss_by_owner("cccc3333dddd4444") == 1U);
+    HIVE_CHECK(tree.list().empty());
+
+    std::cout << "[PASS] test_popup_tree_lifecycle\n";
+}
+
+void test_drm_guard_classification() {
+    // 1. Regular IDE window allowed
+    hive::proxy::DrmCheckInput ide{};
+    ide.window_id = "win-ide";
+    ide.app_pid = 1001;
+    ide.process_name = "Code";
+    ide.title = "Hive - Visual Studio Code";
+    ide.dry_run = true;
+    const hive::proxy::DrmGuardResult ide_res = hive::proxy::check_window_drm_guard(ide);
+    HIVE_CHECK(!ide_res.protected_content);
+    HIVE_CHECK(ide_res.reason == hive::proxy::DrmProtectionReason::kNone);
+    HIVE_CHECK(ide_res.action == "allow");
+    HIVE_CHECK(ide_res.toast_message.empty());
+    HIVE_CHECK(!ide_res.platform.empty());
+    HIVE_CHECK(!ide_res.popup_hook_backend.empty());
+    HIVE_CHECK(ide_res.popup_hook_ready);
+
+    // 2. Display affinity protected
+    hive::proxy::DrmCheckInput affinity = ide;
+    affinity.display_affinity_protected = true;
+    const hive::proxy::DrmGuardResult aff_res = hive::proxy::evaluate_drm_guard(affinity);
+    HIVE_CHECK(aff_res.protected_content);
+    HIVE_CHECK(aff_res.reason == hive::proxy::DrmProtectionReason::kWindowDisplayAffinity);
+    HIVE_CHECK(aff_res.action == "block_with_toast");
+    HIVE_CHECK(!aff_res.toast_message.empty());
+
+    // 3. HDCP active
+    hive::proxy::DrmCheckInput hdcp = ide;
+    hdcp.hdcp_active = true;
+    const hive::proxy::DrmGuardResult hdcp_res = hive::proxy::evaluate_drm_guard(hdcp);
+    HIVE_CHECK(hdcp_res.protected_content);
+    HIVE_CHECK(hdcp_res.reason == hive::proxy::DrmProtectionReason::kHdcpProtected);
+    HIVE_CHECK(hdcp_res.action == "block_with_toast");
+    HIVE_CHECK(!hdcp_res.toast_message.empty());
+
+    // 4. Protected streaming process / title (Netflix, Apple TV)
+    hive::proxy::DrmCheckInput netflix = ide;
+    netflix.title = "Netflix - Watch TV Shows Online";
+    const hive::proxy::DrmGuardResult nf_res = hive::proxy::evaluate_drm_guard(netflix);
+    HIVE_CHECK(nf_res.protected_content);
+    HIVE_CHECK(nf_res.reason == hive::proxy::DrmProtectionReason::kProtectedContentProcess);
+    HIVE_CHECK(nf_res.action == "block_with_toast");
+    HIVE_CHECK(!nf_res.toast_message.empty());
+
+    hive::proxy::DrmCheckInput appletv = ide;
+    appletv.process_name = "Apple TV";
+    const hive::proxy::DrmGuardResult atv_res = hive::proxy::evaluate_drm_guard(appletv);
+    HIVE_CHECK(atv_res.protected_content);
+    HIVE_CHECK(atv_res.reason == hive::proxy::DrmProtectionReason::kProtectedContentProcess);
+    HIVE_CHECK(atv_res.action == "block_with_toast");
+    HIVE_CHECK(!atv_res.toast_message.empty());
+
+    // 5. Black-frame heuristic (>= kBlackFrameDrmThreshold)
+    hive::proxy::DrmCheckInput black = ide;
+    black.consecutive_black_frames = hive::proxy::kBlackFrameDrmThreshold;
+    const hive::proxy::DrmGuardResult bf_res = hive::proxy::evaluate_drm_guard(black);
+    HIVE_CHECK(bf_res.protected_content);
+    HIVE_CHECK(bf_res.reason == hive::proxy::DrmProtectionReason::kBlackFrameHeuristic);
+    HIVE_CHECK(bf_res.action == "block_with_toast");
+    HIVE_CHECK(!bf_res.toast_message.empty());
+
+    std::cout << "[PASS] test_drm_guard_classification\n";
+}
+
 }  // namespace
 
 int main() {
@@ -401,5 +562,7 @@ int main() {
     test_virtual_display_manager_lifecycle();
     test_teleport_state_machine();
     test_proxy_window_manager_lifecycle();
+    test_popup_tree_lifecycle();
+    test_drm_guard_classification();
     return 0;
 }

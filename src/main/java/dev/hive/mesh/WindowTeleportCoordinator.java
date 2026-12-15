@@ -2,6 +2,7 @@ package dev.hive.mesh;
 
 import dev.hive.config.ScreenEdge;
 import dev.hive.ipc.NativeEngineSupervisor;
+import dev.hive.ipc.PopupWindowSpec;
 import dev.hive.ipc.ProxyWindowSpec;
 import dev.hive.ipc.TeleportCommand;
 import java.io.IOException;
@@ -166,6 +167,74 @@ public final class WindowTeleportCoordinator {
         }
     }
 
+    private static final class TrackedPopupWindow {
+        final String popupId;
+        final String parentWindowId;
+        final String ownerNodeId;
+        String kind;
+        int offsetX;
+        int offsetY;
+        int screenX;
+        int screenY;
+        int width;
+        int height;
+        int zOrder;
+        boolean focusable;
+        boolean visible;
+        long generation;
+
+        TrackedPopupWindow(
+            String popupId,
+            String parentWindowId,
+            String ownerNodeId,
+            String kind,
+            int offsetX,
+            int offsetY,
+            int screenX,
+            int screenY,
+            int width,
+            int height,
+            int zOrder,
+            boolean focusable,
+            boolean visible,
+            long generation
+        ) {
+            this.popupId = popupId;
+            this.parentWindowId = parentWindowId;
+            this.ownerNodeId = ownerNodeId;
+            this.kind = kind;
+            this.offsetX = offsetX;
+            this.offsetY = offsetY;
+            this.screenX = screenX;
+            this.screenY = screenY;
+            this.width = width;
+            this.height = height;
+            this.zOrder = zOrder;
+            this.focusable = focusable;
+            this.visible = visible;
+            this.generation = generation;
+        }
+
+        Map<String, Object> toMap() {
+            Map<String, Object> map = new LinkedHashMap<>();
+            map.put("popup_id", popupId);
+            map.put("parent_window_id", parentWindowId);
+            map.put("owner_node_id", ownerNodeId);
+            map.put("kind", kind);
+            map.put("offset_x", offsetX);
+            map.put("offset_y", offsetY);
+            map.put("screen_x", screenX);
+            map.put("screen_y", screenY);
+            map.put("width", width);
+            map.put("height", height);
+            map.put("z_order", zOrder);
+            map.put("focusable", focusable);
+            map.put("visible", visible);
+            map.put("generation", generation);
+            return map;
+        }
+    }
+
     private final GlobalSceneGraph sceneGraph;
     private final NativeEngineSupervisor supervisor;
     private final boolean dryRun;
@@ -173,6 +242,7 @@ public final class WindowTeleportCoordinator {
     private final Map<VDisplaySpecKey, ActiveVDisplay> vdisplaysBySpec = new LinkedHashMap<>();
     private final Map<String, TrackedWindow> windowsById = new LinkedHashMap<>();
     private final Map<String, TrackedProxyWindow> proxyWindowsById = new LinkedHashMap<>();
+    private final Map<String, TrackedPopupWindow> popupsById = new LinkedHashMap<>();
     private int vdisplaySeq = 1;
 
     public WindowTeleportCoordinator(GlobalSceneGraph sceneGraph, NativeEngineSupervisor supervisor) {
@@ -214,12 +284,18 @@ public final class WindowTeleportCoordinator {
             clamp(dpiScaleMilli, MIN_DPI_MILLI, MAX_DPI_MILLI)
         );
         Map<String, Object> resp = supervisor.sendTeleportCommand(cmd);
+        TrackedWindow existing = windowsById.get(cmd.windowId());
+        boolean preserveRemote = existing != null
+            && ("active_remote_proxy".equals(existing.state)
+                || ("dragging_edge".equals(existing.state)
+                    && existing.vdisplayKey != null
+                    && !existing.vdisplayKey.isEmpty()));
         TrackedWindow tracked = new TrackedWindow(
             cmd.windowId(),
             cmd.ownerNodeId(),
-            cmd.ownerNodeId(),
-            "",
-            "",
+            preserveRemote ? existing.hostNodeId : cmd.ownerNodeId(),
+            preserveRemote ? existing.targetDisplayId : "",
+            preserveRemote ? existing.vdisplayKey : "",
             cmd.appPid(),
             cmd.x(),
             cmd.y(),
@@ -227,7 +303,7 @@ public final class WindowTeleportCoordinator {
             cmd.height(),
             cmd.dpiScaleMilli(),
             "dragging_edge",
-            true
+            !preserveRemote
         );
         windowsById.put(cmd.windowId(), tracked);
         return resp;
@@ -489,7 +565,16 @@ public final class WindowTeleportCoordinator {
                 true,
                 dryRun
             );
-            proxyAck = supervisor.createProxyWindow(spec);
+            try {
+                proxyAck = supervisor.createProxyWindow(spec);
+            } catch (IOException | RuntimeException e) {
+                try {
+                    returnWindowHome(validWinId, validOwner);
+                } catch (IOException | RuntimeException ignored) {
+                    /* best-effort rollback */
+                }
+                throw e;
+            }
             proxyWindowsById.put(
                 validWinId,
                 new TrackedProxyWindow(
@@ -537,6 +622,123 @@ public final class WindowTeleportCoordinator {
         );
     }
 
+    public synchronized Optional<Map<String, Object>> teleportWindowByEdgeDragWithDrmGuard(
+        String windowId,
+        String ownerNodeId,
+        String srcNodeId,
+        String srcDisplayId,
+        ScreenEdge edge,
+        double normalizedPosAlongEdge,
+        String processName,
+        String title,
+        long appPid,
+        int width,
+        int height,
+        boolean displayAffinityProtected,
+        boolean hdcpActive,
+        int consecutiveBlackFrames
+    ) throws IOException {
+        String validWinId = TeleportCommand.validateRequiredLabel(windowId, "windowId");
+        String validOwner = TeleportCommand.validateRequiredLabel(ownerNodeId, "ownerNodeId");
+        String validSrcNode = TeleportCommand.validateRequiredLabel(srcNodeId, "srcNodeId");
+        String validSrcDisp = TeleportCommand.validateRequiredLabel(srcDisplayId, "srcDisplayId");
+        Objects.requireNonNull(edge, "edge");
+
+        Optional<GlobalSceneGraph.EdgeCrossingResult> crossingOpt = sceneGraph.resolveEdgeCrossing(
+            validSrcNode,
+            validSrcDisp,
+            edge,
+            normalizedPosAlongEdge
+        );
+        if (crossingOpt.isEmpty()) {
+            return Optional.empty();
+        }
+
+        GlobalSceneGraph.EdgeCrossingResult crossing = crossingOpt.get();
+        if (crossing.targetNodeId().equals(validOwner)) {
+            return Optional.of(returnWindowHome(validWinId, validOwner));
+        }
+
+        Map<String, Object> drmRes = supervisor.checkDrmGuard(
+            validWinId,
+            appPid,
+            processName,
+            title,
+            displayAffinityProtected,
+            hdcpActive,
+            consecutiveBlackFrames,
+            dryRun
+        );
+        if (Boolean.TRUE.equals(drmRes.get("protected_content"))) {
+            Map<String, Object> blocked = new LinkedHashMap<>();
+            blocked.put("window_id", validWinId);
+            blocked.put("blocked_by_drm", true);
+            blocked.put("state", "local_native");
+            blocked.put("zero_ms_native", true);
+            blocked.put("reason", drmRes.getOrDefault("reason", "protected_content_process"));
+            blocked.put("toast_message", drmRes.getOrDefault("toast_message", "Protected DRM content"));
+            return Optional.of(blocked);
+        }
+
+        return teleportWindowByEdgeDrag(
+            validWinId,
+            validOwner,
+            validSrcNode,
+            validSrcDisp,
+            edge,
+            normalizedPosAlongEdge,
+            title,
+            appPid,
+            width,
+            height
+        );
+    }
+
+    public synchronized Map<String, Object> syncTransientPopup(PopupWindowSpec spec) throws IOException {
+        Objects.requireNonNull(spec, "spec");
+        TrackedProxyWindow parent = proxyWindowsById.get(spec.parentWindowId());
+        if (parent == null) {
+            throw new IllegalStateException("Parent proxy window not active: " + spec.parentWindowId());
+        }
+        Map<String, Object> ack = supervisor.upsertPopupWindow(spec);
+        int screenX = ack.containsKey("screen_x")
+            ? ((Number) ack.get("screen_x")).intValue()
+            : clamp(parent.x + spec.offsetX(), ProxyWindowSpec.MIN_COORD, ProxyWindowSpec.MAX_COORD);
+        int screenY = ack.containsKey("screen_y")
+            ? ((Number) ack.get("screen_y")).intValue()
+            : clamp(parent.y + spec.offsetY(), ProxyWindowSpec.MIN_COORD, ProxyWindowSpec.MAX_COORD);
+        long generation = ack.containsKey("generation")
+            ? ((Number) ack.get("generation")).longValue()
+            : 1L;
+        popupsById.put(
+            spec.popupId(),
+            new TrackedPopupWindow(
+                spec.popupId(),
+                spec.parentWindowId(),
+                spec.ownerNodeId(),
+                spec.kind(),
+                spec.offsetX(),
+                spec.offsetY(),
+                screenX,
+                screenY,
+                spec.width(),
+                spec.height(),
+                spec.zOrder(),
+                spec.focusable(),
+                spec.visible(),
+                generation
+            )
+        );
+        return ack;
+    }
+
+    public synchronized Map<String, Object> dismissTransientPopup(String popupId) throws IOException {
+        String validPopupId = TeleportCommand.validateRequiredLabel(popupId, "popupId");
+        Map<String, Object> ack = supervisor.dismissPopupWindow(validPopupId);
+        popupsById.remove(validPopupId);
+        return ack;
+    }
+
     public synchronized Map<String, Object> updateProxyWindowGeometry(
         String windowId,
         int x,
@@ -572,6 +774,14 @@ public final class WindowTeleportCoordinator {
             if (presentFrame) {
                 trackedProxy.framesPresented++;
                 trackedProxy.lastPtsUs = framePtsUs;
+            }
+        }
+
+        for (TrackedPopupWindow pop : popupsById.values()) {
+            if (validWinId.equals(pop.parentWindowId)) {
+                pop.screenX = clamp(x + pop.offsetX, ProxyWindowSpec.MIN_COORD, ProxyWindowSpec.MAX_COORD);
+                pop.screenY = clamp(y + pop.offsetY, ProxyWindowSpec.MIN_COORD, ProxyWindowSpec.MAX_COORD);
+                pop.generation++;
             }
         }
 
@@ -632,6 +842,7 @@ public final class WindowTeleportCoordinator {
         if (proxyWindowsById.remove(validWinId) != null) {
             supervisor.destroyProxyWindow(validWinId);
         }
+        removePopupsForParent(validWinId);
 
         if (existing != null) {
             String prevVd = existing.vdisplayKey;
@@ -689,6 +900,7 @@ public final class WindowTeleportCoordinator {
                         }
                     }
                 }
+                removePopupsForParent(win.windowId);
                 try {
                     decrementAndReclaimIfUnused(prevVd);
                 } catch (IOException e) {
@@ -708,6 +920,7 @@ public final class WindowTeleportCoordinator {
         }
         for (String pwId : ownedProxyIds) {
             proxyWindowsById.remove(pwId);
+            removePopupsForParent(pwId);
             try {
                 supervisor.destroyProxyWindow(pwId);
             } catch (IOException e) {
@@ -716,6 +929,7 @@ public final class WindowTeleportCoordinator {
                 }
             }
         }
+        removePopupsForOwner(validPeer);
 
         // Also clean up any orphaned virtual displays targeting the vanished peer
         List<String> peerDisplayKeys = new ArrayList<>();
@@ -769,11 +983,25 @@ public final class WindowTeleportCoordinator {
             proxyWindowList.add(pw.toMap());
         }
 
+        List<Map<String, Object>> popupList = new ArrayList<>(popupsById.size());
+        for (TrackedPopupWindow pop : popupsById.values()) {
+            popupList.add(pop.toMap());
+        }
+
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("virtual_displays", vdisplayList);
         out.put("windows", windowList);
         out.put("proxy_windows", proxyWindowList);
+        out.put("popups", popupList);
         return out;
+    }
+
+    private void removePopupsForParent(String parentWindowId) {
+        popupsById.values().removeIf(p -> parentWindowId.equals(p.parentWindowId));
+    }
+
+    private void removePopupsForOwner(String ownerNodeId) {
+        popupsById.values().removeIf(p -> ownerNodeId.equals(p.ownerNodeId));
     }
 
     private void decrementAndReclaimIfUnused(String vdisplayKey) throws IOException {

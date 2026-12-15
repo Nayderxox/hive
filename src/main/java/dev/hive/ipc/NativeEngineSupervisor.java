@@ -780,8 +780,75 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         );
     }
 
+    public Map<String, Object> upsertPopupWindow(PopupWindowSpec spec) throws IOException {
+        Objects.requireNonNull(spec, "spec");
+        return sendProxyJsonExpectAck(IpcMessageType.POPUP_SYNC, spec.toMap(), HANDSHAKE_TIMEOUT_MS);
+    }
+
+    public Map<String, Object> dismissPopupWindow(String popupId) throws IOException {
+        String validPopupId = TeleportCommand.validateRequiredLabel(popupId, "popupId");
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("op", "dismiss");
+        body.put("popup_id", validPopupId);
+        return sendProxyJsonExpectAck(IpcMessageType.POPUP_SYNC, body, HANDSHAKE_TIMEOUT_MS);
+    }
+
+    public Map<String, Object> listPopupWindows(String parentWindowId, long timeoutMs) throws IOException {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("op", "list");
+        if (parentWindowId != null && !parentWindowId.isEmpty()) {
+            body.put("parent_window_id", TeleportCommand.validateRequiredLabel(parentWindowId, "parentWindowId"));
+        } else {
+            body.put("parent_window_id", "");
+        }
+        return sendProxyJsonExpectAck(IpcMessageType.POPUP_SYNC, body, timeoutMs);
+    }
+
+    public Map<String, Object> checkDrmGuard(
+        String windowId,
+        long appPid,
+        String processName,
+        String title,
+        boolean displayAffinityProtected,
+        boolean hdcpActive,
+        int consecutiveBlackFrames,
+        boolean dryRun
+    ) throws IOException {
+        String validWinId = TeleportCommand.validateRequiredLabel(windowId, "windowId");
+        if (appPid < 0L || appPid > 0xFFFFFFFFL) {
+            throw new IllegalArgumentException("appPid out of uint32 range");
+        }
+        if (consecutiveBlackFrames < 0) {
+            throw new IllegalArgumentException("consecutiveBlackFrames must be non-negative");
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("window_id", validWinId);
+        body.put("app_pid", appPid);
+        body.put("process_name", ProxyWindowSpec.sanitizeTitle(processName));
+        body.put("title", ProxyWindowSpec.sanitizeTitle(title));
+        body.put("display_affinity_protected", displayAffinityProtected);
+        body.put("hdcp_active", hdcpActive);
+        body.put("consecutive_black_frames", consecutiveBlackFrames);
+        body.put("dry_run", dryRun);
+        return sendProxyJsonExpectType(
+            IpcMessageType.DRM_GUARD_CHECK_REQ,
+            IpcMessageType.DRM_GUARD_CHECK_RESP,
+            body,
+            HANDSHAKE_TIMEOUT_MS
+        );
+    }
+
     private Map<String, Object> sendProxyJsonExpectAck(
         int msgType,
+        Map<String, Object> body,
+        long timeoutMs
+    ) throws IOException {
+        return sendProxyJsonExpectType(msgType, IpcMessageType.PROXY_ACK, body, timeoutMs);
+    }
+
+    private Map<String, Object> sendProxyJsonExpectType(
+        int msgType,
+        int expectedRespType,
         Map<String, Object> body,
         long timeoutMs
     ) throws IOException {
@@ -795,8 +862,8 @@ public final class NativeEngineSupervisor implements AutoCloseable {
             if (resp.type() == IpcMessageType.ERROR) {
                 throw new IOException("Engine proxy error: " + new String(resp.payload(), StandardCharsets.UTF_8));
             }
-            if (resp.type() != IpcMessageType.PROXY_ACK) {
-                throw new IOException("Unexpected proxy ack type=" + resp.type());
+            if (resp.type() != expectedRespType) {
+                throw new IOException("Unexpected proxy response type=" + resp.type());
             }
             return new LinkedHashMap<>(Json.parseObject(new String(resp.payload(), StandardCharsets.UTF_8)));
         }

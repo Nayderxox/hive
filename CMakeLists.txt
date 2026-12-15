@@ -113,21 +113,26 @@ set(HIVE_PROXY_SOURCES
     native/proxy/virtual_display.cpp
     native/proxy/teleport_state.cpp
     native/proxy/proxy_window.cpp
+    native/proxy/popup_tree.cpp
+    native/proxy/drm_guard.cpp
 )
 if(APPLE)
     list(APPEND HIVE_PROXY_SOURCES
         native/platform/mac/mac_virtual_display.mm
         native/platform/mac/mac_proxy_window.mm
+        native/platform/mac/mac_drm_guard.mm
     )
 elseif(WIN32)
     list(APPEND HIVE_PROXY_SOURCES
         native/platform/win/win_virtual_display.cpp
         native/platform/win/win_proxy_window.cpp
+        native/platform/win/win_drm_guard.cpp
     )
 else()
     list(APPEND HIVE_PROXY_SOURCES
         native/platform/linux/linux_virtual_display.cpp
         native/platform/linux/linux_proxy_window.cpp
+        native/platform/linux/linux_drm_guard.cpp
     )
 endif()
 
@@ -140,6 +145,7 @@ hive_apply_warnings(hive_proxy)
 if(APPLE)
     target_link_libraries(hive_proxy PUBLIC
         "-framework AppKit"
+        "-framework ApplicationServices"
         "-framework QuartzCore"
         "-framework Metal"
         "-framework CoreGraphics"
