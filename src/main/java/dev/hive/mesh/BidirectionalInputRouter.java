@@ -88,13 +88,25 @@ public final class BidirectionalInputRouter {
         NativeEngineSupervisor supervisor
     ) throws IOException {
         String validSource = Security.validateNodeId(sourceNodeId);
-        Objects.requireNonNull(displayId, "displayId");
+        String validDisplayId = Security.validateCliLabel(displayId, "displayId", false);
+        if (validDisplayId.indexOf('"') >= 0 || validDisplayId.indexOf('\\') >= 0) {
+            throw new IllegalArgumentException("displayId cannot contain quotes or backslashes");
+        }
         this.activeNodeId = localNodeId;
-        this.activeDisplayId = displayId;
+        this.activeDisplayId = validDisplayId;
         this.localMode = "sink";
         this.transitionCount++;
         if (supervisor != null) {
-            supervisor.setInputTarget(validSource, displayId, "sink", dryRun);
+            supervisor.setInputTarget(validSource, validDisplayId, "sink", dryRun);
+        }
+    }
+
+    public synchronized void setIdle(NativeEngineSupervisor supervisor) throws IOException {
+        this.activeNodeId = localNodeId;
+        this.localMode = "idle";
+        this.transitionCount++;
+        if (supervisor != null) {
+            supervisor.setInputTarget(this.activeNodeId, this.activeDisplayId, "idle", dryRun);
         }
     }
 

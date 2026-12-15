@@ -52,8 +52,17 @@ void InputSink::set_target(
     stats_.dry_run = dry_run;
 }
 
+void InputSink::set_game_guard(bool suspended, std::string reason) {
+    stats_.game_guard_suspended = suspended;
+    stats_.game_guard_reason = reason.empty() ? std::string("none") : std::move(reason);
+}
+
 bool InputSink::inject(const InputEvent& ev) {
     if (stats_.mode != InputMode::kSink) {
+        ++stats_.events_dropped;
+        return false;
+    }
+    if (stats_.game_guard_suspended) {
         ++stats_.events_dropped;
         return false;
     }
@@ -177,7 +186,16 @@ bool InputSink::platform_inject(const InputEvent& ev) const {
             } else {
                 return false;
             }
-            cg_ev = CGEventCreateMouseEvent(nullptr, cg_type, pt, btn);
+            CGPoint btn_pt = pt;
+            if (ev.x == 0 && ev.y == 0) {
+                CGEventRef cur = CGEventCreate(nullptr);
+                if (cur == nullptr) {
+                    return false;
+                }
+                btn_pt = CGEventGetLocation(cur);
+                CFRelease(cur);
+            }
+            cg_ev = CGEventCreateMouseEvent(nullptr, cg_type, btn_pt, btn);
             break;
         }
         case InputEventType::kMouseScroll:

@@ -202,6 +202,85 @@ final class BidirectionalInputRouterAndTopologyTest {
                 HttpResponse.BodyHandlers.ofString()
             );
             assertEquals(400, badMonitors.statusCode());
+
+            // Toggle sink mode -> sink -> idle, and 400 on invalid mode
+            String sinkBody = Json.stringify(Map.of(
+                "mode", "sink",
+                "peer_node_id", peerId,
+                "display_id", "display-1"
+            ));
+            HttpResponse<String> sinkResp = client.send(
+                HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/topology/sink-toggle"))
+                    .header("Cookie", cookie)
+                    .header(DashboardServer.CSRF_HEADER_NAME, server.getCsrfToken())
+                    .header("Content-Type", "application/json")
+                    .header("Origin", "http://127.0.0.1:" + port)
+                    .POST(HttpRequest.BodyPublishers.ofString(sinkBody))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, sinkResp.statusCode());
+            Map<String, Object> sinkRouter = Json.asMap(Json.parseObject(sinkResp.body()).get("input_router"));
+            assertEquals("sink", sinkRouter.get("local_mode"));
+
+            String idleBody = Json.stringify(Map.of("mode", "idle"));
+            HttpResponse<String> idleResp = client.send(
+                HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/topology/sink-toggle"))
+                    .header("Cookie", cookie)
+                    .header(DashboardServer.CSRF_HEADER_NAME, server.getCsrfToken())
+                    .header("Content-Type", "application/json")
+                    .header("Origin", "http://127.0.0.1:" + port)
+                    .POST(HttpRequest.BodyPublishers.ofString(idleBody))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, idleResp.statusCode());
+            Map<String, Object> idleRouter = Json.asMap(Json.parseObject(idleResp.body()).get("input_router"));
+            assertEquals("idle", idleRouter.get("local_mode"));
+
+            String badModeBody = Json.stringify(Map.of("mode", "invalid_mode"));
+            HttpResponse<String> badModeResp = client.send(
+                HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/topology/sink-toggle"))
+                    .header("Cookie", cookie)
+                    .header(DashboardServer.CSRF_HEADER_NAME, server.getCsrfToken())
+                    .header("Content-Type", "application/json")
+                    .header("Origin", "http://127.0.0.1:" + port)
+                    .POST(HttpRequest.BodyPublishers.ofString(badModeBody))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(400, badModeResp.statusCode());
         }
+    }
+
+    @Test
+    void mergeRemoteSnapshotDropsNodeExceedingMaxMonitorsPerNode() {
+        GlobalSceneGraph graph = new GlobalSceneGraph();
+        String nodeId = "0000000000000002";
+        List<Map<String, Object>> oversized = new java.util.ArrayList<>();
+        for (int i = 0; i < GlobalSceneGraph.MAX_MONITORS_PER_NODE + 1; i++) {
+            oversized.add(new MonitorRect(
+                nodeId,
+                "disp-" + i,
+                "Display " + i,
+                i * 1920,
+                0,
+                1920,
+                1080,
+                i * 500.0,
+                0.0,
+                500.0,
+                300.0,
+                1.0,
+                60,
+                i == 0,
+                false
+            ).toMap());
+        }
+        graph.mergeRemoteSnapshot(Map.of(
+            "revision", 10L,
+            "nodes", Map.of(nodeId, oversized)
+        ));
+        assertTrue(graph.allMonitorsSnapshot().isEmpty());
     }
 }

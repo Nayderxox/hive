@@ -21,6 +21,8 @@ struct InputStats {
     std::string display_id;
     InputMode mode = InputMode::kIdle;
     bool dry_run = true;
+    bool game_guard_suspended = false;
+    std::string game_guard_reason = "none";
     InputEvent last_event{};
 };
 
@@ -36,6 +38,8 @@ public:
         InputMode mode,
         bool dry_run
     );
+
+    void set_game_guard(bool suspended, std::string reason);
 
     bool inject(const InputEvent& ev);
 

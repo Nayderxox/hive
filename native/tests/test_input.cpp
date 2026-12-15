@@ -1,4 +1,5 @@
 #include "hid_keymap.hpp"
+#include "input_capture.hpp"
 #include "input_event.hpp"
 #include "input_sink.hpp"
 #include "udp_input_channel.hpp"
@@ -195,6 +196,113 @@ void test_udp_input_channel_security_and_loopback() {
     expect(opener.open_event_packet(pkts[6].data(), got) && got.dx == 7, "accept seq 7 at edge of 64-packet window");
 }
 
+void test_reverse_hid_and_cmd_ctrl_swap() {
+    expect(hive::input::win_vk_to_hid_usage('A') == 0x04U, "win VK 'A' -> 0x04");
+    expect(hive::input::win_vk_to_hid_usage(0x0DU) == 0x28U, "win VK_RETURN -> 0x28");
+    expect(hive::input::win_vk_to_hid_usage(0xFFFFU) == 0U, "unmapped win VK -> 0");
+
+    expect(hive::input::mac_keycode_to_hid_usage(0x00) == 0x04U, "mac kVK_ANSI_A -> 0x04");
+    expect(hive::input::mac_keycode_to_hid_usage(0x24) == 0x28U, "mac Return -> 0x28");
+    expect(hive::input::mac_keycode_to_hid_usage(-1) == 0U, "unmapped mac keycode -> 0");
+
+    // Roundtrip check
+    for (uint32_t usage = 0x04U; usage <= 0x52U; ++usage) {
+        const uint16_t vk = hive::input::hid_usage_to_win_vk(usage);
+        if (vk != 0U) {
+            expect(hive::input::win_vk_to_hid_usage(vk) == usage, "win VK roundtrip");
+        }
+        const int32_t kc = hive::input::hid_usage_to_mac_keycode(usage);
+        if (kc >= 0) {
+            expect(hive::input::mac_keycode_to_hid_usage(kc) == usage, "mac keycode roundtrip");
+        }
+    }
+
+    expect(hive::input::maybe_swap_cmd_ctrl(0xE0U, false) == 0xE0U, "no swap LCtrl");
+    expect(hive::input::maybe_swap_cmd_ctrl(0xE0U, true) == 0xE3U, "swap LCtrl -> LGui");
+    expect(hive::input::maybe_swap_cmd_ctrl(0xE3U, true) == 0xE0U, "swap LGui -> LCtrl");
+    expect(hive::input::maybe_swap_cmd_ctrl(0xE4U, true) == 0xE7U, "swap RCtrl -> RGui");
+    expect(hive::input::maybe_swap_cmd_ctrl(0xE7U, true) == 0xE4U, "swap RGui -> RCtrl");
+    expect(hive::input::maybe_swap_cmd_ctrl(0x04U, true) == 0x04U, "swap leaves non-modifier unchanged");
+}
+
+void test_game_guard_and_sink_suppression() {
+    expect(hive::input::is_protected_game_process("VALORANT-Win64-Shipping.exe"), "valorant protected");
+    expect(hive::input::is_protected_game_process("cs2.exe"), "cs2 protected");
+    expect(hive::input::is_protected_game_process("EasyAntiCheat_EOS.exe"), "eac protected");
+    expect(!hive::input::is_protected_game_process("notepad.exe"), "notepad not protected");
+    expect(!hive::input::is_protected_game_process("hive-engine.exe"), "hive-engine not protected");
+
+    hive::input::InputSink sink;
+    sink.set_target("peer-1", "display-1", hive::input::InputMode::kSink, true);
+    hive::input::InputEvent ev;
+    ev.type = hive::input::InputEventType::kKeyDown;
+    ev.code = 0x04U;
+
+    sink.set_game_guard(true, "protected_game");
+    expect(!sink.inject(ev), "game guard suspends injection");
+    expect(sink.stats().events_dropped == 1ULL, "game guard increments dropped");
+    expect(sink.stats().game_guard_suspended, "stats reflects game_guard_suspended");
+    expect(sink.stats().game_guard_reason == "protected_game", "stats reflects game_guard_reason");
+
+    sink.set_game_guard(false, "none");
+    expect(sink.inject(ev), "resumes injection after game guard cleared");
+    expect(sink.stats().events_injected == 1ULL, "injected count increments after resume");
+}
+
+void test_udp_reconfigure_epoch_and_tailscale_cgnat() {
+    expect(hive::input::is_allowed_peer_ip("100.64.0.1", false), "Tailscale CGNAT 100.64.0.1 allowed");
+    expect(!hive::input::is_allowed_peer_ip("100.128.0.1", false), "100.128.0.1 outside CGNAT rejected");
+
+    uint8_t key[32];
+    for (size_t i = 0; i < 32; ++i) {
+        key[i] = static_cast<uint8_t>(i + 1U);
+    }
+
+    hive::input::UdpInputChannel ch;
+    expect(ch.configure_keys(key, 5U), "initial configure_keys succeeds");
+
+    hive::input::InputEvent ev;
+    ev.type = hive::input::InputEventType::kMouseMoveAbs;
+    ev.x = 10;
+    ev.y = 20;
+
+    uint8_t pkt1[hive::input::kUdpInputPacketLen]{};
+    uint8_t pkt2[hive::input::kUdpInputPacketLen]{};
+    expect(ch.seal_event_packet(ev, pkt1), "seal pkt1");
+    expect(ch.seal_event_packet(ev, pkt2), "seal pkt2");
+
+    // Reconfigure with same key + same epoch=5 must preserve send_seq_ (next packet seq == 3, not 1!)
+    expect(ch.configure_keys(key, 5U), "same key + same epoch succeeds");
+    uint8_t pkt3[hive::input::kUdpInputPacketLen]{};
+    expect(ch.seal_event_packet(ev, pkt3), "seal pkt3");
+    const uint64_t seq3 = (static_cast<uint64_t>(pkt3[8]) << 56U)
+        | (static_cast<uint64_t>(pkt3[9]) << 48U)
+        | (static_cast<uint64_t>(pkt3[10]) << 40U)
+        | (static_cast<uint64_t>(pkt3[11]) << 32U)
+        | (static_cast<uint64_t>(pkt3[12]) << 24U)
+        | (static_cast<uint64_t>(pkt3[13]) << 16U)
+        | (static_cast<uint64_t>(pkt3[14]) << 8U)
+        | static_cast<uint64_t>(pkt3[15]);
+    expect(seq3 == 3ULL, "same key + same epoch preserves send_seq_ (seq == 3)");
+
+    // Lower epoch with same key must be rejected
+    expect(!ch.configure_keys(key, 4U), "same key + lower epoch rejected");
+
+    // Higher epoch resets send_seq_ to 0 (next sealed packet seq == 1)
+    expect(ch.configure_keys(key, 6U), "same key + higher epoch succeeds");
+    uint8_t pkt_new_epoch[hive::input::kUdpInputPacketLen]{};
+    expect(ch.seal_event_packet(ev, pkt_new_epoch), "seal pkt in new epoch");
+    const uint64_t seq_new = (static_cast<uint64_t>(pkt_new_epoch[8]) << 56U)
+        | (static_cast<uint64_t>(pkt_new_epoch[9]) << 48U)
+        | (static_cast<uint64_t>(pkt_new_epoch[10]) << 40U)
+        | (static_cast<uint64_t>(pkt_new_epoch[11]) << 32U)
+        | (static_cast<uint64_t>(pkt_new_epoch[12]) << 24U)
+        | (static_cast<uint64_t>(pkt_new_epoch[13]) << 16U)
+        | (static_cast<uint64_t>(pkt_new_epoch[14]) << 8U)
+        | static_cast<uint64_t>(pkt_new_epoch[15]);
+    expect(seq_new == 1ULL, "higher epoch resets send_seq_ (seq == 1)");
+}
+
 }  // namespace
 
 int main() {
@@ -202,6 +310,9 @@ int main() {
     test_input_sink_modes();
     test_hid_keymap();
     test_udp_input_channel_security_and_loopback();
+    test_reverse_hid_and_cmd_ctrl_swap();
+    test_game_guard_and_sink_suppression();
+    test_udp_reconfigure_epoch_and_tailscale_cgnat();
     if (failures != 0) {
         std::cerr << failures << " test(s) failed.\n";
         return 1;

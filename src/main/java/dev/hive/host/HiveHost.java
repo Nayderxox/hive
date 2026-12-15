@@ -963,6 +963,24 @@ public final class HiveHost implements AutoCloseable {
         return getTopologySnapshot();
     }
 
+    public Map<String, Object> setInputRouterMode(String mode, String peerNodeId, String displayId)
+        throws IOException {
+        if ("idle".equals(mode)) {
+            inputRouter.setIdle(null);
+        } else if ("sink".equals(mode)) {
+            String targetPeer = (peerNodeId == null || peerNodeId.isBlank())
+                ? String.valueOf(inputRouter.getStateSnapshot().get("local_node_id"))
+                : peerNodeId.trim();
+            String targetDisplay = (displayId == null || displayId.isBlank())
+                ? "display-1"
+                : displayId.trim();
+            inputRouter.activateSink(targetPeer, targetDisplay, null);
+        } else {
+            throw new IllegalArgumentException("mode must be 'idle' or 'sink'");
+        }
+        return getTopologySnapshot();
+    }
+
     public Map<String, Object> testTopologyEdgeCrossing(
         String srcNodeId,
         String srcDisplayId,

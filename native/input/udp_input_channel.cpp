@@ -80,6 +80,10 @@ bool is_allowed_ipv4(uint32_t addr, bool allow_loopback) {
     if (b0 == 192U && b1 == 168U) {
         return true;
     }
+    // Tailscale CGNAT: 100.64.0.0/10
+    if (b0 == 100U && b1 >= 64U && b1 <= 127U) {
+        return true;
+    }
     return false;
 }
 
@@ -139,6 +143,18 @@ bool is_allowed_bind_ip(std::string_view ip, bool allow_loopback) {
     return is_allowed_peer_ip(ip, allow_loopback);
 }
 
+bool is_allowed_sockaddr(const sockaddr_storage& ss, size_t ss_len, bool allow_loopback) {
+    if (ss.ss_family == AF_INET && ss_len >= sizeof(sockaddr_in)) {
+        const auto* addr4 = reinterpret_cast<const sockaddr_in*>(&ss);
+        return is_allowed_ipv4(ntohl(addr4->sin_addr.s_addr), allow_loopback);
+    }
+    if (ss.ss_family == AF_INET6 && ss_len >= sizeof(sockaddr_in6)) {
+        const auto* addr6 = reinterpret_cast<const sockaddr_in6*>(&ss);
+        return is_allowed_ipv6(addr6->sin6_addr.s6_addr, allow_loopback);
+    }
+    return false;
+}
+
 }  // namespace
 
 bool is_allowed_peer_ip(std::string_view ip, bool allow_loopback) {
@@ -192,6 +208,7 @@ void UdpInputChannel::close_socket() {
 #endif
     bound_port_ = 0;
     bound_family_ = 0;
+    allow_loopback_ = false;
     has_peer_ = false;
     peer_addr_.fill(0);
     peer_addr_len_ = 0;
@@ -304,6 +321,7 @@ bool UdpInputChannel::bind_local(
 #endif
 
     bound_family_ = family;
+    allow_loopback_ = allow_loopback;
     if (family == AF_INET) {
         bound_port_ = ntohs(reinterpret_cast<const sockaddr_in*>(&bound_ss)->sin_port);
     } else {
@@ -357,9 +375,17 @@ bool UdpInputChannel::set_peer(std::string_view peer_ip, uint16_t peer_port, boo
     return true;
 }
 
-void UdpInputChannel::configure_keys(const uint8_t key[32], uint32_t session_epoch) {
+bool UdpInputChannel::configure_keys(const uint8_t key[32], uint32_t session_epoch) {
     if (key == nullptr) {
-        return;
+        return false;
+    }
+    if (has_keys_ && hive::ipc::ct_equal(key_.data(), key, 32U)) {
+        if (session_epoch < session_epoch_) {
+            return false;
+        }
+        if (session_epoch == session_epoch_) {
+            return true;
+        }
     }
     std::memcpy(key_.data(), key, 32U);
     has_keys_ = true;
@@ -367,6 +393,7 @@ void UdpInputChannel::configure_keys(const uint8_t key[32], uint32_t session_epo
     send_seq_ = 0;
     recv_max_seq_ = 0;
     recv_bitmap_ = 0;
+    return true;
 }
 
 bool UdpInputChannel::seal_event_packet(const InputEvent& ev, uint8_t out_packet[kUdpInputPacketLen]) {
@@ -520,7 +547,10 @@ bool UdpInputChannel::recv_event(InputEvent& out) {
         reinterpret_cast<sockaddr*>(&src),
         &src_len
     );
-    if (recvd != static_cast<int>(kUdpInputPacketLen)) {
+    if (recvd != static_cast<int>(kUdpInputPacketLen) || src_len <= 0) {
+        return false;
+    }
+    if (!is_allowed_sockaddr(src, static_cast<size_t>(src_len), allow_loopback_)) {
         return false;
     }
 #else
@@ -534,6 +564,9 @@ bool UdpInputChannel::recv_event(InputEvent& out) {
         &src_len
     );
     if (recvd != static_cast<ssize_t>(kUdpInputPacketLen)) {
+        return false;
+    }
+    if (!is_allowed_sockaddr(src, static_cast<size_t>(src_len), allow_loopback_)) {
         return false;
     }
 #endif

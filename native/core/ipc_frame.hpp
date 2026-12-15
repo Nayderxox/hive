@@ -25,6 +25,7 @@ inline constexpr uint16_t kMsgInputTargetAck = 0x0043U;
 inline constexpr uint16_t kMsgInputStatsReq = 0x0044U;
 inline constexpr uint16_t kMsgInputStatsResp = 0x0045U;
 inline constexpr uint16_t kMsgInputUdpConfigure = 0x0046U;
+inline constexpr uint16_t kMsgInputGameGuardStatus = 0x0047U;
 inline constexpr uint16_t kMsgError = 0x00FFU;
 
 inline constexpr uint16_t kFlagAckRequired = 0x0001U;

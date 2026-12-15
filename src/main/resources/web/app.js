@@ -407,8 +407,87 @@ document.getElementById("btnSendFile").addEventListener("click", sendFile);
 document.getElementById("btnBench").addEventListener("click", runBench);
 document.getElementById("btnSetIp").addEventListener("click", () => saveProtectedField("peer_ip", "peerIp", "peer_ip_configured"));
 document.getElementById("btnTopoRefresh").addEventListener("click", () => refreshTopology());
+document.getElementById("btnTopoSave").addEventListener("click", () => saveTopologyLayout());
+document.getElementById("btnSinkToggle").addEventListener("click", () => toggleSinkMode());
+
+let topoRects = [];
+let topoRouter = {};
+let topoDragging = false;
+
+function snapCoordMm(val, size, others, isX) {
+  const SNAP_MM = 15;
+  let best = val;
+  let bestDist = SNAP_MM + 1;
+  for (const o of others) {
+    const oStart = isX ? o.origin_x_mm : o.origin_y_mm;
+    const oSize = isX ? o.physical_width_mm : o.physical_height_mm;
+    const oEnd = oStart + oSize;
+    const candidates = [
+      { target: oStart, cur: val },
+      { target: oEnd, cur: val },
+      { target: oStart - size, cur: val },
+      { target: oEnd - size, cur: val }
+    ];
+    for (const c of candidates) {
+      const d = Math.abs(c.cur - c.target);
+      if (d <= SNAP_MM && d < bestDist) {
+        bestDist = d;
+        best = c.target;
+      }
+    }
+  }
+  return best;
+}
+
+async function saveTopologyLayout() {
+  if (!topoRects.length) {
+    return;
+  }
+  const byNode = {};
+  for (const r of topoRects) {
+    if (!byNode[r.node_id]) {
+      byNode[r.node_id] = [];
+    }
+    byNode[r.node_id].push(r);
+  }
+  try {
+    for (const nodeId of Object.keys(byNode)) {
+      await api("/api/topology/monitors", "POST", {
+        node_id: nodeId,
+        monitors: byNode[nodeId]
+      });
+    }
+    toast("Topology layout saved", false, true);
+    await refreshTopology();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function toggleSinkMode() {
+  const currentMode = topoRouter.local_mode || "idle";
+  const nextMode = currentMode === "sink" ? "idle" : "sink";
+  const localId = topoRouter.local_node_id || "";
+  const remoteRect = topoRects.find((r) => r.node_id && r.node_id !== localId);
+  const peerNodeId = remoteRect ? remoteRect.node_id : localId;
+  const displayId = topoRouter.active_display_id || "display-1";
+  try {
+    await api("/api/topology/sink-toggle", "POST", {
+      mode: nextMode,
+      peer_node_id: peerNodeId,
+      display_id: displayId
+    });
+    toast(`Input router set to ${nextMode}`, false, true);
+    await refreshTopology();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
 
 async function refreshTopology() {
+  if (topoDragging) {
+    return;
+  }
   const canvas = document.getElementById("topoCanvas");
   const summary = document.getElementById("topoSummary");
   const modePill = document.getElementById("topoModePill");
@@ -420,15 +499,17 @@ async function refreshTopology() {
     const router = topo.input_router || {};
     const graph = topo.scene_graph || {};
     const nodes = graph.nodes || {};
+    topoRouter = router;
     modePill.textContent = router.local_mode || "idle";
 
     const rects = [];
     for (const nodeId of Object.keys(nodes)) {
       const list = Array.isArray(nodes[nodeId]) ? nodes[nodeId] : [];
       for (const r of list) {
-        rects.push(r);
+        rects.push(Object.assign({}, r));
       }
     }
+    topoRects = rects;
 
     canvas.replaceChildren();
     if (!rects.length) {
@@ -462,6 +543,56 @@ async function refreshTopology() {
       el.style.height = Math.max(30, r.physical_height_mm * scale) + "px";
       const label = (r.name || r.display_id) + " (" + Math.round(r.physical_width_mm) + "x" + Math.round(r.physical_height_mm) + "mm)";
       el.textContent = label;
+
+      let dragStartX = 0;
+      let dragStartY = 0;
+      let origXMm = r.origin_x_mm;
+      let origYMm = r.origin_y_mm;
+      let activeDrag = false;
+
+      el.addEventListener("pointerdown", (e) => {
+        activeDrag = true;
+        topoDragging = true;
+        dragStartX = e.clientX;
+        dragStartY = e.clientY;
+        origXMm = r.origin_x_mm;
+        origYMm = r.origin_y_mm;
+        el.classList.add("dragging");
+        if (el.setPointerCapture) {
+          el.setPointerCapture(e.pointerId);
+        }
+      });
+
+      el.addEventListener("pointermove", (e) => {
+        if (!activeDrag) {
+          return;
+        }
+        const dxMm = (e.clientX - dragStartX) / scale;
+        const dyMm = (e.clientY - dragStartY) / scale;
+        const others = topoRects.filter((o) => o !== r);
+        const snappedX = snapCoordMm(origXMm + dxMm, r.physical_width_mm, others, true);
+        const snappedY = snapCoordMm(origYMm + dyMm, r.physical_height_mm, others, false);
+        r.origin_x_mm = Math.round(snappedX * 10) / 10;
+        r.origin_y_mm = Math.round(snappedY * 10) / 10;
+        el.style.left = (12 + (r.origin_x_mm - minX) * scale) + "px";
+        el.style.top = (12 + (r.origin_y_mm - minY) * scale) + "px";
+      });
+
+      const endDrag = (e) => {
+        if (!activeDrag) {
+          return;
+        }
+        activeDrag = false;
+        topoDragging = false;
+        el.classList.remove("dragging");
+        const moved = Math.abs(e.clientX - dragStartX) > 2 || Math.abs(e.clientY - dragStartY) > 2;
+        if (moved) {
+          saveTopologyLayout();
+        }
+      };
+
+      el.addEventListener("pointerup", endDrag);
+      el.addEventListener("pointercancel", endDrag);
       canvas.appendChild(el);
     }
 

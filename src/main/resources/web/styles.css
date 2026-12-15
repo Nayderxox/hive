@@ -134,6 +134,13 @@ label.chk {
   color: var(--text);
   box-sizing: border-box;
   overflow: hidden;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+.topo-monitor.dragging {
+  cursor: grabbing;
+  border-color: var(--warn);
 }
 .topo-monitor.active {
   border-color: var(--ok);

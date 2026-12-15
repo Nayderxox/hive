@@ -3,6 +3,7 @@ package dev.hive;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -381,6 +382,25 @@ final class IpcFrameAndSupervisorTest {
                 Thread.sleep(20L);
             }
             assertEquals(1L, injected, "Sink engine must decrypt and inject UDP input event");
+
+            Map<String, Object> gg = sinkSup.getGameGuardStatus(1000L);
+            assertNotNull(gg.get("platform"));
+            assertTrue(gg.get("accessibility_granted") instanceof Boolean);
+            assertTrue(gg.get("game_guard_suspended") instanceof Boolean);
+            assertNotNull(gg.get("reason"));
+
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> capSup.configureUdpInput(
+                    keys.sessionIdHex(),
+                    "127.0.0.1",
+                    0,
+                    "8.8.8.8",
+                    sinkPort,
+                    2L,
+                    true
+                )
+            );
         }
     }
 }

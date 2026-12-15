@@ -30,8 +30,10 @@ public:
     // and loopback (unless allow_loopback=true).
     bool set_peer(std::string_view peer_ip, uint16_t peer_port, bool allow_loopback);
 
-    // Configures the 32-byte ChaCha20-Poly1305 key and session epoch, resetting sequence/replay state.
-    void configure_keys(const uint8_t key[32], uint32_t session_epoch);
+    // Configures the 32-byte ChaCha20-Poly1305 key and session epoch.
+    // Returns false if key is null or if the same key attempts a session_epoch rollback.
+    // Same key + same epoch preserves send_seq_ and replay state to prevent nonce reuse.
+    bool configure_keys(const uint8_t key[32], uint32_t session_epoch);
 
     void clear_keys();
     void close_socket();
@@ -65,6 +67,7 @@ private:
 
     uint16_t bound_port_ = 0;
     int bound_family_ = 0;
+    bool allow_loopback_ = false;
     bool has_peer_ = false;
     std::array<uint8_t, 128> peer_addr_{};
     int peer_addr_len_ = 0;

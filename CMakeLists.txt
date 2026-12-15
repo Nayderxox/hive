@@ -26,17 +26,29 @@ if(WIN32)
     target_link_libraries(hive_core PUBLIC ws2_32)
 endif()
 
-add_library(hive_input STATIC
+set(HIVE_INPUT_SOURCES
+    native/input/game_guard.cpp
     native/input/hid_keymap.cpp
     native/input/input_event.cpp
     native/input/input_sink.cpp
     native/input/udp_input_channel.cpp
 )
+if(APPLE)
+    list(APPEND HIVE_INPUT_SOURCES native/platform/mac/mac_input.cpp)
+elseif(WIN32)
+    list(APPEND HIVE_INPUT_SOURCES native/platform/win/win_input.cpp)
+else()
+    list(APPEND HIVE_INPUT_SOURCES native/platform/linux/linux_input.cpp)
+endif()
+
+add_library(hive_input STATIC
+    ${HIVE_INPUT_SOURCES}
+)
 target_include_directories(hive_input PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/native/input)
 target_link_libraries(hive_input PUBLIC hive_core)
 hive_apply_warnings(hive_input)
 if(APPLE)
-    target_link_libraries(hive_input PUBLIC "-framework CoreGraphics" "-framework CoreFoundation")
+    target_link_libraries(hive_input PUBLIC "-framework ApplicationServices" "-framework CoreGraphics" "-framework CoreFoundation")
 elseif(WIN32)
     target_link_libraries(hive_input PUBLIC user32)
 endif()
@@ -44,7 +56,7 @@ endif()
 add_executable(hive-engine
     native/core/main.cpp
 )
-target_link_libraries(hive-engine PRIVATE hive_core hive_input)
+target_link_libraries(hive-engine PRIVATE hive_input)
 hive_apply_warnings(hive-engine)
 
 enable_testing()

@@ -255,11 +255,16 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("session_id", validSessionId);
         if (bindIp != null && !bindIp.isBlank()) {
-            body.put("bind_ip", Security.validateCliLabel(bindIp, "bind_ip", false));
+            String trimmedBind = bindIp.trim();
+            if ("0.0.0.0".equals(trimmedBind) || "::".equals(trimmedBind)) {
+                body.put("bind_ip", trimmedBind);
+            } else {
+                body.put("bind_ip", Security.validateIpAddress(trimmedBind, false, true, allowLoopback));
+            }
         }
         body.put("listen_port", listenPort);
         if (peerIp != null && !peerIp.isBlank()) {
-            body.put("peer_ip", Security.validateCliLabel(peerIp, "peer_ip", false));
+            body.put("peer_ip", Security.validateIpAddress(peerIp.trim(), false, true, allowLoopback));
         }
         body.put("peer_port", peerPort);
         body.put("session_epoch", sessionEpoch);
@@ -312,6 +317,24 @@ public final class NativeEngineSupervisor implements AutoCloseable {
             IpcFrame resp = IpcFrame.readFrom(ch, deadline);
             if (resp.type() != IpcMessageType.INPUT_STATS_RESP) {
                 throw new IOException("Unexpected INPUT_STATS_RESP type=" + resp.type());
+            }
+            Map<String, Object> parsed = Json.parseObject(new String(resp.payload(), StandardCharsets.UTF_8));
+            return new LinkedHashMap<>(parsed);
+        }
+    }
+
+    public Map<String, Object> getGameGuardStatus(long timeoutMs) throws IOException {
+        if (timeoutMs <= 0L) {
+            throw new IllegalArgumentException("timeoutMs must be positive");
+        }
+        synchronized (ioLock) {
+            SocketChannel ch = requireReadyChannel();
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+            new IpcFrame(IpcMessageType.INPUT_GAME_GUARD_STATUS, IpcMessageType.FLAG_ACK_REQUIRED, new byte[0])
+                .writeTo(ch, deadline);
+            IpcFrame resp = IpcFrame.readFrom(ch, deadline);
+            if (resp.type() != IpcMessageType.INPUT_GAME_GUARD_STATUS) {
+                throw new IOException("Unexpected INPUT_GAME_GUARD_STATUS type=" + resp.type());
             }
             Map<String, Object> parsed = Json.parseObject(new String(resp.payload(), StandardCharsets.UTF_8));
             return new LinkedHashMap<>(parsed);

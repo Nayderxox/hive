@@ -16,6 +16,7 @@ import java.util.Optional;
 public final class GlobalSceneGraph {
     public static final double EDGE_TOLERANCE_MM = 15.0;
     public static final int MAX_MONITORS_PER_NODE = 32;
+    public static final int MAX_NODES = 64;
 
     public record EdgeCrossingResult(
         String targetNodeId,
@@ -179,9 +180,15 @@ public final class GlobalSceneGraph {
         Map<String, Object> nodesRaw = Json.asMap(remote.get("nodes"));
         Map<String, List<MonitorRect>> next = new LinkedHashMap<>();
         for (var entry : nodesRaw.entrySet()) {
+            if (next.size() >= MAX_NODES) {
+                break;
+            }
             String validId = Security.validateNodeId(entry.getKey());
             Object val = entry.getValue();
             if (!(val instanceof List<?> rawList)) {
+                continue;
+            }
+            if (rawList.size() > MAX_MONITORS_PER_NODE) {
                 continue;
             }
             List<MonitorRect> rects = new ArrayList<>(rawList.size());

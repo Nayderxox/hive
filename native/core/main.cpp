@@ -1,4 +1,5 @@
 #include "hmac_sha256.hpp"
+#include "input_capture.hpp"
 #include "input_event.hpp"
 #include "input_sink.hpp"
 #include "ipc_frame.hpp"
@@ -22,6 +23,7 @@
 #endif
 #include <winsock2.h>
 #else
+#include <cerrno>
 #include <poll.h>
 #endif
 
@@ -211,7 +213,7 @@ void wait_ipc_or_udp(uintptr_t ipc_handle, uintptr_t udp_handle, bool& ipc_ready
     }
     ipc_ready = (fds[0].revents & (POLLRDNORM | POLLHUP | POLLERR)) != 0;
     if (nfds > 1) {
-        udp_ready = (fds[1].revents & POLLRDNORM) != 0;
+        udp_ready = (fds[1].revents & (POLLRDNORM | POLLERR)) != 0;
     }
 #else
     struct pollfd fds[2]{};
@@ -225,13 +227,21 @@ void wait_ipc_or_udp(uintptr_t ipc_handle, uintptr_t udp_handle, bool& ipc_ready
         ++nfds;
     }
     const int rc = ::poll(fds, nfds, -1);
-    if (rc <= 0) {
+    if (rc < 0) {
+        if (errno == EINTR) {
+            ipc_ready = false;
+            udp_ready = false;
+            return;
+        }
         ipc_ready = true;
+        return;
+    }
+    if (rc == 0) {
         return;
     }
     ipc_ready = (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0;
     if (nfds > 1) {
-        udp_ready = (fds[1].revents & POLLIN) != 0;
+        udp_ready = (fds[1].revents & (POLLIN | POLLERR)) != 0;
     }
 #endif
 }
@@ -337,6 +347,7 @@ int main(int argc, char** argv) {
 
     const uint32_t pid = hive::ipc::current_pid();
     hive::input::InputSink input_sink;
+    hive::input::PlatformInputCapture input_capture;
     hive::input::UdpInputChannel udp_channel;
     SessionKeyStore key_store;
 
@@ -351,8 +362,10 @@ int main(int argc, char** argv) {
 
         if (udp_ready) {
             hive::input::InputEvent udp_ev;
-            while (udp_channel.recv_event(udp_ev)) {
+            int drained = 0;
+            while (drained < 64 && udp_channel.recv_event(udp_ev)) {
                 input_sink.inject(udp_ev);
+                ++drained;
             }
         }
 
@@ -437,6 +450,7 @@ int main(int argc, char** argv) {
             std::string display_id = extract_json_string(json, "display_id");
             std::string mode_str = extract_json_string(json, "mode");
             bool dry_run = extract_json_bool(json, "dry_run", true);
+            bool swap_cmd_ctrl = extract_json_bool(json, "swap_cmd_ctrl", false);
 
             hive::input::InputMode mode = hive::input::InputMode::kIdle;
             if (!hive::input::parse_input_mode(mode_str, mode)) {
@@ -444,6 +458,20 @@ int main(int argc, char** argv) {
                     break;
                 }
                 continue;
+            }
+
+            if (mode == hive::input::InputMode::kCapture && !dry_run) {
+                if (input_capture.is_running()) {
+                    input_capture.set_swap_cmd_ctrl(swap_cmd_ctrl);
+                } else {
+                    input_capture.start(swap_cmd_ctrl, [&udp_channel](const hive::input::InputEvent& ev) {
+                        if (udp_channel.has_peer()) {
+                            udp_channel.send_event(ev);
+                        }
+                    });
+                }
+            } else {
+                input_capture.stop();
             }
 
             input_sink.set_target(target_node_id, display_id, mode, dry_run);
@@ -496,6 +524,7 @@ int main(int argc, char** argv) {
             if (!peer_ip.empty() || peer_port_raw > 0ULL) {
                 if (!udp_channel.set_peer(peer_ip, static_cast<uint16_t>(peer_port_raw), allow_loopback)) {
                     udp_channel.close_socket();
+                    udp_channel.clear_keys();
                     if (!send_error(client, "Invalid or disallowed UDP peer endpoint")) {
                         break;
                     }
@@ -503,7 +532,12 @@ int main(int argc, char** argv) {
                 }
             }
 
-            udp_channel.configure_keys(key_store.input_key.data(), static_cast<uint32_t>(epoch_raw));
+            if (!udp_channel.configure_keys(key_store.input_key.data(), static_cast<uint32_t>(epoch_raw))) {
+                if (!send_error(client, "Rejected UDP session_epoch rollback")) {
+                    break;
+                }
+                continue;
+            }
 
             hive::ipc::IpcFrame ack;
             ack.type = hive::ipc::kMsgInputTargetAck;
@@ -552,9 +586,30 @@ int main(int argc, char** argv) {
                 + ",\"active_target\":\"" + escape_json_string(st.active_target)
                 + "\",\"display_id\":\"" + escape_json_string(st.display_id)
                 + "\",\"events_injected\":" + std::to_string(st.events_injected)
-                + ",\"events_dropped\":" + std::to_string(st.events_dropped) + "}";
+                + ",\"events_dropped\":" + std::to_string(st.events_dropped)
+                + ",\"game_guard_suspended\":" + std::string(st.game_guard_suspended ? "true" : "false")
+                + ",\"game_guard_reason\":\"" + escape_json_string(st.game_guard_reason) + "\"}";
             hive::ipc::IpcFrame resp;
             resp.type = hive::ipc::kMsgInputStatsResp;
+            resp.flags = 0;
+            resp.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(resp, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgInputGameGuardStatus) {
+            const hive::input::GameGuardStatus gg = hive::input::probe_platform_game_guard();
+            input_sink.set_game_guard(gg.game_guard_suspended, gg.reason);
+            const std::string body = "{\"platform\":\""
+                + escape_json_string(gg.platform)
+                + "\",\"accessibility_granted\":" + std::string(gg.accessibility_granted ? "true" : "false")
+                + ",\"game_guard_suspended\":" + std::string(gg.game_guard_suspended ? "true" : "false")
+                + ",\"reason\":\"" + escape_json_string(gg.reason)
+                + "\",\"foreground_process\":\"" + escape_json_string(gg.foreground_process) + "\"}";
+            hive::ipc::IpcFrame resp;
+            resp.type = hive::ipc::kMsgInputGameGuardStatus;
             resp.flags = 0;
             resp.payload.assign(body.begin(), body.end());
             if (!client.send_frame(resp, 2000)) {
@@ -568,6 +623,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    input_capture.stop();
     udp_channel.clear_keys();
     udp_channel.close_socket();
     key_store.clear();

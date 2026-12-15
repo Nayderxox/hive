@@ -303,6 +303,11 @@ public final class DashboardServer implements AutoCloseable {
                     ScreenEdge.fromWire(requireString(body, "edge")),
                     Json.asDouble(body.get("norm_pos"), 0.5)
                 );
+                case "/api/topology/sink-toggle" -> responsePayload = host.setInputRouterMode(
+                    requireString(body, "mode"),
+                    optionalString(body, "peer_node_id"),
+                    optionalString(body, "display_id")
+                );
                 default -> {
                     sendJson(exchange, Map.of("error", "Not found"), 404);
                     return;
