@@ -23,6 +23,11 @@ jobs:
           distribution: temurin
           java-version: "21"
           cache: maven
+      - name: Build native hive-engine and run CTest
+        run: |
+          cmake -S . -B native/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build native/build --config Release
+          ctest --test-dir native/build --output-on-failure -C Release
       - name: Build, static analysis (Checkstyle, SpotBugs, JaCoCo), package JAR, and run JUnit 5 suites
         run: mvn -B clean verify
       - name: Smoke-test CLI entrypoint (--version & --help)

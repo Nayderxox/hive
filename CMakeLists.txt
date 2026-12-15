@@ -1,0 +1,40 @@
+cmake_minimum_required(VERSION 3.22)
+project(hive_engine VERSION 3.0.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+function(hive_apply_warnings target_name)
+    if(MSVC)
+        target_compile_options(${target_name} PRIVATE /W4 /permissive-)
+        target_compile_definitions(${target_name} PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+    else()
+        target_compile_options(${target_name} PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+endfunction()
+
+add_library(hive_core STATIC
+    native/core/hmac_sha256.cpp
+    native/core/ipc_frame.cpp
+    native/core/unix_ipc_client.cpp
+)
+target_include_directories(hive_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/native/core)
+hive_apply_warnings(hive_core)
+if(WIN32)
+    target_link_libraries(hive_core PUBLIC ws2_32)
+endif()
+
+add_executable(hive-engine
+    native/core/main.cpp
+)
+target_link_libraries(hive-engine PRIVATE hive_core)
+hive_apply_warnings(hive-engine)
+
+enable_testing()
+add_executable(hive_core_tests
+    native/tests/test_core.cpp
+)
+target_link_libraries(hive_core_tests PRIVATE hive_core)
+hive_apply_warnings(hive_core_tests)
+add_test(NAME hive_core_tests COMMAND hive_core_tests)

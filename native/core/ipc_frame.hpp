@@ -1,0 +1,46 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace hive::ipc {
+
+inline constexpr uint32_t kIpcMagic = 0x48495043U;  // "HIPC"
+inline constexpr size_t kHeaderLen = 12;
+inline constexpr uint32_t kMaxPayloadBytes = 1024U * 1024U;
+
+inline constexpr uint16_t kMsgAuthChallenge = 0x0001U;
+inline constexpr uint16_t kMsgAuthResponse = 0x0002U;
+inline constexpr uint16_t kMsgAuthOk = 0x0003U;
+inline constexpr uint16_t kMsgPing = 0x0010U;
+inline constexpr uint16_t kMsgPong = 0x0011U;
+inline constexpr uint16_t kMsgSessionKeysPush = 0x0020U;
+inline constexpr uint16_t kMsgSessionKeysAck = 0x0021U;
+inline constexpr uint16_t kMsgShutdown = 0x0030U;
+inline constexpr uint16_t kMsgError = 0x00FFU;
+
+inline constexpr uint16_t kFlagAckRequired = 0x0001U;
+inline constexpr uint16_t kFlagError = 0x0002U;
+
+struct IpcHeader {
+    uint16_t type = 0;
+    uint16_t flags = 0;
+    uint32_t length = 0;
+};
+
+struct IpcFrame {
+    uint16_t type = 0;
+    uint16_t flags = 0;
+    std::vector<uint8_t> payload;
+};
+
+void encode_header(uint16_t type, uint16_t flags, uint32_t length, uint8_t out[kHeaderLen]);
+
+bool decode_header(const uint8_t in[kHeaderLen], IpcHeader& out);
+
+bool serialize_frame(const IpcFrame& frame, std::vector<uint8_t>& out);
+
+bool deserialize_frame(const std::vector<uint8_t>& bytes, IpcFrame& out);
+
+}  // namespace hive::ipc

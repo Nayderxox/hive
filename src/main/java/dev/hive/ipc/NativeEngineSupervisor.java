@@ -1,0 +1,431 @@
+package dev.hive.ipc;
+
+import dev.hive.protocol.SessionKeyExchange;
+import dev.hive.security.SecureFiles;
+import dev.hive.security.Security;
+import dev.hive.util.Json;
+import dev.hive.util.ProcessUtil;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.SocketTimeoutException;
+import java.net.StandardProtocolFamily;
+import java.net.UnixDomainSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.Selector;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.InvalidKeyException;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayDeque;
+import java.util.Arrays;
+import java.util.Deque;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+
+/**
+ * Supervises the isolated C++20 {@code hive-engine} child process over an owner-only
+ * {@code AF_UNIX} domain socket with stdin secret delivery and HMAC-SHA256 authentication.
+ */
+public final class NativeEngineSupervisor implements AutoCloseable {
+    private static final long[] DEFAULT_RESTART_BACKOFF_MS = {100L, 250L, 500L, 1000L, 2000L};
+    private static final int MAX_UNIX_PATH_BYTES = 96;
+    private static final int MAX_CRASHES_IN_WINDOW = 5;
+    private static final long CRASH_WINDOW_NANOS = 60_000_000_000L;
+    private static final long HANDSHAKE_TIMEOUT_MS = 2000L;
+    private static final long WATCHDOG_INTERVAL_MS = 1500L;
+    private static final byte[] AUTH_DOMAIN = "HIVE-IPC-AUTH-V1".getBytes(StandardCharsets.US_ASCII);
+
+    private final Path explicitBinaryPath;
+    private final Path runDir;
+    private final long[] restartBackoffMs;
+    private final AtomicReference<EngineState> state = new AtomicReference<>(EngineState.STOPPED);
+    private final AtomicInteger restartCount = new AtomicInteger(0);
+    private final Object ioLock = new Object();
+    private final Deque<Long> crashTimestampsNanos = new ArrayDeque<>();
+
+    private volatile boolean stopping = false;
+    private Process childProcess;
+    private ServerSocketChannel serverChannel;
+    private final AtomicReference<SocketChannel> clientChannel = new AtomicReference<>();
+    private Path activeSocketPath;
+    private CountDownLatch watchdogStopLatch;
+    private Thread watchdogThread;
+
+    public NativeEngineSupervisor() {
+        this(null, defaultRunDir(), DEFAULT_RESTART_BACKOFF_MS);
+    }
+
+    public NativeEngineSupervisor(Path explicitBinaryPath, Path runDir, long[] restartBackoffMs) {
+        this.explicitBinaryPath = explicitBinaryPath;
+        this.runDir = Objects.requireNonNull(runDir, "runDir");
+        long[] backoff = (restartBackoffMs == null || restartBackoffMs.length == 0)
+            ? DEFAULT_RESTART_BACKOFF_MS
+            : restartBackoffMs.clone();
+        this.restartBackoffMs = backoff;
+    }
+
+    public synchronized void start() throws IOException {
+        EngineState cur = state.get();
+        if (cur == EngineState.READY || cur == EngineState.STARTING) {
+            return;
+        }
+        stopping = false;
+        crashTimestampsNanos.clear();
+        state.set(EngineState.STARTING);
+        try {
+            launchAndAuthenticate();
+            state.set(EngineState.READY);
+        } catch (IOException | RuntimeException e) {
+            cleanupActiveResources();
+            state.set(EngineState.STOPPED);
+            throw e;
+        }
+
+        CountDownLatch stopLatch = new CountDownLatch(1);
+        this.watchdogStopLatch = stopLatch;
+        Thread wd = new Thread(() -> runWatchdog(stopLatch), "hive-engine-watchdog");
+        wd.setDaemon(true);
+        wd.start();
+        this.watchdogThread = wd;
+    }
+
+    public synchronized void stop() {
+        stopping = true;
+        CountDownLatch latch = this.watchdogStopLatch;
+        if (latch != null) {
+            latch.countDown();
+            this.watchdogStopLatch = null;
+        }
+        Thread wd = this.watchdogThread;
+        if (wd != null && wd != Thread.currentThread()) {
+            try {
+                wd.join(2000L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            this.watchdogThread = null;
+        }
+
+        synchronized (ioLock) {
+            SocketChannel ch = this.clientChannel.get();
+            if (ch != null && ch.isOpen()) {
+                try {
+                    long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500L);
+                    new IpcFrame(IpcMessageType.SHUTDOWN, 0, new byte[0]).writeTo(ch, deadline);
+                } catch (IOException ignored) {
+                    /* best-effort graceful shutdown */
+                }
+            }
+            cleanupActiveResources();
+        }
+        state.set(EngineState.STOPPED);
+    }
+
+    @Override
+    public void close() {
+        stop();
+    }
+
+    public EngineState getState() {
+        return state.get();
+    }
+
+    public int getRestartCount() {
+        return restartCount.get();
+    }
+
+    public Path getActiveSocketPath() {
+        return activeSocketPath;
+    }
+
+    public Optional<ProcessHandle> childHandle() {
+        Process p = this.childProcess;
+        return p != null ? Optional.of(p.toHandle()) : Optional.empty();
+    }
+
+    public long ping(long timeoutMs) throws IOException {
+        if (timeoutMs <= 0L) {
+            throw new IllegalArgumentException("timeoutMs must be positive");
+        }
+        synchronized (ioLock) {
+            SocketChannel ch = requireReadyChannel();
+            long startNanos = System.nanoTime();
+            long deadline = startNanos + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+            byte[] payload = ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN).putLong(startNanos).array();
+            new IpcFrame(IpcMessageType.PING, IpcMessageType.FLAG_ACK_REQUIRED, payload).writeTo(ch, deadline);
+            IpcFrame resp = IpcFrame.readFrom(ch, deadline);
+            long endNanos = System.nanoTime();
+            if (resp.type() != IpcMessageType.PONG || resp.payload().length != 12) {
+                throw new IOException("Unexpected PONG response type=" + resp.type() + " len=" + resp.payload().length);
+            }
+            long echoed = ByteBuffer.wrap(resp.payload(), 0, 8).order(ByteOrder.BIG_ENDIAN).getLong();
+            if (echoed != startNanos) {
+                throw new IOException("PONG timestamp mismatch");
+            }
+            return Math.max(1L, endNanos - startNanos);
+        }
+    }
+
+    public void pushSessionKeys(String peerNodeId, SessionKeyExchange.SessionKeys keys) throws IOException {
+        String validPeerId = Security.validateNodeId(peerNodeId);
+        Objects.requireNonNull(keys, "keys");
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("peer_node_id", validPeerId);
+        body.put("session_id", keys.sessionIdHex());
+        body.put("media_key_hex", Security.bytesToHex(keys.mediaKey32()));
+        body.put("input_key_hex", Security.bytesToHex(keys.inputKey32()));
+        byte[] jsonBytes = Json.stringify(body).getBytes(StandardCharsets.UTF_8);
+
+        synchronized (ioLock) {
+            SocketChannel ch = requireReadyChannel();
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HANDSHAKE_TIMEOUT_MS);
+            new IpcFrame(IpcMessageType.SESSION_KEYS_PUSH, IpcMessageType.FLAG_ACK_REQUIRED, jsonBytes)
+                .writeTo(ch, deadline);
+            IpcFrame ack = IpcFrame.readFrom(ch, deadline);
+            if (ack.type() != IpcMessageType.SESSION_KEYS_ACK) {
+                throw new IOException("Unexpected SESSION_KEYS_ACK type=" + ack.type());
+            }
+            String ackSessionId = new String(ack.payload(), StandardCharsets.UTF_8);
+            if (!keys.sessionIdHex().equals(ackSessionId)) {
+                throw new IOException("SESSION_KEYS_ACK session_id mismatch");
+            }
+        }
+    }
+
+    public static void authenticateServerChannel(SocketChannel channel, byte[] ipcSecret, long deadlineNanos)
+        throws IOException {
+        byte[] challenge = Security.randomBytes(32);
+        new IpcFrame(IpcMessageType.AUTH_CHALLENGE, 0, challenge).writeTo(channel, deadlineNanos);
+        IpcFrame resp = IpcFrame.readFrom(channel, deadlineNanos);
+        if (resp.type() != IpcMessageType.AUTH_RESPONSE || resp.payload().length != 32) {
+            throw new SecurityException("Invalid IPC AUTH_RESPONSE frame");
+        }
+        byte[] expectedMac = computeAuthMac(ipcSecret, challenge);
+        if (!MessageDigest.isEqual(expectedMac, resp.payload())) {
+            throw new SecurityException("IPC AUTH_RESPONSE HMAC verification failed");
+        }
+        new IpcFrame(IpcMessageType.AUTH_OK, 0, new byte[0]).writeTo(channel, deadlineNanos);
+    }
+
+    static byte[] computeAuthMac(byte[] ipcSecret, byte[] challenge) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(ipcSecret, "HmacSHA256"));
+            mac.update(AUTH_DOMAIN);
+            mac.update(challenge);
+            return mac.doFinal();
+        } catch (NoSuchAlgorithmException | InvalidKeyException e) {
+            throw new IllegalStateException("HmacSHA256 unavailable", e);
+        }
+    }
+
+    private SocketChannel requireReadyChannel() throws IOException {
+        SocketChannel ch = this.clientChannel.get();
+        if (state.get() != EngineState.READY || ch == null || !ch.isOpen()) {
+            throw new IOException("hive-engine IPC channel is not ready (state=" + state.get() + ")");
+        }
+        return ch;
+    }
+
+    private void launchAndAuthenticate() throws IOException {
+        Path binary = NativeEngineLocator.find(explicitBinaryPath)
+            .orElseThrow(() -> new IOException("hive-engine binary not found"));
+        Path sockPath = allocateSocketPath();
+        Files.deleteIfExists(sockPath);
+
+        ServerSocketChannel server = ServerSocketChannel.open(StandardProtocolFamily.UNIX);
+        Process proc = null;
+        SocketChannel client = null;
+        byte[] ipcSecret = Security.randomBytes(32);
+        try {
+            server.bind(UnixDomainSocketAddress.of(sockPath));
+            SecureFiles.setOwnerOnlyPermissions(sockPath, false);
+            server.configureBlocking(false);
+
+            ProcessBuilder pb = new ProcessBuilder(
+                binary.toString(),
+                "--ipc-socket",
+                sockPath.toString()
+            );
+            pb.redirectErrorStream(false);
+            proc = pb.start();
+
+            try (OutputStream stdin = proc.getOutputStream()) {
+                byte[] hexLine = (Security.bytesToHex(ipcSecret) + "\n").getBytes(StandardCharsets.US_ASCII);
+                stdin.write(hexLine);
+                stdin.flush();
+                Arrays.fill(hexLine, (byte) 0);
+            }
+
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HANDSHAKE_TIMEOUT_MS);
+            client = acceptWithDeadline(server, deadline);
+            authenticateServerChannel(client, ipcSecret, deadline);
+
+            synchronized (ioLock) {
+                this.activeSocketPath = sockPath;
+                this.serverChannel = server;
+                this.clientChannel.set(client);
+                this.childProcess = proc;
+            }
+        } catch (IOException | RuntimeException e) {
+            closeQuietly(client);
+            closeQuietly(server);
+            ProcessUtil.terminateProcess(proc, 1L);
+            Files.deleteIfExists(sockPath);
+            throw e;
+        } finally {
+            Arrays.fill(ipcSecret, (byte) 0);
+        }
+    }
+
+    private static SocketChannel acceptWithDeadline(ServerSocketChannel server, long deadlineNanos)
+        throws IOException {
+        try (Selector selector = Selector.open()) {
+            server.register(selector, SelectionKey.OP_ACCEPT);
+            while (true) {
+                long remNanos = deadlineNanos - System.nanoTime();
+                if (remNanos <= 0L) {
+                    throw new SocketTimeoutException("Timed out waiting for hive-engine AF_UNIX connection");
+                }
+                long waitMs = Math.max(1L, (remNanos + 999_999L) / 1_000_000L);
+                int ready = selector.select(waitMs);
+                if (ready == 0) {
+                    continue;
+                }
+                selector.selectedKeys().clear();
+                SocketChannel accepted = server.accept();
+                if (accepted != null) {
+                    accepted.configureBlocking(false);
+                    return accepted;
+                }
+            }
+        }
+    }
+
+    private void runWatchdog(CountDownLatch stopLatch) {
+        while (!stopping && stopLatch.getCount() > 0L) {
+            try {
+                if (stopLatch.await(WATCHDOG_INTERVAL_MS, TimeUnit.MILLISECONDS)) {
+                    break;
+                }
+                if (stopping) {
+                    break;
+                }
+
+                boolean healthy = false;
+                Process proc = this.childProcess;
+                if (proc != null && proc.isAlive()) {
+                    try {
+                        ping(1000L);
+                        healthy = true;
+                    } catch (IOException ignored) {
+                        healthy = false;
+                    }
+                }
+                if (healthy || stopping) {
+                    continue;
+                }
+
+                state.set(EngineState.DEGRADED);
+                synchronized (ioLock) {
+                    cleanupActiveResources();
+                }
+
+                long now = System.nanoTime();
+                while (!crashTimestampsNanos.isEmpty()
+                    && (now - crashTimestampsNanos.peekFirst()) > CRASH_WINDOW_NANOS) {
+                    crashTimestampsNanos.removeFirst();
+                }
+                crashTimestampsNanos.addLast(now);
+
+                if (crashTimestampsNanos.size() >= MAX_CRASHES_IN_WINDOW) {
+                    state.set(EngineState.FAILED);
+                    break;
+                }
+
+                int idx = Math.min(crashTimestampsNanos.size() - 1, restartBackoffMs.length - 1);
+                long delayMs = restartBackoffMs[idx];
+                if (delayMs > 0L && stopLatch.await(delayMs, TimeUnit.MILLISECONDS)) {
+                    break;
+                }
+                if (stopping) {
+                    break;
+                }
+
+                try {
+                    launchAndAuthenticate();
+                    restartCount.incrementAndGet();
+                    state.set(EngineState.READY);
+                } catch (IOException | RuntimeException ignored) {
+                    /* Next watchdog iteration will re-evaluate backoff / FAILED cap */
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+    }
+
+    private void cleanupActiveResources() {
+        closeQuietly(this.clientChannel.getAndSet(null));
+        closeQuietly(this.serverChannel);
+        this.serverChannel = null;
+        if (this.childProcess != null) {
+            ProcessUtil.terminateProcess(this.childProcess, 1L);
+            this.childProcess = null;
+        }
+        if (this.activeSocketPath != null) {
+            try {
+                Files.deleteIfExists(this.activeSocketPath);
+            } catch (IOException ignored) {
+                /* best-effort cleanup */
+            }
+            this.activeSocketPath = null;
+        }
+    }
+
+    private Path allocateSocketPath() throws IOException {
+        Path safeDir = SecureFiles.ensureOwnerOnlyDirectory(runDir);
+        String name = "eng-" + ProcessHandle.current().pid() + "-" + Security.randomHex(4) + ".sock";
+        Path candidate = safeDir.resolve(name).toAbsolutePath().normalize();
+        if (candidate.toString().getBytes(StandardCharsets.UTF_8).length <= MAX_UNIX_PATH_BYTES) {
+            return candidate;
+        }
+        Path tmpDir = SecureFiles.ensureOwnerOnlyDirectory(
+            Path.of(System.getProperty("java.io.tmpdir"), "hive-run")
+        );
+        Path fallback = tmpDir.resolve(name).toAbsolutePath().normalize();
+        if (fallback.toString().getBytes(StandardCharsets.UTF_8).length > MAX_UNIX_PATH_BYTES) {
+            throw new IOException("AF_UNIX socket path exceeds 96 UTF-8 bytes: " + fallback);
+        }
+        return fallback;
+    }
+
+    private static Path defaultRunDir() {
+        return Path.of(System.getProperty("user.home"), ".hive", "run");
+    }
+
+    private static void closeQuietly(AutoCloseable closeable) {
+        if (closeable != null) {
+            try {
+                closeable.close();
+            } catch (Exception ignored) {
+                /* best-effort close */
+            }
+        }
+    }
+}
