@@ -168,11 +168,27 @@ int main(int argc, char** argv) {
         if (req.type == hive::ipc::kMsgSessionKeysPush) {
             std::string_view json(reinterpret_cast<const char*>(req.payload.data()), req.payload.size());
             std::string session_id = extract_json_string(json, "session_id");
-            if (session_id.empty()) {
+            std::string media_key_hex = extract_json_string(json, "media_key_hex");
+            std::string input_key_hex = extract_json_string(json, "input_key_hex");
+
+            std::array<uint8_t, 32> media_key{};
+            std::array<uint8_t, 32> input_key{};
+            bool valid_media = hive::ipc::hex_decode_32(media_key_hex, media_key.data());
+            bool valid_input = hive::ipc::hex_decode_32(input_key_hex, input_key.data());
+
+            hive::ipc::secure_zero(media_key_hex.data(), media_key_hex.size());
+            hive::ipc::secure_zero(input_key_hex.data(), input_key_hex.size());
+            hive::ipc::secure_zero(media_key.data(), media_key.size());
+            hive::ipc::secure_zero(input_key.data(), input_key.size());
+            hive::ipc::secure_zero(req.payload.data(), req.payload.size());
+
+            if (session_id.empty() || !valid_media || !valid_input) {
                 hive::ipc::IpcFrame err;
                 err.type = hive::ipc::kMsgError;
                 err.flags = hive::ipc::kFlagError;
-                const std::string msg = "Missing session_id";
+                const std::string msg = session_id.empty()
+                    ? "Missing session_id"
+                    : "Malformed media_key_hex or input_key_hex";
                 err.payload.assign(msg.begin(), msg.end());
                 if (!client.send_frame(err, 2000)) {
                     break;

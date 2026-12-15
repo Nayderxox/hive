@@ -58,10 +58,10 @@ public final class NativeEngineSupervisor implements AutoCloseable {
     private final Deque<Long> crashTimestampsNanos = new ArrayDeque<>();
 
     private volatile boolean stopping = false;
-    private Process childProcess;
+    private volatile Process childProcess;
     private ServerSocketChannel serverChannel;
     private final AtomicReference<SocketChannel> clientChannel = new AtomicReference<>();
-    private Path activeSocketPath;
+    private volatile Path activeSocketPath;
     private CountDownLatch watchdogStopLatch;
     private Thread watchdogThread;
 
@@ -256,12 +256,18 @@ public final class NativeEngineSupervisor implements AutoCloseable {
             SecureFiles.setOwnerOnlyPermissions(sockPath, false);
             server.configureBlocking(false);
 
+            Path logPath = SecureFiles.prepareBoundedLog(
+                runDir.resolve("logs"),
+                "hive-engine",
+                Security.MAX_LOG_BYTES
+            );
             ProcessBuilder pb = new ProcessBuilder(
                 binary.toString(),
                 "--ipc-socket",
                 sockPath.toString()
             );
-            pb.redirectErrorStream(false);
+            pb.redirectErrorStream(true);
+            pb.redirectOutput(ProcessBuilder.Redirect.appendTo(logPath.toFile()));
             proc = pb.start();
 
             try (OutputStream stdin = proc.getOutputStream()) {
@@ -276,6 +282,9 @@ public final class NativeEngineSupervisor implements AutoCloseable {
             authenticateServerChannel(client, ipcSecret, deadline);
 
             synchronized (ioLock) {
+                if (stopping) {
+                    throw new IOException("Supervisor stopping during hive-engine launch");
+                }
                 this.activeSocketPath = sockPath;
                 this.serverChannel = server;
                 this.clientChannel.set(client);
@@ -368,8 +377,10 @@ public final class NativeEngineSupervisor implements AutoCloseable {
 
                 try {
                     launchAndAuthenticate();
-                    restartCount.incrementAndGet();
-                    state.set(EngineState.READY);
+                    if (!stopping) {
+                        restartCount.incrementAndGet();
+                        state.set(EngineState.READY);
+                    }
                 } catch (IOException | RuntimeException ignored) {
                     /* Next watchdog iteration will re-evaluate backoff / FAILED cap */
                 }
@@ -405,8 +416,9 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         if (candidate.toString().getBytes(StandardCharsets.UTF_8).length <= MAX_UNIX_PATH_BYTES) {
             return candidate;
         }
+        String userSegment = Security.sanitizeNodeName(System.getProperty("user.name", "user"), "user");
         Path tmpDir = SecureFiles.ensureOwnerOnlyDirectory(
-            Path.of(System.getProperty("java.io.tmpdir"), "hive-run")
+            Path.of(System.getProperty("java.io.tmpdir"), "hive-run-" + userSegment)
         );
         Path fallback = tmpDir.resolve(name).toAbsolutePath().normalize();
         if (fallback.toString().getBytes(StandardCharsets.UTF_8).length > MAX_UNIX_PATH_BYTES) {

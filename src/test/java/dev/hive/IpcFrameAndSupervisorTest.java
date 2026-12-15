@@ -14,6 +14,7 @@ import dev.hive.ipc.NativeEngineSupervisor;
 import dev.hive.protocol.SessionKeyExchange;
 import dev.hive.security.Security;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.SocketTimeoutException;
 import java.net.StandardProtocolFamily;
 import java.net.UnixDomainSocketAddress;
@@ -169,6 +170,71 @@ final class IpcFrameAndSupervisorTest {
             supervisor.stop();
             assertEquals(EngineState.STOPPED, supervisor.getState());
             assertFalse(Files.exists(sockPath), "Socket file must be deleted on stop");
+        }
+    }
+
+    @Test
+    void nativeEngineRejectsMalformedSessionKeysPushWithError() throws Exception {
+        Optional<Path> enginePath = NativeEngineLocator.findDefault();
+        Assumptions.assumeTrue(enginePath.isPresent(), "hive-engine binary not built");
+
+        Path sock = Path.of(System.getProperty("java.io.tmpdir"), "hive-badkeys-" + Security.randomHex(4) + ".sock");
+        Files.deleteIfExists(sock);
+        byte[] secret = Security.randomBytes(32);
+
+        try (ServerSocketChannel server = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
+            server.bind(UnixDomainSocketAddress.of(sock));
+            server.configureBlocking(false);
+            Process proc = new ProcessBuilder(
+                enginePath.get().toString(),
+                "--ipc-socket",
+                sock.toString()
+            ).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+
+            try {
+                try (OutputStream stdin = proc.getOutputStream()) {
+                    stdin.write((Security.bytesToHex(secret) + "\n").getBytes(StandardCharsets.US_ASCII));
+                    stdin.flush();
+                }
+
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2L);
+                SocketChannel accepted = null;
+                try (java.nio.channels.Selector sel = java.nio.channels.Selector.open()) {
+                    server.register(sel, java.nio.channels.SelectionKey.OP_ACCEPT);
+                    while (accepted == null) {
+                        long remMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+                        assertTrue(remMs > 0L, "Timed out waiting for hive-engine connection");
+                        if (sel.select(remMs) > 0) {
+                            sel.selectedKeys().clear();
+                            accepted = server.accept();
+                        }
+                    }
+                }
+                try (SocketChannel channel = accepted) {
+                    channel.configureBlocking(false);
+                    NativeEngineSupervisor.authenticateServerChannel(channel, secret, deadline);
+
+                    String badJson = "{\"peer_node_id\":\"0000000000000002\","
+                        + "\"session_id\":\"abcd1234\","
+                        + "\"media_key_hex\":\"not-valid-hex\","
+                        + "\"input_key_hex\":\"1234\"}";
+                    new IpcFrame(
+                        IpcMessageType.SESSION_KEYS_PUSH,
+                        IpcMessageType.FLAG_ACK_REQUIRED,
+                        badJson.getBytes(StandardCharsets.UTF_8)
+                    ).writeTo(channel, deadline);
+
+                    IpcFrame resp = IpcFrame.readFrom(channel, deadline);
+                    assertEquals(IpcMessageType.ERROR, resp.type());
+                    assertTrue((resp.flags() & IpcMessageType.FLAG_ERROR) != 0);
+
+                    new IpcFrame(IpcMessageType.SHUTDOWN, 0, new byte[0]).writeTo(channel, deadline);
+                }
+                assertTrue(proc.waitFor(2, TimeUnit.SECONDS));
+            } finally {
+                proc.destroyForcibly();
+                Files.deleteIfExists(sock);
+            }
         }
     }
 }
