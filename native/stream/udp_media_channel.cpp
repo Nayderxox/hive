@@ -225,6 +225,11 @@ uint16_t UdpMediaChannel::bound_port() const {
     return bound_port_;
 }
 
+uint16_t UdpMediaChannel::max_shard_bytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return max_shard_bytes_;
+}
+
 uintptr_t UdpMediaChannel::native_handle() const {
     std::lock_guard<std::mutex> lock(mutex_);
 #ifdef _WIN32

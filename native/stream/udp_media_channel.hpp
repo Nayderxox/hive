@@ -59,6 +59,7 @@ public:
     bool is_bound() const;
     bool has_peer() const;
     uint16_t bound_port() const;
+    uint16_t max_shard_bytes() const;
     uintptr_t native_handle() const;
     MediaStats stats() const;
 

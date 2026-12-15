@@ -25,6 +25,10 @@ public final class IpcMessageType {
     public static final int STREAM_SEND_FRAME = 0x0052;
     public static final int STREAM_STATS_REQ = 0x0053;
     public static final int STREAM_STATS_RESP = 0x0054;
+    public static final int STREAM_CAPABILITIES_REQ = 0x0055;
+    public static final int STREAM_CAPABILITIES_RESP = 0x0056;
+    public static final int STREAM_PIPELINE_START = 0x0057;
+    public static final int STREAM_PIPELINE_STOP = 0x0058;
     public static final int ERROR = 0x00FF;
 
     public static final int FLAG_ACK_REQUIRED = 0x0001;

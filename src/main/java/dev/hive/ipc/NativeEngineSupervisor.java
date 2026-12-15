@@ -26,6 +26,7 @@ import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -465,6 +466,97 @@ public final class NativeEngineSupervisor implements AutoCloseable {
             }
             Map<String, Object> parsed = Json.parseObject(new String(resp.payload(), StandardCharsets.UTF_8));
             return new LinkedHashMap<>(parsed);
+        }
+    }
+
+    public Map<String, Object> getStreamCapabilities(long timeoutMs) throws IOException {
+        if (timeoutMs <= 0L) {
+            throw new IllegalArgumentException("timeoutMs must be positive");
+        }
+        synchronized (ioLock) {
+            SocketChannel ch = requireReadyChannel();
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+            new IpcFrame(IpcMessageType.STREAM_CAPABILITIES_REQ, IpcMessageType.FLAG_ACK_REQUIRED, new byte[0])
+                .writeTo(ch, deadline);
+            IpcFrame resp = IpcFrame.readFrom(ch, deadline);
+            if (resp.type() != IpcMessageType.STREAM_CAPABILITIES_RESP) {
+                throw new IOException("Unexpected STREAM_CAPABILITIES_RESP type=" + resp.type());
+            }
+            Map<String, Object> parsed = Json.parseObject(new String(resp.payload(), StandardCharsets.UTF_8));
+            return new LinkedHashMap<>(parsed);
+        }
+    }
+
+    public Map<String, Object> startStreamPipeline(
+        String role,
+        String codec,
+        int width,
+        int height,
+        int fps,
+        int bitrateKbps,
+        int displayIndex,
+        boolean dryRun
+    ) throws IOException {
+        Objects.requireNonNull(role, "role");
+        Objects.requireNonNull(codec, "codec");
+        String normRole = role.trim().toLowerCase(Locale.ROOT);
+        if (!"sender".equals(normRole) && !"receiver".equals(normRole) && !"loopback".equals(normRole)) {
+            throw new IllegalArgumentException("role must be sender, receiver, or loopback");
+        }
+        String normCodec = codec.trim().toLowerCase(Locale.ROOT);
+        if (!"hevc".equals(normCodec) && !"h264".equals(normCodec)) {
+            throw new IllegalArgumentException("codec must be hevc or h264");
+        }
+        if (width < 64 || width > 7680) {
+            throw new IllegalArgumentException("width must be in 64..7680");
+        }
+        if (height < 64 || height > 4320) {
+            throw new IllegalArgumentException("height must be in 64..4320");
+        }
+        if (fps < 1 || fps > 240) {
+            throw new IllegalArgumentException("fps must be in 1..240");
+        }
+        if (bitrateKbps < 100 || bitrateKbps > 200000) {
+            throw new IllegalArgumentException("bitrateKbps must be in 100..200000");
+        }
+        if (displayIndex < 0 || displayIndex > 64) {
+            throw new IllegalArgumentException("displayIndex must be in 0..64");
+        }
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("role", normRole);
+        body.put("codec", normCodec);
+        body.put("width", width);
+        body.put("height", height);
+        body.put("fps", fps);
+        body.put("bitrate_kbps", bitrateKbps);
+        body.put("display_index", displayIndex);
+        body.put("dry_run", dryRun);
+        byte[] jsonBytes = Json.stringify(body).getBytes(StandardCharsets.UTF_8);
+
+        synchronized (ioLock) {
+            SocketChannel ch = requireReadyChannel();
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(5000L);
+            new IpcFrame(IpcMessageType.STREAM_PIPELINE_START, IpcMessageType.FLAG_ACK_REQUIRED, jsonBytes)
+                .writeTo(ch, deadline);
+            IpcFrame ack = IpcFrame.readFrom(ch, deadline);
+            if (ack.type() != IpcMessageType.STREAM_ACK) {
+                throw new IOException("Unexpected STREAM_PIPELINE_START ack type=" + ack.type());
+            }
+            return new LinkedHashMap<>(Json.parseObject(new String(ack.payload(), StandardCharsets.UTF_8)));
+        }
+    }
+
+    public void stopStreamPipeline() throws IOException {
+        synchronized (ioLock) {
+            SocketChannel ch = requireReadyChannel();
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HANDSHAKE_TIMEOUT_MS);
+            new IpcFrame(IpcMessageType.STREAM_PIPELINE_STOP, IpcMessageType.FLAG_ACK_REQUIRED, new byte[0])
+                .writeTo(ch, deadline);
+            IpcFrame ack = IpcFrame.readFrom(ch, deadline);
+            if (ack.type() != IpcMessageType.STREAM_ACK) {
+                throw new IOException("Unexpected STREAM_PIPELINE_STOP ack type=" + ack.type());
+            }
         }
     }
 

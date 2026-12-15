@@ -1,6 +1,8 @@
 #include "media_packet.hpp"
+#include "nal_format.hpp"
 #include "rs_fec.hpp"
 #include "udp_media_channel.hpp"
+#include "video_pipeline.hpp"
 
 #include <algorithm>
 #include <array>
@@ -465,6 +467,240 @@ void test_endpoint_precheck_and_interleaved_streams() {
     expect(video_out.recovered_via_fec && video_out.payload == video, "interleaved video FEC payload bit-exact");
 }
 
+void test_nal_format_and_chunking() {
+    // 1. H.264 AVCC <-> Annex-B round-trip (4-byte and 3-byte start codes)
+    const std::vector<uint8_t> h264_sps = {0x67U, 0x64U, 0x00U, 0x1FU, 0xACU, 0xD9U};
+    const std::vector<uint8_t> h264_pps = {0x68U, 0xEEU, 0x3CU, 0x80U};
+    const std::vector<uint8_t> h264_idr = {0x65U, 0x88U, 0x84U, 0x21U, 0xA0U, 0x11U, 0x22U};
+    std::vector<uint8_t> h264_avcc;
+    h264_avcc.push_back(0x00U);
+    h264_avcc.push_back(0x00U);
+    h264_avcc.push_back(0x00U);
+    h264_avcc.push_back(static_cast<uint8_t>(h264_idr.size()));
+    h264_avcc.insert(h264_avcc.end(), h264_idr.begin(), h264_idr.end());
+
+    std::vector<uint8_t> annexb;
+    expect(
+        hive::stream::avcc_to_annexb(
+            h264_avcc.data(),
+            h264_avcc.size(),
+            {h264_sps, h264_pps},
+            true,
+            annexb
+        ),
+        "H.264 avcc_to_annexb succeeds"
+    );
+
+    std::vector<std::vector<uint8_t>> parsed_ps;
+    std::vector<uint8_t> parsed_avcc;
+    expect(
+        hive::stream::annexb_to_avcc(annexb.data(), annexb.size(), false, parsed_ps, parsed_avcc),
+        "H.264 annexb_to_avcc succeeds"
+    );
+    expect(parsed_ps.size() == 2U && parsed_ps[0] == h264_sps && parsed_ps[1] == h264_pps, "H.264 SPS/PPS extracted");
+    expect(parsed_avcc == h264_avcc, "H.264 AVCC round-trip exact");
+
+    // 3-byte start codes mixed with 4-byte start codes
+    std::vector<uint8_t> annexb_3b = {0x00U, 0x00U, 0x01U};
+    annexb_3b.insert(annexb_3b.end(), h264_sps.begin(), h264_sps.end());
+    annexb_3b.insert(annexb_3b.end(), {0x00U, 0x00U, 0x01U});
+    annexb_3b.insert(annexb_3b.end(), h264_pps.begin(), h264_pps.end());
+    annexb_3b.insert(annexb_3b.end(), {0x00U, 0x00U, 0x00U, 0x01U});
+    annexb_3b.insert(annexb_3b.end(), h264_idr.begin(), h264_idr.end());
+    expect(
+        hive::stream::annexb_to_avcc(annexb_3b.data(), annexb_3b.size(), false, parsed_ps, parsed_avcc),
+        "H.264 3-byte start code annexb_to_avcc succeeds"
+    );
+    expect(parsed_ps.size() == 2U && parsed_avcc == h264_avcc, "H.264 3-byte start code round-trip exact");
+
+    // 2. HEVC HVCC <-> Annex-B round-trip
+    const std::vector<uint8_t> hevc_vps = {0x40U, 0x01U, 0x0CU, 0x01U, 0xFFU};
+    const std::vector<uint8_t> hevc_sps = {0x42U, 0x01U, 0x01U, 0x01U, 0x60U};
+    const std::vector<uint8_t> hevc_pps = {0x44U, 0x01U, 0xC1U, 0x73U};
+    const std::vector<uint8_t> hevc_idr = {0x26U, 0x01U, 0xAFU, 0x10U, 0x20U, 0x30U};
+    std::vector<uint8_t> hevc_hvcc = {0x00U, 0x00U, 0x00U, static_cast<uint8_t>(hevc_idr.size())};
+    hevc_hvcc.insert(hevc_hvcc.end(), hevc_idr.begin(), hevc_idr.end());
+
+    std::vector<uint8_t> hevc_annexb;
+    expect(
+        hive::stream::avcc_to_annexb(
+            hevc_hvcc.data(),
+            hevc_hvcc.size(),
+            {hevc_vps, hevc_sps, hevc_pps},
+            true,
+            hevc_annexb
+        ),
+        "HEVC avcc_to_annexb succeeds"
+    );
+    expect(
+        hive::stream::annexb_to_avcc(hevc_annexb.data(), hevc_annexb.size(), true, parsed_ps, parsed_avcc),
+        "HEVC annexb_to_avcc succeeds"
+    );
+    expect(
+        parsed_ps.size() == 3U && parsed_ps[0] == hevc_vps && parsed_ps[1] == hevc_sps && parsed_ps[2] == hevc_pps,
+        "HEVC VPS/SPS/PPS extracted"
+    );
+    expect(parsed_avcc == hevc_hvcc, "HEVC HVCC round-trip exact");
+
+    // 3. Malformed / truncated inputs rejected
+    const std::vector<uint8_t> truncated_avcc = {0x00U, 0x00U, 0x00U, 0x10U, 0x65U, 0x88U};
+    expect(!hive::stream::avcc_to_annexb(truncated_avcc.data(), truncated_avcc.size(), {}, false, annexb), "reject truncated AVCC");
+    const std::vector<uint8_t> zero_len_avcc = {0x00U, 0x00U, 0x00U, 0x00U};
+    expect(!hive::stream::avcc_to_annexb(zero_len_avcc.data(), zero_len_avcc.size(), {}, false, annexb), "reject zero-len AVCC NAL");
+    const std::vector<uint8_t> garbage = {0x11U, 0x22U, 0x33U, 0x44U, 0x55U};
+    expect(!hive::stream::annexb_to_avcc(garbage.data(), garbage.size(), false, parsed_ps, parsed_avcc), "reject non-Annex-B garbage");
+    const std::vector<uint8_t> empty_nal_annexb = {0x00U, 0x00U, 0x00U, 0x01U, 0x00U, 0x00U, 0x00U, 0x01U, 0x65U};
+    expect(!hive::stream::annexb_to_avcc(empty_nal_annexb.data(), empty_nal_annexb.size(), false, parsed_ps, parsed_avcc), "reject empty NAL");
+
+    // 4. Multi-chunk VideoAccessUnitChunker + VideoAccessUnitAssembler for 150 KiB keyframe at 1200B MTU
+    const std::vector<uint8_t> big_kf = make_pattern(150U * 1024U, 0x5AU);
+    std::vector<hive::stream::VideoChunkFrame> chunks;
+    expect(
+        hive::stream::VideoAccessUnitChunker::chunk_access_unit(
+            hive::stream::kWireCodecHevc,
+            1920U,
+            1080U,
+            123456789ULL,
+            true,
+            big_kf.data(),
+            big_kf.size(),
+            1200U,
+            chunks
+        ),
+        "chunk 150 KiB keyframe at 1200B MTU"
+    );
+    expect(chunks.size() == 3U, "150 KiB splits into 3 chunks at 1200B MTU (76780 B max each)");
+    expect((chunks[0].frame_flags & hive::stream::kFrameFlagKeyframe) != 0U, "chunk 0 has keyframe flag");
+    expect((chunks[0].frame_flags & hive::stream::kFrameFlagEndOfAccessUnit) == 0U, "chunk 0 lacks EOA flag");
+    expect((chunks[1].frame_flags & hive::stream::kFrameFlagKeyframe) != 0U, "chunk 1 has keyframe flag");
+    expect((chunks[1].frame_flags & hive::stream::kFrameFlagEndOfAccessUnit) == 0U, "chunk 1 lacks EOA flag");
+    expect((chunks[2].frame_flags & hive::stream::kFrameFlagKeyframe) != 0U, "chunk 2 has keyframe flag");
+    expect((chunks[2].frame_flags & hive::stream::kFrameFlagEndOfAccessUnit) != 0U, "final chunk has EOA flag");
+
+    hive::stream::VideoAccessUnitAssembler assembler;
+    bool au_ready = false;
+    hive::stream::ReassembledAccessUnit out_au;
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        hive::stream::AssembledFrame af;
+        af.frame_id = static_cast<uint32_t>(i + 1U);
+        af.kind = hive::stream::StreamKind::kVideoMain;
+        af.flags = chunks[i].frame_flags;
+        af.payload = chunks[i].payload;
+        expect(assembler.ingest_frame(af, au_ready, out_au), "ingest chunk into AU assembler");
+        if (i + 1U < chunks.size()) {
+            expect(!au_ready, "AU not ready before final chunk");
+        }
+    }
+    expect(au_ready, "AU ready after final chunk");
+    expect(
+        out_au.codec == hive::stream::kWireCodecHevc
+            && out_au.width == 1920U
+            && out_au.height == 1080U
+            && out_au.pts_us == 123456789ULL
+            && out_au.is_keyframe
+            && out_au.annexb_bytes == big_kf,
+        "150 KiB reassembled AU bit-exact"
+    );
+}
+
+void test_platform_stream_capabilities_and_dry_run_codec() {
+    const hive::stream::StreamCapabilities caps = hive::stream::probe_platform_stream_capabilities();
+    expect(!caps.platform.empty(), "capabilities platform non-empty");
+    expect(!caps.capture_backend.empty(), "capabilities capture_backend non-empty");
+    expect(!caps.encoder_backend.empty(), "capabilities encoder_backend non-empty");
+    expect(!caps.decoder_backend.empty(), "capabilities decoder_backend non-empty");
+
+    uint8_t key[32];
+    for (size_t i = 0; i < 32U; ++i) {
+        key[i] = static_cast<uint8_t>(0x33U + i);
+    }
+
+    hive::stream::UdpMediaChannel tx_ch;
+    hive::stream::UdpMediaChannel rx_ch;
+    expect(tx_ch.configure_keys(key, 1U), "tx_ch configure_keys");
+    expect(rx_ch.configure_keys(key, 1U), "rx_ch configure_keys");
+    tx_ch.set_stream_params(1200U, 2U);
+    rx_ch.set_stream_params(1200U, 2U);
+
+    hive::stream::PlatformVideoPipeline rx_pipe;
+    hive::stream::VideoPipelineConfig rx_cfg;
+    rx_cfg.role = hive::stream::StreamRole::kReceiver;
+    rx_cfg.codec = hive::stream::VideoCodec::kH264;
+    rx_cfg.width = 320U;
+    rx_cfg.height = 180U;
+    rx_cfg.fps = 30U;
+    rx_cfg.bitrate_kbps = 1000U;
+    rx_cfg.dry_run = true;
+    expect(rx_pipe.start(rx_cfg, nullptr, nullptr), "rx_pipe start");
+
+    hive::stream::PlatformVideoPipeline tx_pipe;
+    hive::stream::VideoPipelineConfig tx_cfg = rx_cfg;
+    tx_cfg.role = hive::stream::StreamRole::kSender;
+
+    auto on_encoded = [&](const hive::stream::EncodedAccessUnit& au) {
+        std::vector<hive::stream::VideoChunkFrame> chunks;
+        const uint8_t wire_codec = (au.codec == hive::stream::VideoCodec::kHevc)
+            ? hive::stream::kWireCodecHevc
+            : hive::stream::kWireCodecH264;
+        if (!hive::stream::VideoAccessUnitChunker::chunk_access_unit(
+                wire_codec,
+                static_cast<uint16_t>(au.width),
+                static_cast<uint16_t>(au.height),
+                au.pts_us,
+                au.is_keyframe,
+                au.annexb_bytes.data(),
+                au.annexb_bytes.size(),
+                tx_ch.max_shard_bytes(),
+                chunks)) {
+            return;
+        }
+        for (const auto& chunk : chunks) {
+            uint32_t fid = 0;
+            std::vector<std::vector<uint8_t>> pkts;
+            if (!tx_ch.seal_frame(
+                    hive::stream::StreamKind::kVideoMain,
+                    chunk.frame_flags,
+                    chunk.payload.data(),
+                    chunk.payload.size(),
+                    2U,
+                    &fid,
+                    pkts)) {
+                continue;
+            }
+            for (const auto& pkt : pkts) {
+                bool ready = false;
+                hive::stream::AssembledFrame af;
+                if (rx_ch.ingest_packet(pkt.data(), pkt.size(), ready, af) && ready) {
+                    (void)rx_pipe.on_network_frame(af);
+                }
+            }
+        }
+    };
+
+    expect(tx_pipe.start(tx_cfg, on_encoded, nullptr), "tx_pipe dry_run start");
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (rx_pipe.stats().frames_decoded >= 3ULL && tx_pipe.stats().frames_encoded >= 3ULL) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+
+    tx_pipe.stop();
+    rx_pipe.stop();
+
+    const hive::stream::PipelineStats tx_st = tx_pipe.stats();
+    const hive::stream::PipelineStats rx_st = rx_pipe.stats();
+    expect(tx_st.frames_encoded >= 3ULL, "dry_run encoded >= 3 frames");
+    expect(rx_st.frames_decoded >= 3ULL, "dry_run decoded >= 3 frames");
+    expect(rx_st.last_decoded_width == 320U, "last_decoded_width == 320");
+    expect(rx_st.last_decoded_height == 180U, "last_decoded_height == 180");
+    expect(tx_st.encode_errors == 0ULL, "zero encode errors");
+    expect(rx_st.decode_errors == 0ULL, "zero decode errors");
+    expect(!tx_st.capturing && !rx_st.decoding, "pipelines cleanly stopped");
+}
+
 }  // namespace
 
 int main() {
@@ -473,6 +709,8 @@ int main() {
     test_fec_recovery_tamper_replay_and_epoch();
     test_multithread_seal_unique_nonces();
     test_endpoint_precheck_and_interleaved_streams();
+    test_nal_format_and_chunking();
+    test_platform_stream_capabilities_and_dry_run_codec();
 
     if (failures > 0) {
         std::cerr << "hive_stream_tests FAILED (" << failures << " failures)\n";

@@ -10,7 +10,10 @@ function(hive_apply_warnings target_name)
         target_compile_options(${target_name} PRIVATE /W4 /permissive-)
         target_compile_definitions(${target_name} PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
     else()
-        target_compile_options(${target_name} PRIVATE -Wall -Wextra -Wpedantic)
+        target_compile_options(${target_name} PRIVATE
+            $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>
+            $<$<COMPILE_LANGUAGE:OBJCXX>:-Wall -Wextra -fobjc-arc>
+        )
     endif()
 endfunction()
 
@@ -53,14 +56,43 @@ elseif(WIN32)
     target_link_libraries(hive_input PUBLIC user32)
 endif()
 
-add_library(hive_stream STATIC
+set(HIVE_STREAM_SOURCES
     native/stream/rs_fec.cpp
     native/stream/media_packet.cpp
     native/stream/udp_media_channel.cpp
+    native/stream/nal_format.cpp
+    native/stream/video_pipeline.cpp
+)
+if(APPLE)
+    enable_language(OBJCXX)
+    set(CMAKE_OBJCXX_STANDARD 20)
+    set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+    list(APPEND HIVE_STREAM_SOURCES native/platform/mac/mac_stream.mm)
+elseif(WIN32)
+    list(APPEND HIVE_STREAM_SOURCES native/platform/win/win_stream.cpp)
+else()
+    list(APPEND HIVE_STREAM_SOURCES native/platform/linux/linux_stream.cpp)
+endif()
+
+add_library(hive_stream STATIC
+    ${HIVE_STREAM_SOURCES}
 )
 target_include_directories(hive_stream PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/native/stream)
 target_link_libraries(hive_stream PUBLIC hive_core)
 hive_apply_warnings(hive_stream)
+if(APPLE)
+    target_link_libraries(hive_stream PUBLIC
+        "-framework ScreenCaptureKit"
+        "-framework VideoToolbox"
+        "-framework CoreMedia"
+        "-framework CoreVideo"
+        "-framework IOSurface"
+        "-framework Foundation"
+        "-framework CoreGraphics"
+    )
+elseif(WIN32)
+    target_link_libraries(hive_stream PUBLIC d3d11 dxgi mfplat mfuuid ole32)
+endif()
 
 add_executable(hive-engine
     native/core/main.cpp

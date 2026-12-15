@@ -604,4 +604,153 @@ final class IpcFrameAndSupervisorTest {
             assertEquals(2L, completedAfter, "Active stream channel must stay alive after rejected epoch rollback");
         }
     }
+
+    @Test
+    void liveEncryptedVideoPipelineLoopbackBetweenTwoEngines(@TempDir Path tempDir) throws Exception {
+        Optional<Path> enginePath = NativeEngineLocator.findDefault();
+        Assumptions.assumeTrue(enginePath.isPresent(), "hive-engine binary not built");
+
+        SessionKeyExchange.EphemeralKeyPair alice = SessionKeyExchange.generateEphemeralKeyPair();
+        SessionKeyExchange.EphemeralKeyPair bob = SessionKeyExchange.generateEphemeralKeyPair();
+        byte[] secret = SessionKeyExchange.computeSharedSecret(
+            alice.keyPair().getPrivate(),
+            bob.x509PublicKey()
+        );
+        SessionKeyExchange.SessionKeys keys = SessionKeyExchange.deriveSessionKeys(
+            TOKEN,
+            secret,
+            alice.x509PublicKey(),
+            bob.x509PublicKey(),
+            Security.randomBytes(16),
+            Security.randomBytes(16),
+            System.nanoTime(),
+            SessionKeyExchange.DEFAULT_SESSION_TTL_NANOS
+        );
+
+        Path receiverDir = Files.createDirectories(tempDir.resolve("video-rx"));
+        Path senderDir = Files.createDirectories(tempDir.resolve("video-tx"));
+
+        try (
+            NativeEngineSupervisor engineA = new NativeEngineSupervisor(
+                enginePath.get(),
+                receiverDir,
+                new long[] {50L}
+            );
+            NativeEngineSupervisor engineB = new NativeEngineSupervisor(
+                enginePath.get(),
+                senderDir,
+                new long[] {50L}
+            )
+        ) {
+            engineA.start();
+            engineB.start();
+
+            Map<String, Object> caps = engineA.getStreamCapabilities(2000L);
+            assertNotNull(caps.get("platform"));
+            assertNotNull(caps.get("capture_backend"));
+            assertNotNull(caps.get("encoder_backend"));
+            assertNotNull(caps.get("decoder_backend"));
+            assertTrue(caps.get("screen_capture_granted") instanceof Boolean);
+            assertTrue(caps.get("hw_hevc_available") instanceof Boolean);
+            assertTrue(caps.get("hw_h264_available") instanceof Boolean);
+
+            engineA.pushSessionKeys("0000000000000002", keys);
+            engineB.pushSessionKeys("0000000000000001", keys);
+
+            Map<String, Object> rxCfg = engineA.configureUdpStream(
+                keys.sessionIdHex(),
+                "127.0.0.1",
+                0,
+                null,
+                0,
+                1L,
+                true,
+                1200,
+                2
+            );
+            int rxPort = ((Number) rxCfg.get("listen_port")).intValue();
+            assertTrue(rxPort > 0);
+
+            engineB.configureUdpStream(
+                keys.sessionIdHex(),
+                "127.0.0.1",
+                0,
+                "127.0.0.1",
+                rxPort,
+                1L,
+                true,
+                1200,
+                2
+            );
+
+            Map<String, Object> rxAck = engineA.startStreamPipeline(
+                "receiver",
+                "h264",
+                320,
+                180,
+                30,
+                1000,
+                0,
+                true
+            );
+            assertEquals("receiver", rxAck.get("role"));
+
+            Map<String, Object> txAck = engineB.startStreamPipeline(
+                "sender",
+                "h264",
+                320,
+                180,
+                30,
+                1000,
+                0,
+                true
+            );
+            assertEquals("sender", txAck.get("role"));
+
+            Map<String, Object> rxStats = Map.of();
+            long framesCompleted = 0L;
+            long framesDecoded = 0L;
+            long lastDecodedWidth = 0L;
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+            while (System.nanoTime() < deadline) {
+                rxStats = engineA.getStreamStats(1000L);
+                framesCompleted = ((Number) rxStats.get("frames_completed")).longValue();
+                framesDecoded = ((Number) rxStats.get("frames_decoded")).longValue();
+                lastDecodedWidth = ((Number) rxStats.get("last_decoded_width")).longValue();
+                if (framesCompleted >= 2L && framesDecoded >= 2L && lastDecodedWidth == 320L) {
+                    break;
+                }
+                Thread.sleep(25L);
+            }
+            assertTrue(framesCompleted >= 2L, "Receiver must complete >= 2 encrypted video frames");
+            assertTrue(framesDecoded >= 2L, "Receiver must decode >= 2 video frames");
+            assertEquals(320L, lastDecodedWidth, "Decoded width must match 320");
+            assertEquals(180L, ((Number) rxStats.get("last_decoded_height")).longValue());
+
+            engineB.stopStreamPipeline();
+            engineA.stopStreamPipeline();
+
+            Map<String, Object> txStopped = engineB.getStreamStats(1000L);
+            Map<String, Object> rxStopped = engineA.getStreamStats(1000L);
+            assertEquals(Boolean.FALSE, txStopped.get("capturing"));
+            assertEquals(Boolean.FALSE, rxStopped.get("decoding"));
+
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> engineB.startStreamPipeline("invalid", "h264", 320, 180, 30, 1000, 0, true)
+            );
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> engineB.startStreamPipeline("sender", "vp9", 320, 180, 30, 1000, 0, true)
+            );
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> engineB.startStreamPipeline("sender", "h264", 32, 180, 30, 1000, 0, true)
+            );
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> engineB.startStreamPipeline("sender", "h264", 320, 180, 0, 1000, 0, true)
+            );
+        }
+    }
 }

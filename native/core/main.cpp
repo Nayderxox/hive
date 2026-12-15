@@ -3,9 +3,11 @@
 #include "input_event.hpp"
 #include "input_sink.hpp"
 #include "ipc_frame.hpp"
+#include "nal_format.hpp"
 #include "udp_input_channel.hpp"
 #include "udp_media_channel.hpp"
 #include "unix_ipc_client.hpp"
+#include "video_pipeline.hpp"
 
 #include <array>
 #include <cctype>
@@ -387,6 +389,7 @@ int main(int argc, char** argv) {
     hive::input::PlatformInputCapture input_capture;
     hive::input::UdpInputChannel udp_channel;
     hive::stream::UdpMediaChannel media_channel;
+    hive::stream::PlatformVideoPipeline video_pipeline;
     SessionKeyStore key_store;
 
     while (true) {
@@ -420,6 +423,10 @@ int main(int argc, char** argv) {
             hive::stream::AssembledFrame assembled;
             int drained = 0;
             while (drained < 64 && media_channel.recv_packet(frame_ready, assembled)) {
+                if (frame_ready && assembled.kind == hive::stream::StreamKind::kVideoMain) {
+                    video_pipeline.on_network_frame(assembled);
+                }
+                frame_ready = false;
                 ++drained;
             }
         }
@@ -827,6 +834,7 @@ int main(int argc, char** argv) {
 
         if (req.type == hive::ipc::kMsgStreamStatsReq) {
             const hive::stream::MediaStats st = media_channel.stats();
+            const hive::stream::PipelineStats pst = video_pipeline.stats();
             const std::string body = "{\"packets_sent\":" + std::to_string(st.packets_sent)
                 + ",\"packets_recv\":" + std::to_string(st.packets_recv)
                 + ",\"packets_dropped\":" + std::to_string(st.packets_dropped)
@@ -838,7 +846,18 @@ int main(int argc, char** argv) {
                 + ",\"bytes_recv\":" + std::to_string(st.bytes_recv)
                 + ",\"last_frame_id\":" + std::to_string(st.last_frame_id)
                 + ",\"last_stream_kind\":" + std::to_string(static_cast<unsigned>(st.last_stream_kind))
-                + ",\"last_frame_bytes\":" + std::to_string(st.last_frame_bytes) + "}";
+                + ",\"last_frame_bytes\":" + std::to_string(st.last_frame_bytes)
+                + ",\"frames_captured\":" + std::to_string(pst.frames_captured)
+                + ",\"frames_encoded\":" + std::to_string(pst.frames_encoded)
+                + ",\"frames_decoded\":" + std::to_string(pst.frames_decoded)
+                + ",\"encode_errors\":" + std::to_string(pst.encode_errors)
+                + ",\"decode_errors\":" + std::to_string(pst.decode_errors)
+                + ",\"capturing\":" + std::string(pst.capturing ? "true" : "false")
+                + ",\"decoding\":" + std::string(pst.decoding ? "true" : "false")
+                + ",\"encoder_backend\":\"" + escape_json_string(pst.encoder_backend)
+                + "\",\"decoder_backend\":\"" + escape_json_string(pst.decoder_backend)
+                + "\",\"last_decoded_width\":" + std::to_string(pst.last_decoded_width)
+                + ",\"last_decoded_height\":" + std::to_string(pst.last_decoded_height) + "}";
             hive::ipc::IpcFrame resp;
             resp.type = hive::ipc::kMsgStreamStatsResp;
             resp.flags = 0;
@@ -849,11 +868,143 @@ int main(int argc, char** argv) {
             continue;
         }
 
+        if (req.type == hive::ipc::kMsgStreamCapabilitiesReq) {
+            const hive::stream::StreamCapabilities caps = hive::stream::probe_platform_stream_capabilities();
+            const std::string body = "{\"platform\":\"" + escape_json_string(caps.platform)
+                + "\",\"capture_backend\":\"" + escape_json_string(caps.capture_backend)
+                + "\",\"encoder_backend\":\"" + escape_json_string(caps.encoder_backend)
+                + "\",\"decoder_backend\":\"" + escape_json_string(caps.decoder_backend)
+                + "\",\"screen_capture_granted\":" + std::string(caps.screen_capture_granted ? "true" : "false")
+                + ",\"hw_hevc_available\":" + std::string(caps.hw_hevc_available ? "true" : "false")
+                + ",\"hw_h264_available\":" + std::string(caps.hw_h264_available ? "true" : "false") + "}";
+            hive::ipc::IpcFrame resp;
+            resp.type = hive::ipc::kMsgStreamCapabilitiesResp;
+            resp.flags = 0;
+            resp.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(resp, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgStreamPipelineStart) {
+            std::string_view json(reinterpret_cast<const char*>(req.payload.data()), req.payload.size());
+            const std::string role_str = extract_json_string(json, "role");
+            const std::string codec_str = extract_json_string(json, "codec");
+            const uint64_t width_raw = extract_json_uint64(json, "width", 0ULL);
+            const uint64_t height_raw = extract_json_uint64(json, "height", 0ULL);
+            const uint64_t fps_raw = extract_json_uint64(json, "fps", 0ULL);
+            const uint64_t bitrate_raw = extract_json_uint64(json, "bitrate_kbps", 0ULL);
+            const uint64_t display_raw = extract_json_uint64(json, "display_index", 0ULL);
+            const bool dry_run = extract_json_bool(json, "dry_run", true);
+
+            hive::stream::StreamRole role = hive::stream::StreamRole::kIdle;
+            hive::stream::VideoCodec codec = hive::stream::VideoCodec::kH264;
+            if (!hive::stream::parse_stream_role(role_str, role)
+                || role == hive::stream::StreamRole::kIdle
+                || !hive::stream::parse_video_codec(codec_str, codec)
+                || width_raw < 64ULL || width_raw > 7680ULL
+                || height_raw < 64ULL || height_raw > 4320ULL
+                || fps_raw < 1ULL || fps_raw > 240ULL
+                || bitrate_raw < 100ULL || bitrate_raw > 200000ULL
+                || display_raw > 64ULL) {
+                if (!send_error(client, "Invalid STREAM_PIPELINE_START parameters")) {
+                    break;
+                }
+                continue;
+            }
+
+            if (role == hive::stream::StreamRole::kSender && !media_channel.has_peer()) {
+                if (!send_error(client, "Sender pipeline requires configured UDP media peer")) {
+                    break;
+                }
+                continue;
+            }
+
+            hive::stream::VideoPipelineConfig cfg;
+            cfg.role = role;
+            cfg.codec = codec;
+            cfg.width = static_cast<uint32_t>(width_raw);
+            cfg.height = static_cast<uint32_t>(height_raw);
+            cfg.fps = static_cast<uint32_t>(fps_raw);
+            cfg.bitrate_kbps = static_cast<uint32_t>(bitrate_raw);
+            cfg.display_index = static_cast<uint32_t>(display_raw);
+            cfg.dry_run = dry_run;
+
+            hive::stream::PlatformVideoPipeline::EncodedCallback on_encoded;
+            if (role == hive::stream::StreamRole::kSender) {
+                on_encoded = [&media_channel](const hive::stream::EncodedAccessUnit& au) {
+                    if (au.width > 65535U || au.height > 65535U || au.annexb_bytes.empty()) {
+                        return;
+                    }
+                    std::vector<hive::stream::VideoChunkFrame> chunks;
+                    const uint8_t wire_codec = (au.codec == hive::stream::VideoCodec::kHevc)
+                        ? hive::stream::kWireCodecHevc
+                        : hive::stream::kWireCodecH264;
+                    if (!hive::stream::VideoAccessUnitChunker::chunk_access_unit(
+                            wire_codec,
+                            static_cast<uint16_t>(au.width),
+                            static_cast<uint16_t>(au.height),
+                            au.pts_us,
+                            au.is_keyframe,
+                            au.annexb_bytes.data(),
+                            au.annexb_bytes.size(),
+                            media_channel.max_shard_bytes(),
+                            chunks)) {
+                        return;
+                    }
+                    for (const auto& chunk : chunks) {
+                        (void)media_channel.send_frame(
+                            hive::stream::StreamKind::kVideoMain,
+                            chunk.frame_flags,
+                            chunk.payload.data(),
+                            chunk.payload.size()
+                        );
+                    }
+                };
+            }
+
+            if (!video_pipeline.start(cfg, std::move(on_encoded), nullptr)) {
+                if (!send_error(client, "Failed to start video pipeline")) {
+                    break;
+                }
+                continue;
+            }
+
+            const hive::stream::PipelineStats pst = video_pipeline.stats();
+            const std::string ack_body = "{\"role\":\""
+                + escape_json_string(hive::stream::stream_role_name(role))
+                + "\",\"encoder_backend\":\"" + escape_json_string(pst.encoder_backend)
+                + "\",\"decoder_backend\":\"" + escape_json_string(pst.decoder_backend) + "\"}";
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgStreamAck;
+            ack.flags = 0;
+            ack.payload.assign(ack_body.begin(), ack_body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgStreamPipelineStop) {
+            video_pipeline.stop();
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgStreamAck;
+            ack.flags = 0;
+            const std::string ack_body = "{\"stopped\":true}";
+            ack.payload.assign(ack_body.begin(), ack_body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
         if (!send_error(client, "Unsupported IPC message type")) {
             break;
         }
     }
 
+    video_pipeline.stop();
     input_capture.stop();
     media_channel.clear_keys();
     media_channel.close_socket();
