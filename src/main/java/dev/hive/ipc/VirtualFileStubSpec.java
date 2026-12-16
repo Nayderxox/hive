@@ -27,13 +27,13 @@ public record VirtualFileStubSpec(
     public static final int DEFAULT_CHUNK_BYTES = 262_144;
     public static final int MAX_CHUNK_BYTES = 4 * 1024 * 1024;
 
-    private static final Pattern STUB_ID_RE = Pattern.compile("^[A-Za-z0-9._:-]{1,96}$");
+    private static final Pattern STUB_ID_RE = Pattern.compile("^[A-Za-z0-9._-]{1,96}$");
     private static final Pattern SHA256_HEX_RE = Pattern.compile("^[0-9a-f]{64}$");
     private static final int MAX_MIME_LEN = 128;
 
     public VirtualFileStubSpec {
         if (stubId == null || !STUB_ID_RE.matcher(stubId.trim()).matches()) {
-            throw new IllegalArgumentException("stubId must match [A-Za-z0-9._:-]{1,96}");
+            throw new IllegalArgumentException("stubId must match [A-Za-z0-9._-]{1,96}");
         }
         stubId = stubId.trim();
         ownerNodeId = Security.validateNodeId(ownerNodeId);

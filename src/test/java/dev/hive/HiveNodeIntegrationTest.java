@@ -234,6 +234,52 @@ final class HiveNodeIntegrationTest {
                 midRead
             );
 
+            // Task 6C hardening: remote mesh_vfs_revoke must NOT revoke local exports on A
+            Map<String, Object> remoteRevoke = nodeA.handleRpc(
+                "mesh_vfs_revoke",
+                Map.of("stub_id", stubSpec.stubId()),
+                "127.0.0.1"
+            );
+            assertEquals(Boolean.FALSE, remoteRevoke.get("removed"));
+            // Local export on A is still intact and readable
+            assertEquals(8192, nodeA.getLazyFileBroker().readExportedChunk(stubSpec.stubId(), 0L, 8192).data().length);
+
+            // Task 6C hardening: chunk sha256_hex mismatch must be rejected
+            try (dev.hive.protocol.RpcServer badChunkServer = new dev.hive.protocol.RpcServer(
+                "127.0.0.1",
+                0,
+                TOKEN,
+                (method, params, peerIp) -> {
+                    byte[] zeros = new byte[4096];
+                    Map<String, Object> res = new java.util.LinkedHashMap<>();
+                    res.put("stub_id", "bad-sha-stub");
+                    res.put("offset", 0L);
+                    res.put("data_b64", java.util.Base64.getEncoder().encodeToString(zeros));
+                    res.put("sha256_hex", "0".repeat(64));
+                    res.put("eof", true);
+                    return res;
+                }
+            )) {
+                badChunkServer.start();
+                nodeB.getLazyFileBroker().dropRemoteStub(new dev.hive.ipc.VirtualFileStubSpec(
+                    "bad-sha-stub",
+                    "0000000000000001",
+                    "corrupt.bin",
+                    4096L,
+                    4096,
+                    "",
+                    "application/octet-stream",
+                    true
+                ));
+                assertThrows(java.io.IOException.class, () -> nodeB.fetchVirtualFileRangeFromPeer(
+                    "127.0.0.1",
+                    badChunkServer.getPort(),
+                    "bad-sha-stub",
+                    0L,
+                    4096
+                ));
+            }
+
             // Revoke export on A and verify subsequent remote range read fails
             assertTrue(nodeA.getLazyFileBroker().revokeExport(stubSpec.stubId()));
             assertThrows(java.io.IOException.class, () -> nodeB.fetchVirtualFileRangeFromPeer(

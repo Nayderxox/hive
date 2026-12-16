@@ -1000,6 +1000,37 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         );
     }
 
+    public Map<String, Object> probeLinuxHyprland(long timeoutMs) throws IOException {
+        return sendProxyEmptyExpectType(
+            IpcMessageType.HYPRLAND_PROBE_REQ,
+            IpcMessageType.HYPRLAND_PROBE_RESP,
+            timeoutMs
+        );
+    }
+
+    public Map<String, Object> dispatchHyprlandCommand(String command, boolean dryRun) throws IOException {
+        if (command == null || command.isBlank()) {
+            throw new IllegalArgumentException("command cannot be blank");
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("command", command);
+        body.put("dry_run", dryRun);
+        return sendProxyJsonExpectType(
+            IpcMessageType.HYPRLAND_DISPATCH_REQ,
+            IpcMessageType.HYPRLAND_ACK,
+            body,
+            HANDSHAKE_TIMEOUT_MS
+        );
+    }
+
+    public Map<String, Object> queryHyprlandMonitors(long timeoutMs) throws IOException {
+        return sendProxyEmptyExpectType(
+            IpcMessageType.HYPRLAND_MONITORS_REQ,
+            IpcMessageType.HYPRLAND_ACK,
+            timeoutMs
+        );
+    }
+
     private Map<String, Object> sendLayoutJsonExpectAck(
         int msgType,
         Map<String, Object> body,

@@ -628,6 +628,27 @@ class DashboardServerTest {
             );
             assertEquals(200, vfsRemove.statusCode());
             assertTrue(vfsRemove.body().contains("\"removed\":true"));
+
+            HttpResponse<String> platformLinuxNoAuth = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/platform/linux"))
+                    .GET()
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(401, platformLinuxNoAuth.statusCode());
+
+            HttpResponse<String> platformLinuxOk = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/platform/linux"))
+                    .header("Cookie", authCookie)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .GET()
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, platformLinuxOk.statusCode());
+            assertTrue(platformLinuxOk.body().contains("\"hyprland_active\""));
         }
     }
 

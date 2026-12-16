@@ -64,6 +64,11 @@ public final class IpcMessageType {
     public static final int VFS_LIST_REQ = 0x0084;
     public static final int VFS_LIST_RESP = 0x0085;
     public static final int VFS_ACK = 0x0086;
+    public static final int HYPRLAND_PROBE_REQ = 0x0090;
+    public static final int HYPRLAND_PROBE_RESP = 0x0091;
+    public static final int HYPRLAND_DISPATCH_REQ = 0x0092;
+    public static final int HYPRLAND_MONITORS_REQ = 0x0093;
+    public static final int HYPRLAND_ACK = 0x0094;
     public static final int ERROR = 0x00FF;
 
     public static final int FLAG_ACK_REQUIRED = 0x0001;

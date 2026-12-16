@@ -4,6 +4,7 @@
 #include "drm_guard.hpp"
 #include "hive_conf.hpp"
 #include "hmac_sha256.hpp"
+#include "hyprland_ipc.hpp"
 #include "input_capture.hpp"
 #include "input_event.hpp"
 #include "input_sink.hpp"
@@ -2435,6 +2436,117 @@ int main(int argc, char** argv) {
             resp.flags = 0;
             resp.payload.assign(body.begin(), body.end());
             if (!client.send_frame(resp, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgHyprlandProbeReq) {
+            const auto hw = hive::linux_native::probe_linux_hardware_capabilities();
+            const auto session = hive::linux_native::HyprlandIpcClient::detect_session();
+            const bool hypr_active = hw.hyprland_active && session.socket_available;
+            const std::string body = "{\"platform\":\"" + escape_json_string(hw.platform)
+                + "\",\"wayland_session\":" + std::string(hw.wayland_session ? "true" : "false")
+                + ",\"hyprland_active\":" + std::string(hypr_active ? "true" : "false")
+                + ",\"delegate_wm_to_hyprland\":" + std::string(hypr_active ? "true" : "false")
+                + ",\"aquamarine_headless_ready\":" + std::string(hw.aquamarine_headless_ready ? "true" : "false")
+                + ",\"capture_backend\":\"" + escape_json_string(hw.capture_backend)
+                + "\",\"encoder_backend\":\"" + escape_json_string(hw.encoder_backend)
+                + "\",\"decoder_backend\":\"" + escape_json_string(hw.decoder_backend)
+                + "\",\"audio_backend\":\"" + escape_json_string(hw.audio_backend)
+                + "\",\"input_backend\":\"" + escape_json_string(hw.input_backend)
+                + "\",\"dri_render_node\":" + std::string(hw.dri_render_node ? "true" : "false")
+                + ",\"nvidia_device\":" + std::string(hw.nvidia_device ? "true" : "false")
+                + ",\"pipewire_socket\":" + std::string(hw.pipewire_socket ? "true" : "false")
+                + ",\"uinput_writable\":" + std::string(hw.uinput_writable ? "true" : "false")
+                + ",\"libei_ready\":" + std::string(hw.libei_ready ? "true" : "false")
+                + ",\"fuse_device\":" + std::string(hw.fuse_device ? "true" : "false")
+                + ",\"notes\":\"" + escape_json_string(hw.notes) + "\"}";
+            hive::ipc::IpcFrame resp;
+            resp.type = hive::ipc::kMsgHyprlandProbeResp;
+            resp.flags = 0;
+            resp.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(resp, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgHyprlandDispatchReq) {
+            std::string_view json(reinterpret_cast<const char*>(req.payload.data()), req.payload.size());
+            const std::string command = extract_json_string(json, "command");
+            const bool dry_run = extract_json_bool(json, "dry_run", true);
+            if (!hive::linux_native::is_safe_single_hypr_command(command)) {
+                if (!send_error(client, "Unsafe or invalid Hyprland command")) {
+                    break;
+                }
+                continue;
+            }
+
+            std::string body;
+            if (dry_run) {
+                body = "{\"dispatched\":false,\"dry_run\":true,\"command\":\""
+                    + escape_json_string(command) + "\",\"response\":\"dry-run-ok\"}";
+            } else {
+                const auto session = hive::linux_native::HyprlandIpcClient::detect_session();
+                if (!session.socket_available) {
+                    if (!send_error(client, "Hyprland .socket.sock is not active")) {
+                        break;
+                    }
+                    continue;
+                }
+                std::string hypr_resp;
+                std::string hypr_err;
+                if (!hive::linux_native::HyprlandIpcClient::send_command(
+                        session.command_socket_path,
+                        command,
+                        hypr_resp,
+                        hypr_err
+                    )) {
+                    if (!send_error(client, hypr_err.empty() ? "Hyprland dispatch failed" : hypr_err)) {
+                        break;
+                    }
+                    continue;
+                }
+                body = "{\"dispatched\":true,\"dry_run\":false,\"command\":\""
+                    + escape_json_string(command) + "\",\"response\":\""
+                    + escape_json_string(hypr_resp) + "\"}";
+            }
+
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgHyprlandAck;
+            ack.flags = 0;
+            ack.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgHyprlandMonitorsReq) {
+            const auto session = hive::linux_native::HyprlandIpcClient::detect_session();
+            bool hypr_active = false;
+            std::string raw_monitors = "[]";
+            if (session.socket_available) {
+                std::string hypr_resp;
+                std::string hypr_err;
+                if (hive::linux_native::HyprlandIpcClient::send_command(
+                        session.command_socket_path,
+                        "j/monitors",
+                        hypr_resp,
+                        hypr_err
+                    )) {
+                    hypr_active = true;
+                    raw_monitors = hypr_resp.empty() ? "[]" : hypr_resp;
+                }
+            }
+            const std::string body = "{\"hyprland_active\":" + std::string(hypr_active ? "true" : "false")
+                + ",\"raw_monitors_json\":\"" + escape_json_string(raw_monitors) + "\"}";
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgHyprlandAck;
+            ack.flags = 0;
+            ack.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(ack, 2000)) {
                 break;
             }
             continue;

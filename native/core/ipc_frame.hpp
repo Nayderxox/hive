@@ -70,6 +70,11 @@ inline constexpr uint16_t kMsgVfsStubRemove = 0x0083U;
 inline constexpr uint16_t kMsgVfsListReq = 0x0084U;
 inline constexpr uint16_t kMsgVfsListResp = 0x0085U;
 inline constexpr uint16_t kMsgVfsAck = 0x0086U;
+inline constexpr uint16_t kMsgHyprlandProbeReq = 0x0090U;
+inline constexpr uint16_t kMsgHyprlandProbeResp = 0x0091U;
+inline constexpr uint16_t kMsgHyprlandDispatchReq = 0x0092U;
+inline constexpr uint16_t kMsgHyprlandMonitorsReq = 0x0093U;
+inline constexpr uint16_t kMsgHyprlandAck = 0x0094U;
 inline constexpr uint16_t kMsgError = 0x00FFU;
 
 inline constexpr uint16_t kFlagAckRequired = 0x0001U;

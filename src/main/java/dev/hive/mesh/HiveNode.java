@@ -21,11 +21,14 @@ import dev.hive.transport.LinkCandidate;
 import dev.hive.transport.LinkProber;
 import dev.hive.util.Json;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -397,10 +400,9 @@ public final class HiveNode implements AutoCloseable {
         }
         try {
             boolean removedStub = lazyFileBroker.removeStub(stubId);
-            boolean revokedExport = lazyFileBroker.revokeExport(stubId);
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("stub_id", stubId.trim());
-            out.put("removed", removedStub || revokedExport);
+            out.put("removed", removedStub);
             return out;
         } catch (IOException e) {
             throw new IllegalStateException("VFS revoke failed: " + e.getMessage(), e);
@@ -448,10 +450,18 @@ public final class HiveNode implements AutoCloseable {
                 localSenderId()
             ));
             String b64 = Json.asString(resp.get("data_b64"), "");
-            if (b64.isEmpty()) {
-                return new byte[0];
+            byte[] decoded = b64.isEmpty() ? new byte[0] : Base64.getDecoder().decode(b64);
+            String expectedSha = Json.asString(resp.get("sha256_hex"), "").trim().toLowerCase(Locale.ROOT);
+            if (!expectedSha.isEmpty()) {
+                String actualSha = Security.sha256Hex(decoded).toLowerCase(Locale.ROOT);
+                if (!MessageDigest.isEqual(
+                    expectedSha.getBytes(StandardCharsets.UTF_8),
+                    actualSha.getBytes(StandardCharsets.UTF_8)
+                )) {
+                    throw new IOException("Chunk SHA-256 mismatch for stub " + sid);
+                }
             }
-            return Base64.getDecoder().decode(b64);
+            return decoded;
         });
     }
 

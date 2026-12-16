@@ -276,6 +276,13 @@ public final class DashboardServer implements AutoCloseable {
             sendJson(exchange, host.getVfsStubsSnapshot(), 200);
             return;
         }
+        if ("/api/platform/linux".equals(route)) {
+            if (!checkRequest(exchange, true, true, false)) {
+                return;
+            }
+            sendJson(exchange, host.getLinuxPlatformSnapshot(), 200);
+            return;
+        }
         sendJson(exchange, Map.of("error", "Not found"), 404);
     }
 

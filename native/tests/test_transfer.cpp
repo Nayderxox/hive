@@ -17,11 +17,13 @@ void require(bool cond, const char* msg) {
 }
 
 void test_validation_and_sparse_10gib_stub() {
-    require(hive::transfer::is_valid_stub_id("stub-01:abc_9"), "valid stub id");
+    require(hive::transfer::is_valid_stub_id("stub-01_abc-9"), "valid stub id");
+    require(!hive::transfer::is_valid_stub_id("stub-01:bad"), "reject colon in stub id");
     require(!hive::transfer::is_valid_stub_id("../bad"), "reject traversal in stub id");
     require(!hive::transfer::is_valid_safe_filename("../secret"), "reject traversal filename");
     require(!hive::transfer::is_valid_safe_filename("dir/file.txt"), "reject slash filename");
     require(!hive::transfer::is_valid_safe_filename("dir\\file.txt"), "reject backslash filename");
+    require(!hive::transfer::is_valid_safe_filename("file:ads.txt"), "reject NTFS colon filename");
     require(!hive::transfer::is_valid_safe_filename(std::string_view("a\0b", 3)), "reject NUL byte filename");
     require(!hive::transfer::is_valid_safe_filename("CON"), "reject Windows CON");
     require(!hive::transfer::is_valid_safe_filename("nul.txt"), "reject Windows nul.txt");

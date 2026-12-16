@@ -1,4 +1,5 @@
 #include "proxy_window.hpp"
+#include "hyprland_ipc.hpp"
 
 #include <cstdlib>
 #include <memory>
@@ -25,9 +26,14 @@ public:
         caps.sip_safe = true;
         caps.max_proxy_windows = kMaxProxyWindows;
 
+        const auto session = hive::linux_native::HyprlandIpcClient::detect_session();
         const bool has_wayland = is_env_set("WAYLAND_DISPLAY");
-        const bool has_hypr = is_env_set("HYPRLAND_INSTANCE_SIGNATURE");
-        if (has_wayland || has_hypr) {
+        const bool has_hypr = session.socket_available || is_env_set("HYPRLAND_INSTANCE_SIGNATURE");
+        if (session.socket_available) {
+            caps.backend = "hyprland-wayland-proxy";
+            caps.gpu_compositor_available = true;
+            caps.notes = "Live Hyprland Wayland compositor socket detected";
+        } else if (has_wayland || has_hypr) {
             caps.backend = "wayland-proxy";
             caps.gpu_compositor_available = true;
             caps.notes = "Wayland/Hyprland compositor session detected";

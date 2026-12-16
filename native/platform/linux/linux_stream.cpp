@@ -1,4 +1,5 @@
 #include "video_pipeline.hpp"
+#include "hyprland_ipc.hpp"
 #include "nal_format.hpp"
 
 #include <atomic>
@@ -209,14 +210,16 @@ private:
 }  // namespace
 
 StreamCapabilities probe_platform_stream_capabilities() {
+    const auto hw = hive::linux_native::probe_linux_hardware_capabilities();
     StreamCapabilities caps;
-    caps.platform = "linux";
-    caps.capture_backend = "stub";
-    caps.encoder_backend = "synthetic";
-    caps.decoder_backend = "synthetic";
-    caps.screen_capture_granted = false;
-    caps.hw_hevc_available = false;
-    caps.hw_h264_available = false;
+    caps.platform = hw.platform.empty() ? "linux" : hw.platform;
+    caps.capture_backend = hw.capture_backend;
+    caps.encoder_backend = hw.encoder_backend;
+    caps.decoder_backend = hw.decoder_backend;
+    caps.screen_capture_granted = hw.wayland_session || hw.hyprland_active;
+    const bool has_hw_codec = (hw.encoder_backend == "nvenc") || (hw.encoder_backend == "vaapi");
+    caps.hw_hevc_available = has_hw_codec;
+    caps.hw_h264_available = has_hw_codec;
     return caps;
 }
 

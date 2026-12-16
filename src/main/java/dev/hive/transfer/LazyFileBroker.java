@@ -29,6 +29,7 @@ import java.util.UUID;
 public final class LazyFileBroker {
     public static final int MAX_RPC_CHUNK_BYTES = 1024 * 1024;
     public static final int DEFAULT_CHUNK_BYTES = 262_144;
+    public static final int MAX_VIRTUAL_FILES = 256;
 
     @FunctionalInterface
     public interface RemoteChunkFetcher {
@@ -154,6 +155,9 @@ public final class LazyFileBroker {
         int effectiveChunk = chunkSizeBytes <= 0 ? DEFAULT_CHUNK_BYTES : chunkSizeBytes;
         String sha256Hex = computeFileSha256(absPath);
         String stubId = "vfs-" + localNodeId.substring(0, 8) + "-" + UUID.randomUUID().toString().substring(0, 12);
+        if (!exports.containsKey(stubId) && exports.size() >= MAX_VIRTUAL_FILES) {
+            throw new IllegalStateException("Maximum exported virtual files reached (" + MAX_VIRTUAL_FILES + ")");
+        }
         Path fileNamePath = absPath.getFileName();
         String displayName = fileNamePath != null ? fileNamePath.toString() : "file.bin";
         String mimeType = probeMimeType(absPath);
@@ -226,10 +230,17 @@ public final class LazyFileBroker {
 
     public synchronized Map<String, Object> dropRemoteStub(VirtualFileStubSpec spec) throws IOException {
         Objects.requireNonNull(spec, "spec");
+        if (!droppedStubs.containsKey(spec.stubId()) && droppedStubs.size() >= MAX_VIRTUAL_FILES) {
+            throw new IllegalStateException("Maximum dropped virtual file stubs reached (" + MAX_VIRTUAL_FILES + ")");
+        }
         Path safeDir = SecureFiles.ensureOwnerOnlyDirectory(cacheDir);
         Path cachePath = safeDir.resolve(spec.stubId() + "-" + spec.displayName()).normalize();
         if (!cachePath.startsWith(safeDir)) {
             throw new SecurityException("Resolved cache path escapes cacheDir");
+        }
+        DroppedStubState prev = droppedStubs.get(spec.stubId());
+        if (prev != null && !prev.cachePath.equals(cachePath)) {
+            Files.deleteIfExists(prev.cachePath);
         }
         DroppedStubState state = new DroppedStubState(spec, cachePath);
         droppedStubs.put(spec.stubId(), state);
@@ -355,8 +366,17 @@ public final class LazyFileBroker {
             return;
         }
 
+        if (Files.isSymbolicLink(state.cachePath)) {
+            throw new SecurityException("Refusing to write through symbolic link cache path: " + state.cachePath);
+        }
         if (!Files.exists(state.cachePath, LinkOption.NOFOLLOW_LINKS)) {
             SecureFiles.ensureOwnerOnlyDirectory(cacheDir);
+            try {
+                Files.createFile(state.cachePath, SecureFiles.ownerOnlyFileAttributes(cacheDir));
+            } catch (UnsupportedOperationException ignored) {
+                Files.createFile(state.cachePath);
+                SecureFiles.setOwnerOnlyPermissions(state.cachePath, false);
+            }
         }
 
         for (long[] gap : missing) {
@@ -387,16 +407,11 @@ public final class LazyFileBroker {
                     );
                 }
 
-                boolean created = !Files.exists(state.cachePath, LinkOption.NOFOLLOW_LINKS);
                 try (FileChannel ch = FileChannel.open(
                     state.cachePath,
-                    StandardOpenOption.CREATE,
                     StandardOpenOption.WRITE,
                     StandardOpenOption.READ
                 )) {
-                    if (created) {
-                        SecureFiles.setOwnerOnlyPermissions(state.cachePath, false);
-                    }
                     ByteBuffer buf = ByteBuffer.wrap(fetched);
                     long pos = chunkStart;
                     while (buf.hasRemaining()) {

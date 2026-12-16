@@ -1,4 +1,5 @@
 #include "audio_pipeline.hpp"
+#include "hyprland_ipc.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -35,7 +36,8 @@ public:
         on_pcm_ = std::move(on_pcm);
         on_cap_error_ = std::move(on_error);
         cap_stop_.store(false, std::memory_order_release);
-        out_backend = "pipewire-stub";
+        const auto hw = hive::linux_native::probe_linux_hardware_capabilities();
+        out_backend = hw.pipewire_socket ? "pipewire-native-dryrun" : "pipewire-stub";
 
         cap_thread_ = std::thread([this]() { run_dry_run_capture(); });
         return true;
@@ -66,7 +68,8 @@ public:
         on_pull_pcm_ = std::move(on_pull_pcm);
         on_play_error_ = std::move(on_error);
         play_stop_.store(false, std::memory_order_release);
-        out_backend = "pipewire-stub";
+        const auto hw = hive::linux_native::probe_linux_hardware_capabilities();
+        out_backend = hw.pipewire_socket ? "pipewire-native-dryrun" : "pipewire-stub";
 
         play_thread_ = std::thread([this]() { run_dry_run_playback(); });
         return true;

@@ -80,7 +80,7 @@ bool is_valid_stub_id(std::string_view value) {
         const bool ok = (uch >= 'A' && uch <= 'Z')
             || (uch >= 'a' && uch <= 'z')
             || (uch >= '0' && uch <= '9')
-            || ch == '.' || ch == '_' || ch == ':' || ch == '-';
+            || ch == '.' || ch == '_' || ch == '-';
         if (!ok) {
             return false;
         }
@@ -101,7 +101,9 @@ bool is_valid_safe_filename(std::string_view value) {
     }
     for (char ch : value) {
         const unsigned char uch = static_cast<unsigned char>(ch);
-        if (uch < 0x20U || uch == 0x7FU || ch == '/' || ch == '\\') {
+        if (uch < 0x20U || uch == 0x7FU || ch == '/' || ch == '\\'
+            || ch == ':' || ch == '*' || ch == '?' || ch == '"'
+            || ch == '<' || ch == '>' || ch == '|') {
             return false;
         }
     }

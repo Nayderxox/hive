@@ -170,4 +170,42 @@ class LazyFileBrokerTest {
             assertEquals(Boolean.TRUE, removed.get("removed"));
         }
     }
+
+    @Test
+    void rejectsColonInStubIdAndEnforcesMaxVirtualFilesCap(@TempDir Path tempDir) throws Exception {
+        assertThrows(IllegalArgumentException.class, () -> new VirtualFileStubSpec(
+            "stub-01:bad",
+            OWNER_NODE,
+            "file.bin",
+            4096L,
+            4096,
+            "",
+            "application/octet-stream",
+            true
+        ));
+
+        LazyFileBroker broker = new LazyFileBroker(RECEIVER_NODE, tempDir.resolve("cap-cache"), null, true);
+        for (int i = 0; i < LazyFileBroker.MAX_VIRTUAL_FILES; i++) {
+            broker.dropRemoteStub(new VirtualFileStubSpec(
+                "cap-stub-" + i,
+                OWNER_NODE,
+                "file-" + i + ".bin",
+                4096L,
+                4096,
+                "",
+                "application/octet-stream",
+                true
+            ));
+        }
+        assertThrows(IllegalStateException.class, () -> broker.dropRemoteStub(new VirtualFileStubSpec(
+            "cap-stub-overflow",
+            OWNER_NODE,
+            "overflow.bin",
+            4096L,
+            4096,
+            "",
+            "application/octet-stream",
+            true
+        )));
+    }
 }

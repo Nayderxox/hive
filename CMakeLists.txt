@@ -29,6 +29,13 @@ if(WIN32)
     target_link_libraries(hive_core PUBLIC ws2_32)
 endif()
 
+add_library(hive_hyprland STATIC
+    native/linux/hyprland_ipc.cpp
+)
+target_include_directories(hive_hyprland PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/native/linux)
+target_link_libraries(hive_hyprland PUBLIC hive_core)
+hive_apply_warnings(hive_hyprland)
+
 set(HIVE_INPUT_SOURCES
     native/input/game_guard.cpp
     native/input/hid_keymap.cpp
@@ -54,6 +61,8 @@ if(APPLE)
     target_link_libraries(hive_input PUBLIC "-framework ApplicationServices" "-framework CoreGraphics" "-framework CoreFoundation")
 elseif(WIN32)
     target_link_libraries(hive_input PUBLIC user32)
+else()
+    target_link_libraries(hive_input PUBLIC hive_hyprland)
 endif()
 
 set(HIVE_STREAM_SOURCES
@@ -107,6 +116,8 @@ if(APPLE)
     )
 elseif(WIN32)
     target_link_libraries(hive_stream PUBLIC d3d11 dxgi mfplat mfuuid ole32 mmdevapi)
+else()
+    target_link_libraries(hive_stream PUBLIC hive_hyprland)
 endif()
 
 set(HIVE_PROXY_SOURCES
@@ -153,6 +164,8 @@ if(APPLE)
     )
 elseif(WIN32)
     target_link_libraries(hive_proxy PUBLIC user32)
+else()
+    target_link_libraries(hive_proxy PUBLIC hive_hyprland)
 endif()
 
 set(HIVE_LAYOUT_SOURCES
@@ -184,6 +197,8 @@ if(APPLE)
     )
 elseif(WIN32)
     target_link_libraries(hive_layout PUBLIC user32)
+else()
+    target_link_libraries(hive_layout PUBLIC hive_hyprland)
 endif()
 
 set(HIVE_TRANSFER_SOURCES
@@ -211,7 +226,7 @@ endif()
 add_executable(hive-engine
     native/core/main.cpp
 )
-target_link_libraries(hive-engine PRIVATE hive_input hive_stream hive_proxy hive_layout hive_transfer)
+target_link_libraries(hive-engine PRIVATE hive_input hive_stream hive_proxy hive_layout hive_transfer hive_hyprland)
 hive_apply_warnings(hive-engine)
 
 enable_testing()
@@ -256,3 +271,10 @@ add_executable(hive_transfer_tests
 target_link_libraries(hive_transfer_tests PRIVATE hive_transfer)
 hive_apply_warnings(hive_transfer_tests)
 add_test(NAME hive_transfer_tests COMMAND hive_transfer_tests)
+
+add_executable(hive_linux_tests
+    native/tests/test_linux.cpp
+)
+target_link_libraries(hive_linux_tests PRIVATE hive_hyprland)
+hive_apply_warnings(hive_linux_tests)
+add_test(NAME hive_linux_tests COMMAND hive_linux_tests)

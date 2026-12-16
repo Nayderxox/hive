@@ -15,6 +15,7 @@ import dev.hive.launcher.NotificationMirrorService;
 import dev.hive.launcher.UnifiedLauncherService;
 import dev.hive.mesh.BidirectionalInputRouter;
 import dev.hive.mesh.GlobalSceneGraph;
+import dev.hive.mesh.HyprlandBridge;
 import dev.hive.mesh.MonitorRect;
 import dev.hive.protocol.BenchServer;
 import dev.hive.protocol.DiscoveryBeacon;
@@ -1037,6 +1038,10 @@ public final class HiveHost implements AutoCloseable {
 
     public Map<String, Object> getVfsStubsSnapshot() {
         return lazyFileBroker.snapshot();
+    }
+
+    public Map<String, Object> getLinuxPlatformSnapshot() {
+        return HyprlandBridge.buildLocalPlatformSnapshot(null);
     }
 
     public Map<String, Object> removeVfsStub(String stubId) throws IOException {
