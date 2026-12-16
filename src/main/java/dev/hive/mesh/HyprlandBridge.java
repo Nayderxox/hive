@@ -164,7 +164,13 @@ public final class HyprlandBridge {
             }
             String address = Json.asString(c.get("address"), "").trim();
             String windowId = address.isEmpty() ? ("hypr-win-" + fallbackIdx++) : address;
-            String monitorId = Json.asString(c.get("monitor"), "").trim();
+            Object monObj = c.get("monitor");
+            String monitorId;
+            if (monObj instanceof Number n) {
+                monitorId = String.valueOf(n.longValue());
+            } else {
+                monitorId = Json.asString(monObj, "").trim();
+            }
             if (monitorId.isEmpty()) {
                 monitorId = "0";
             }
@@ -179,8 +185,9 @@ public final class HyprlandBridge {
 
             boolean floating = Json.asBoolean(c.get("floating"), false);
             Object fsRaw = c.get("fullscreen");
-            boolean fullscreen = (fsRaw instanceof Number n && n.intValue() != 0)
-                || Json.asBoolean(fsRaw, false);
+            boolean fullscreen = (fsRaw instanceof Number n)
+                ? (n.intValue() != 0)
+                : Json.asBoolean(fsRaw, false);
 
             long rawPid = Json.asLong(c.get("pid"), 0L);
             long clampedPid = Math.max(0L, Math.min(0xFFFF_FFFFL, rawPid));

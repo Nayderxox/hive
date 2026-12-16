@@ -42,6 +42,9 @@ void test_validators_and_builders() {
     require(hive::linux_native::is_safe_single_hypr_command("dispatch workspace 2"), "valid single command");
     require(!hive::linux_native::is_safe_single_hypr_command("dispatch exec id;whoami"), "reject semicolon injection");
     require(!hive::linux_native::is_safe_single_hypr_command("dispatch workspace 2\nexec id"), "reject newline injection");
+    require(!hive::linux_native::is_safe_single_hypr_command("dispatch exec whoami"), "reject dispatch exec");
+    require(!hive::linux_native::is_safe_single_hypr_command("dispatch execr /bin/sh"), "reject dispatch execr");
+    require(!hive::linux_native::is_safe_single_hypr_command("  exec-once /bin/sh"), "reject exec-once");
 
     require(
         hive::linux_native::build_headless_create_command("HIVE-VD-1") == "output create headless HIVE-VD-1",

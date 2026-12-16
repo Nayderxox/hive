@@ -155,12 +155,32 @@ class HyprlandBridgeTest {
                 "floating": false,
                 "fullscreen": false,
                 "monitor": "HEADLESS-2"
+              },
+              {
+                "address": "0x11110000",
+                "mapped": true,
+                "title": "int-monitor-zero",
+                "pid": 42,
+                "workspace": { "id": 1, "name": "1" },
+                "floating": false,
+                "fullscreen": 0,
+                "monitor": 0
+              },
+              {
+                "address": "0x22220000",
+                "mapped": true,
+                "title": "int-monitor-one",
+                "pid": 43,
+                "workspace": { "id": 1, "name": "1" },
+                "floating": false,
+                "fullscreen": 0,
+                "monitor": 1
               }
             ]
             """;
 
         List<LayoutWindowSpec> clients = HyprlandBridge.parseClientsJson(LINUX_NODE, clientsJson);
-        assertEquals(2, clients.size());
+        assertEquals(4, clients.size());
 
         LayoutWindowSpec first = clients.get(0);
         assertEquals("0x55aabbcc", first.windowId());
@@ -173,6 +193,9 @@ class HyprlandBridgeTest {
         LayoutWindowSpec second = clients.get(1);
         assertEquals(0xFFFF_FFFFL, second.nativeHandle());
         assertFalse(second.fullscreen());
+
+        assertEquals("0", clients.get(2).monitorId());
+        assertEquals("1", clients.get(3).monitorId());
 
         assertTrue(HyprlandBridge.shouldDelegateTilingToHyprland(Map.of("hyprland_active", true)));
         assertFalse(HyprlandBridge.shouldDelegateTilingToHyprland(Map.of("hyprland_active", false)));
@@ -206,6 +229,7 @@ class HyprlandBridgeTest {
             assertEquals("dry-run-ok", ack.get("response"));
 
             assertThrows(IOException.class, () -> sup.dispatchHyprlandCommand("dispatch exec id;whoami", true));
+            assertThrows(IOException.class, () -> sup.dispatchHyprlandCommand("dispatch exec whoami", true));
 
             Map<String, Object> monitors = sup.queryHyprlandMonitors(2000L);
             assertNotNull(monitors.get("hyprland_active"));

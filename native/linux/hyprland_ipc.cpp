@@ -217,6 +217,32 @@ bool is_safe_single_hypr_command(std::string_view cmd) {
             return false;
         }
     }
+
+    size_t start = 0U;
+    while (start < cmd.size() && cmd[start] == ' ') {
+        ++start;
+    }
+    const std::string_view trimmed = cmd.substr(start);
+    if (trimmed.empty()) {
+        return false;
+    }
+
+    std::string lower;
+    lower.reserve(trimmed.size());
+    for (char ch : trimmed) {
+        const unsigned char uch = static_cast<unsigned char>(ch);
+        lower.push_back(
+            (uch >= 'A' && uch <= 'Z') ? static_cast<char>(uch + ('a' - 'A')) : ch
+        );
+    }
+
+    if (lower == "dispatch exec"
+        || lower == "dispatch execr"
+        || lower.rfind("dispatch exec ", 0U) == 0U
+        || lower.rfind("dispatch execr ", 0U) == 0U
+        || lower.rfind("exec-once", 0U) == 0U) {
+        return false;
+    }
     return true;
 }
 

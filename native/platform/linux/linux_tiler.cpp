@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace hive::layout::detail {
@@ -102,10 +103,10 @@ public:
                 continue;
             }
             const std::string selector = sanitize_window_selector(p.window_id);
-            const uint32_t w = p.target_rect.width > 0.0
+            const uint32_t w = p.target_rect.width > 0U
                 ? static_cast<uint32_t>(p.target_rect.width)
                 : 0U;
-            const uint32_t h = p.target_rect.height > 0.0
+            const uint32_t h = p.target_rect.height > 0U
                 ? static_cast<uint32_t>(p.target_rect.height)
                 : 0U;
             if (selector.empty() || w == 0U || h == 0U) {

@@ -223,10 +223,17 @@ if(APPLE)
     target_link_libraries(hive_transfer PUBLIC "-framework Foundation")
 endif()
 
+add_library(hive_mobile STATIC
+    native/platform/mobile/android_viewport.cpp
+)
+target_include_directories(hive_mobile PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/native/platform/mobile)
+target_link_libraries(hive_mobile PUBLIC hive_core)
+hive_apply_warnings(hive_mobile)
+
 add_executable(hive-engine
     native/core/main.cpp
 )
-target_link_libraries(hive-engine PRIVATE hive_input hive_stream hive_proxy hive_layout hive_transfer hive_hyprland)
+target_link_libraries(hive-engine PRIVATE hive_input hive_stream hive_proxy hive_layout hive_transfer hive_hyprland hive_mobile)
 hive_apply_warnings(hive-engine)
 
 enable_testing()
@@ -278,3 +285,10 @@ add_executable(hive_linux_tests
 target_link_libraries(hive_linux_tests PRIVATE hive_hyprland)
 hive_apply_warnings(hive_linux_tests)
 add_test(NAME hive_linux_tests COMMAND hive_linux_tests)
+
+add_executable(hive_mobile_tests
+    native/tests/test_mobile.cpp
+)
+target_link_libraries(hive_mobile_tests PRIVATE hive_mobile)
+hive_apply_warnings(hive_mobile_tests)
+add_test(NAME hive_mobile_tests COMMAND hive_mobile_tests)

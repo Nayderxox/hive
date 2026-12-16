@@ -69,6 +69,11 @@ public final class IpcMessageType {
     public static final int HYPRLAND_DISPATCH_REQ = 0x0092;
     public static final int HYPRLAND_MONITORS_REQ = 0x0093;
     public static final int HYPRLAND_ACK = 0x0094;
+    public static final int ANDROID_VIEWPORT_SET = 0x00A0;
+    public static final int ANDROID_VIEWPORT_REMOVE = 0x00A1;
+    public static final int ANDROID_VIEWPORT_LIST_REQ = 0x00A2;
+    public static final int ANDROID_VIEWPORT_LIST_RESP = 0x00A3;
+    public static final int ANDROID_ACK = 0x00A4;
     public static final int ERROR = 0x00FF;
 
     public static final int FLAG_ACK_REQUIRED = 0x0001;

@@ -1031,6 +1031,40 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         );
     }
 
+    public Map<String, Object> upsertAndroidViewport(Map<String, Object> specMap) throws IOException {
+        if (specMap == null || specMap.isEmpty()) {
+            throw new IllegalArgumentException("specMap cannot be empty");
+        }
+        return sendProxyJsonExpectType(
+            IpcMessageType.ANDROID_VIEWPORT_SET,
+            IpcMessageType.ANDROID_ACK,
+            specMap,
+            HANDSHAKE_TIMEOUT_MS
+        );
+    }
+
+    public Map<String, Object> removeAndroidViewport(String deviceSerial) throws IOException {
+        if (deviceSerial == null || deviceSerial.isBlank()) {
+            throw new IllegalArgumentException("deviceSerial cannot be blank");
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("device_serial", deviceSerial);
+        return sendProxyJsonExpectType(
+            IpcMessageType.ANDROID_VIEWPORT_REMOVE,
+            IpcMessageType.ANDROID_ACK,
+            body,
+            HANDSHAKE_TIMEOUT_MS
+        );
+    }
+
+    public Map<String, Object> listAndroidViewports(long timeoutMs) throws IOException {
+        return sendProxyEmptyExpectType(
+            IpcMessageType.ANDROID_VIEWPORT_LIST_REQ,
+            IpcMessageType.ANDROID_VIEWPORT_LIST_RESP,
+            timeoutMs
+        );
+    }
+
     private Map<String, Object> sendLayoutJsonExpectAck(
         int msgType,
         Map<String, Object> body,

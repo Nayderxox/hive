@@ -649,6 +649,69 @@ class DashboardServerTest {
             );
             assertEquals(200, platformLinuxOk.statusCode());
             assertTrue(platformLinuxOk.body().contains("\"hyprland_active\""));
+
+            HttpResponse<String> androidNoAuth = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/mobile/android"))
+                    .GET()
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(401, androidNoAuth.statusCode());
+
+            HttpResponse<String> androidGetOk = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/mobile/android"))
+                    .header("Cookie", authCookie)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .GET()
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, androidGetOk.statusCode());
+            assertTrue(androidGetOk.body().contains("\"viewports\""));
+
+            String viewportJson = """
+                {
+                  "device_serial": "R5CT12345AB",
+                  "node_id": "aaaa5555bbbb6666",
+                  "panel_width_px": 1440,
+                  "panel_height_px": 3088,
+                  "dpi": 500,
+                  "refresh_hz": 120,
+                  "rotation_deg": 0,
+                  "crop_x": 0,
+                  "crop_y": 0,
+                  "crop_width": 1440,
+                  "crop_height": 1600,
+                  "dry_run": true
+                }
+                """;
+            HttpResponse<String> androidNoCsrf = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/mobile/android/viewport"))
+                    .header("Cookie", authCookie)
+                    .header("Origin", "http://127.0.0.1:" + port)
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(viewportJson))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(403, androidNoCsrf.statusCode());
+
+            HttpResponse<String> androidViewportOk = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/mobile/android/viewport"))
+                    .header("Cookie", authCookie)
+                    .header("Origin", "http://127.0.0.1:" + port)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(viewportJson))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, androidViewportOk.statusCode());
+            assertTrue(androidViewportOk.body().contains("\"stream_height_px\":1600"));
         }
     }
 

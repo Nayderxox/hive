@@ -1,3 +1,4 @@
+#include "android_viewport.hpp"
 #include "audio_pipeline.hpp"
 #include "bezier_curve.hpp"
 #include "dirty_tile_snap.hpp"
@@ -625,6 +626,7 @@ int main(int argc, char** argv) {
     hive::layout::LayoutEngine layout_engine;
     hive::layout::PlatformTiler platform_tiler;
     hive::transfer::VirtualFileRegistry vfs_registry;
+    hive::mobile::AndroidViewportRegistry android_viewports;
     SessionKeyStore key_store;
     uint64_t qoi_tiles_decoded = 0;
     uint64_t qoi_tile_errors = 0;
@@ -2552,11 +2554,133 @@ int main(int argc, char** argv) {
             continue;
         }
 
+        if (req.type == hive::ipc::kMsgAndroidViewportSet) {
+            const std::string json(req.payload.begin(), req.payload.end());
+            hive::mobile::AndroidViewportSpec spec{};
+            spec.device_serial = extract_json_string(json, "device_serial");
+            spec.node_id = extract_json_string(json, "node_id");
+            spec.panel_width_px = static_cast<uint32_t>(extract_json_uint64(json, "panel_width_px", 1440ULL));
+            spec.panel_height_px = static_cast<uint32_t>(extract_json_uint64(json, "panel_height_px", 3088ULL));
+            spec.dpi = static_cast<uint32_t>(extract_json_uint64(json, "dpi", 500ULL));
+            spec.refresh_hz = static_cast<uint32_t>(extract_json_uint64(json, "refresh_hz", 120ULL));
+            spec.rotation_deg = static_cast<uint16_t>(extract_json_uint64(json, "rotation_deg", 0ULL));
+            spec.safe_area.x = static_cast<uint32_t>(extract_json_uint64(json, "crop_x", 0ULL));
+            spec.safe_area.y = static_cast<uint32_t>(extract_json_uint64(json, "crop_y", 0ULL));
+            spec.safe_area.width = static_cast<uint32_t>(extract_json_uint64(json, "crop_width", 0ULL));
+            spec.safe_area.height = static_cast<uint32_t>(extract_json_uint64(json, "crop_height", 0ULL));
+            spec.dry_run = extract_json_bool(json, "dry_run", true);
+
+            hive::mobile::AndroidViewportRecord rec{};
+            std::string err;
+            if (!android_viewports.upsert(spec, rec, err)) {
+                if (!send_error(client, err.empty() ? "Invalid Android viewport spec" : err)) {
+                    break;
+                }
+                continue;
+            }
+
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(4)
+                << "{\"device_serial\":\"" << escape_json_string(rec.spec.device_serial) << "\""
+                << ",\"node_id\":\"" << escape_json_string(rec.spec.node_id) << "\""
+                << ",\"panel_width_px\":" << rec.spec.panel_width_px
+                << ",\"panel_height_px\":" << rec.spec.panel_height_px
+                << ",\"dpi\":" << rec.spec.dpi
+                << ",\"refresh_hz\":" << rec.spec.refresh_hz
+                << ",\"rotation_deg\":" << rec.spec.rotation_deg
+                << ",\"crop_x\":" << rec.geometry.normalized_crop.x
+                << ",\"crop_y\":" << rec.geometry.normalized_crop.y
+                << ",\"crop_width\":" << rec.geometry.normalized_crop.width
+                << ",\"crop_height\":" << rec.geometry.normalized_crop.height
+                << ",\"dry_run\":" << (rec.spec.dry_run ? "true" : "false")
+                << ",\"stream_width_px\":" << rec.geometry.stream_width_px
+                << ",\"stream_height_px\":" << rec.geometry.stream_height_px
+                << ",\"physical_width_mm\":" << rec.geometry.physical_width_mm
+                << ",\"physical_height_mm\":" << rec.geometry.physical_height_mm
+                << ",\"usable_area_ratio\":" << rec.geometry.usable_area_ratio
+                << "}";
+            const std::string body = oss.str();
+
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgAndroidAck;
+            ack.flags = 0;
+            ack.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgAndroidViewportRemove) {
+            const std::string json(req.payload.begin(), req.payload.end());
+            const std::string device_serial = extract_json_string(json, "device_serial");
+            if (!hive::mobile::is_valid_adb_serial(device_serial)) {
+                if (!send_error(client, "Invalid ADB device serial")) {
+                    break;
+                }
+                continue;
+            }
+            const bool removed = android_viewports.remove(device_serial);
+            const std::string body = "{\"device_serial\":\"" + escape_json_string(device_serial)
+                + "\",\"removed\":" + (removed ? "true" : "false") + "}";
+
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgAndroidAck;
+            ack.flags = 0;
+            ack.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgAndroidViewportListReq) {
+            const auto list = android_viewports.list();
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(4) << "{\"viewports\":[";
+            for (size_t i = 0U; i < list.size(); ++i) {
+                if (i > 0U) {
+                    oss << ',';
+                }
+                const auto& rec = list[i];
+                oss << "{\"device_serial\":\"" << escape_json_string(rec.spec.device_serial) << "\""
+                    << ",\"node_id\":\"" << escape_json_string(rec.spec.node_id) << "\""
+                    << ",\"panel_width_px\":" << rec.spec.panel_width_px
+                    << ",\"panel_height_px\":" << rec.spec.panel_height_px
+                    << ",\"dpi\":" << rec.spec.dpi
+                    << ",\"refresh_hz\":" << rec.spec.refresh_hz
+                    << ",\"rotation_deg\":" << rec.spec.rotation_deg
+                    << ",\"crop_x\":" << rec.geometry.normalized_crop.x
+                    << ",\"crop_y\":" << rec.geometry.normalized_crop.y
+                    << ",\"crop_width\":" << rec.geometry.normalized_crop.width
+                    << ",\"crop_height\":" << rec.geometry.normalized_crop.height
+                    << ",\"dry_run\":" << (rec.spec.dry_run ? "true" : "false")
+                    << ",\"stream_width_px\":" << rec.geometry.stream_width_px
+                    << ",\"stream_height_px\":" << rec.geometry.stream_height_px
+                    << ",\"physical_width_mm\":" << rec.geometry.physical_width_mm
+                    << ",\"physical_height_mm\":" << rec.geometry.physical_height_mm
+                    << ",\"usable_area_ratio\":" << rec.geometry.usable_area_ratio
+                    << "}";
+            }
+            oss << "]}";
+            const std::string body = oss.str();
+
+            hive::ipc::IpcFrame resp;
+            resp.type = hive::ipc::kMsgAndroidViewportListResp;
+            resp.flags = 0;
+            resp.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(resp, 2000)) {
+                break;
+            }
+            continue;
+        }
+
         if (!send_error(client, "Unsupported IPC message type")) {
             break;
         }
     }
 
+    android_viewports.clear();
     vfs_registry.clear();
     popup_tree.clear();
     proxy_windows.destroy_all();

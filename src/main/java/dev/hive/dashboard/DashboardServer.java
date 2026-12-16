@@ -283,6 +283,13 @@ public final class DashboardServer implements AutoCloseable {
             sendJson(exchange, host.getLinuxPlatformSnapshot(), 200);
             return;
         }
+        if ("/api/mobile/android".equals(route)) {
+            if (!checkRequest(exchange, true, true, false)) {
+                return;
+            }
+            sendJson(exchange, host.getAndroidBridgeSnapshot(), 200);
+            return;
+        }
         sendJson(exchange, Map.of("error", "Not found"), 404);
     }
 
@@ -367,6 +374,8 @@ public final class DashboardServer implements AutoCloseable {
                 case "/api/vfs/remove" -> responsePayload = host.removeVfsStub(
                     requireString(body, "stub_id")
                 );
+                case "/api/mobile/android/viewport" -> responsePayload = host.registerAndroidSinkViewport(body);
+                case "/api/mobile/android/app-launch" -> responsePayload = host.launchAndroidVirtualApp(body);
                 default -> {
                     sendJson(exchange, Map.of("error", "Not found"), 404);
                     return;

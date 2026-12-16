@@ -16,6 +16,9 @@ import dev.hive.launcher.UnifiedLauncherService;
 import dev.hive.mesh.BidirectionalInputRouter;
 import dev.hive.mesh.GlobalSceneGraph;
 import dev.hive.mesh.HyprlandBridge;
+import dev.hive.mobile.AndroidAppLaunchSpec;
+import dev.hive.mobile.AndroidNodeBridge;
+import dev.hive.mobile.AndroidSafeAreaViewport;
 import dev.hive.mesh.MonitorRect;
 import dev.hive.protocol.BenchServer;
 import dev.hive.protocol.DiscoveryBeacon;
@@ -128,6 +131,7 @@ public final class HiveHost implements AutoCloseable {
     private final AtomicReference<CrossOsAppIndex> appIndexRef = new AtomicReference<>(new CrossOsAppIndex());
     private final CrossOsAppIndex appIndex = appIndexRef.get();
     private final NotificationMirrorService notificationService = new NotificationMirrorService();
+    private final AndroidNodeBridge androidNodeBridge = new AndroidNodeBridge(null);
     private final UnifiedLauncherService launcherService;
     private final AtomicReference<LazyFileBroker> lazyFileBrokerRef = new AtomicReference<>();
     private final LazyFileBroker lazyFileBroker;
@@ -1042,6 +1046,23 @@ public final class HiveHost implements AutoCloseable {
 
     public Map<String, Object> getLinuxPlatformSnapshot() {
         return HyprlandBridge.buildLocalPlatformSnapshot(null);
+    }
+
+    public Map<String, Object> getAndroidBridgeSnapshot() {
+        return androidNodeBridge.snapshot();
+    }
+
+    public Map<String, Object> registerAndroidSinkViewport(Map<String, Object> body) throws IOException {
+        AndroidSafeAreaViewport viewport = AndroidSafeAreaViewport.fromMap(body);
+        String displayName = body == null ? "" : Json.asString(body.get("display_name"), "");
+        double originXMm = body == null ? 0.0 : Json.asDouble(body.get("origin_x_mm"), 0.0);
+        double originYMm = body == null ? 0.0 : Json.asDouble(body.get("origin_y_mm"), 0.0);
+        return androidNodeBridge.registerSinkViewport(viewport, displayName, originXMm, originYMm, sceneGraph);
+    }
+
+    public Map<String, Object> launchAndroidVirtualApp(Map<String, Object> body) throws IOException {
+        AndroidAppLaunchSpec spec = AndroidAppLaunchSpec.fromMap(body);
+        return androidNodeBridge.launchAppOnVirtualDisplay(spec);
     }
 
     public Map<String, Object> removeVfsStub(String stubId) throws IOException {
