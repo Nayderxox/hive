@@ -5,11 +5,11 @@
 
     <groupId>dev.hive</groupId>
     <artifactId>hive</artifactId>
-    <version>2.0.0</version>
+    <version>3.0.0</version>
     <packaging>jar</packaging>
 
     <name>Hive</name>
-    <description>Zero-dependency Java 21 Windows-primary + macOS unified PC orchestrator over LAN with HIVE_V4 ChaCha20-Poly1305 AEAD and SSH-only KVM.</description>
+    <description>Hive v3.0.0 Fabric: zero-runtime-dependency Java 21 control plane + isolated C++20 hive-engine cross-OS workstation and mesh fabric over LAN with HIVE_V4/HIVE_V5 X25519 PFS.</description>
     <url>https://github.com/Nayderxox/hive</url>
 
     <licenses>

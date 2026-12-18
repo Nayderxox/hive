@@ -32,7 +32,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
-/** Thin CLI router (`java -jar target/hive.jar <app|pair|host|satellite|bench>`) with manifest-driven VERSION. */
+/** Thin CLI router (`java -jar target/hive.jar <app|pair|host|satellite|mesh|bench>`) with manifest-driven VERSION. */
 public final class HiveMain {
     public static final String VERSION = readManifestVersion();
 
@@ -41,7 +41,7 @@ public final class HiveMain {
     static String readManifestVersion() {
         Package pkg = HiveMain.class.getPackage();
         String impl = pkg != null ? pkg.getImplementationVersion() : null;
-        return (impl != null && !impl.isBlank()) ? impl : "2.0.0-dev";
+        return (impl != null && !impl.isBlank()) ? impl : "3.0.0-dev";
     }
 
     public static void main(String[] args) {
@@ -894,7 +894,7 @@ public final class HiveMain {
         System.out.println("""
             usage: hive <command> [options]
 
-            Treat a Windows 11 PC (primary) + macOS laptop as one unified PC over LAN.
+            Hive v3.0.0 Fabric: cross-OS Windows/macOS/Linux/mobile unified workstation & mesh over LAN.
 
             commands:
               app        Open Hive as a standalone desktop app and auto-handshake paired peer
