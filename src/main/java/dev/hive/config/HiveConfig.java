@@ -78,6 +78,11 @@ public final class HiveConfig {
 
     private boolean clipboardAutoSync = false;
 
+    private String nodeId = Security.generateNodeId();
+    private List<String> knownPeers = new ArrayList<>();
+    private boolean preferUsb4Transport = true;
+    private String nativeEnginePath = "";
+
     public HiveConfig() {}
 
     public HiveConfig copy() {
@@ -111,6 +116,10 @@ public final class HiveConfig {
         c.trustedAutoConnectMic = this.trustedAutoConnectMic;
         c.trustedAutoConnectKvm = this.trustedAutoConnectKvm;
         c.clipboardAutoSync = this.clipboardAutoSync;
+        c.nodeId = this.nodeId;
+        c.knownPeers = new ArrayList<>(this.knownPeers);
+        c.preferUsb4Transport = this.preferUsb4Transport;
+        c.nativeEnginePath = this.nativeEnginePath;
         return c;
     }
 
@@ -378,6 +387,55 @@ public final class HiveConfig {
         this.clipboardAutoSync = clipboardAutoSync;
     }
 
+    public String getNodeId() {
+        return nodeId;
+    }
+
+    public void setNodeId(String nodeId) {
+        this.nodeId = Security.validateNodeId(nodeId);
+    }
+
+    public List<String> getKnownPeers() {
+        return Collections.unmodifiableList(new ArrayList<>(knownPeers));
+    }
+
+    public void setKnownPeers(List<String> peers) {
+        setKnownPeers(peers, false);
+    }
+
+    public void setKnownPeers(List<String> peers, boolean allowLoopback) {
+        if (peers == null) {
+            throw new IllegalArgumentException("known_peers cannot be null");
+        }
+        List<String> cleaned = new ArrayList<>(peers.size());
+        for (String raw : peers) {
+            if (raw == null || raw.isBlank()) {
+                continue;
+            }
+            String validated = Security.validateIpAddress(raw.trim(), false, true, allowLoopback);
+            if (!cleaned.contains(validated)) {
+                cleaned.add(validated);
+            }
+        }
+        this.knownPeers = cleaned;
+    }
+
+    public boolean isPreferUsb4Transport() {
+        return preferUsb4Transport;
+    }
+
+    public void setPreferUsb4Transport(boolean preferUsb4Transport) {
+        this.preferUsb4Transport = preferUsb4Transport;
+    }
+
+    public String getNativeEnginePath() {
+        return nativeEnginePath;
+    }
+
+    public void setNativeEnginePath(String nativeEnginePath) {
+        this.nativeEnginePath = Security.validateCliLabel(nativeEnginePath, "native_engine_path", true);
+    }
+
     public void validate() {
         validate(false);
     }
@@ -409,6 +467,9 @@ public final class HiveConfig {
         macSshUser = Security.validateSshUser(macSshUser, true);
         winSshUser = Security.validateSshUser(winSshUser, true);
         macRepoDir = Security.validateMacRepoDir(macRepoDir, true);
+        nodeId = Security.validateNodeId(nodeId);
+        setKnownPeers(knownPeers, allowLoopbackPeer);
+        nativeEnginePath = Security.validateCliLabel(nativeEnginePath, "native_engine_path", true);
     }
 
     public static Path defaultConfigPath() {
@@ -420,7 +481,16 @@ public final class HiveConfig {
     }
 
     public static String defaultNodeName() {
-        String fallback = Security.isWindows() ? "Windows-PC" : "MacBook";
+        String fallback;
+        if (Security.isWindows()) {
+            fallback = "Windows-PC";
+        } else if (Security.isMac()) {
+            fallback = "MacBook";
+        } else if (Security.isLinux()) {
+            fallback = "Linux-PC";
+        } else {
+            fallback = "Hive-Node";
+        }
         try {
             String host = InetAddress.getLocalHost().getHostName();
             return Security.sanitizeNodeName(host, fallback);
@@ -460,6 +530,10 @@ public final class HiveConfig {
         map.put("trusted_auto_connect_mic", trustedAutoConnectMic);
         map.put("trusted_auto_connect_kvm", trustedAutoConnectKvm);
         map.put("clipboard_auto_sync", clipboardAutoSync);
+        map.put("node_id", nodeId);
+        map.put("known_peers", new ArrayList<>(knownPeers));
+        map.put("prefer_usb4_transport", preferUsb4Transport);
+        map.put("native_engine_path", nativeEnginePath);
         return map;
     }
 
@@ -621,6 +695,18 @@ public final class HiveConfig {
         }
         if (raw.containsKey("clipboard_auto_sync") && raw.get("clipboard_auto_sync") != null) {
             cfg.setClipboardAutoSync(Json.asBoolean(raw.get("clipboard_auto_sync"), cfg.clipboardAutoSync));
+        }
+        if (raw.containsKey("node_id") && raw.get("node_id") != null) {
+            cfg.setNodeId(Json.asString(raw.get("node_id"), cfg.nodeId));
+        }
+        if (raw.containsKey("known_peers") && raw.get("known_peers") != null) {
+            cfg.setKnownPeers(Json.asStringList(raw.get("known_peers")));
+        }
+        if (raw.containsKey("prefer_usb4_transport") && raw.get("prefer_usb4_transport") != null) {
+            cfg.setPreferUsb4Transport(Json.asBoolean(raw.get("prefer_usb4_transport"), cfg.preferUsb4Transport));
+        }
+        if (raw.containsKey("native_engine_path") && raw.get("native_engine_path") != null) {
+            cfg.setNativeEnginePath(Json.asString(raw.get("native_engine_path"), ""));
         }
         return cfg;
     }

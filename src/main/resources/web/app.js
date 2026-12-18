@@ -339,6 +339,8 @@ async function refresh(force = false) {
     if (!daemonStopped) {
       render(status);
     }
+    await refreshTopology();
+    await refreshNotifications();
   } catch (e) {
     if (!daemonStopped) {
       toast(e.message, true);
@@ -405,6 +407,401 @@ document.getElementById("clipAuto").addEventListener("change", (e) => saveCfg({ 
 document.getElementById("btnSendFile").addEventListener("click", sendFile);
 document.getElementById("btnBench").addEventListener("click", runBench);
 document.getElementById("btnSetIp").addEventListener("click", () => saveProtectedField("peer_ip", "peerIp", "peer_ip_configured"));
+document.getElementById("btnTopoRefresh").addEventListener("click", () => refreshTopology());
+document.getElementById("btnTopoSave").addEventListener("click", () => saveTopologyLayout());
+document.getElementById("btnSinkToggle").addEventListener("click", () => toggleSinkMode());
+
+let topoRects = [];
+let topoRouter = {};
+let topoDragging = false;
+
+function snapCoordMm(val, size, others, isX) {
+  const SNAP_MM = 15;
+  let best = val;
+  let bestDist = SNAP_MM + 1;
+  for (const o of others) {
+    const oStart = isX ? o.origin_x_mm : o.origin_y_mm;
+    const oSize = isX ? o.physical_width_mm : o.physical_height_mm;
+    const oEnd = oStart + oSize;
+    const candidates = [
+      { target: oStart, cur: val },
+      { target: oEnd, cur: val },
+      { target: oStart - size, cur: val },
+      { target: oEnd - size, cur: val }
+    ];
+    for (const c of candidates) {
+      const d = Math.abs(c.cur - c.target);
+      if (d <= SNAP_MM && d < bestDist) {
+        bestDist = d;
+        best = c.target;
+      }
+    }
+  }
+  return best;
+}
+
+async function saveTopologyLayout() {
+  if (!topoRects.length) {
+    return;
+  }
+  const byNode = {};
+  for (const r of topoRects) {
+    if (!byNode[r.node_id]) {
+      byNode[r.node_id] = [];
+    }
+    byNode[r.node_id].push(r);
+  }
+  try {
+    for (const nodeId of Object.keys(byNode)) {
+      await api("/api/topology/monitors", "POST", {
+        node_id: nodeId,
+        monitors: byNode[nodeId]
+      });
+    }
+    toast("Topology layout saved", false, true);
+    await refreshTopology();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function toggleSinkMode() {
+  const currentMode = topoRouter.local_mode || "idle";
+  const nextMode = currentMode === "sink" ? "idle" : "sink";
+  const localId = topoRouter.local_node_id || "";
+  const remoteRect = topoRects.find((r) => r.node_id && r.node_id !== localId);
+  const peerNodeId = remoteRect ? remoteRect.node_id : localId;
+  const displayId = topoRouter.active_display_id || "display-1";
+  try {
+    await api("/api/topology/sink-toggle", "POST", {
+      mode: nextMode,
+      peer_node_id: peerNodeId,
+      display_id: displayId
+    });
+    toast(`Input router set to ${nextMode}`, false, true);
+    await refreshTopology();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function refreshTopology() {
+  if (topoDragging) {
+    return;
+  }
+  const canvas = document.getElementById("topoCanvas");
+  const summary = document.getElementById("topoSummary");
+  const modePill = document.getElementById("topoModePill");
+  if (!canvas || !summary || !modePill) {
+    return;
+  }
+  try {
+    const topo = await api("/api/topology");
+    const router = topo.input_router || {};
+    const graph = topo.scene_graph || {};
+    const nodes = graph.nodes || {};
+    topoRouter = router;
+    modePill.textContent = router.local_mode || "idle";
+
+    const rects = [];
+    for (const nodeId of Object.keys(nodes)) {
+      const list = Array.isArray(nodes[nodeId]) ? nodes[nodeId] : [];
+      for (const r of list) {
+        rects.push(Object.assign({}, r));
+      }
+    }
+    topoRects = rects;
+
+    canvas.replaceChildren();
+    if (!rects.length) {
+      summary.textContent = "No displays registered in GlobalSceneGraph.";
+      return;
+    }
+
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const r of rects) {
+      minX = Math.min(minX, r.origin_x_mm);
+      minY = Math.min(minY, r.origin_y_mm);
+      maxX = Math.max(maxX, r.origin_x_mm + r.physical_width_mm);
+      maxY = Math.max(maxY, r.origin_y_mm + r.physical_height_mm);
+    }
+    const spanW = Math.max(1, maxX - minX);
+    const spanH = Math.max(1, maxY - minY);
+    const boxW = Math.max(240, canvas.clientWidth - 24);
+    const boxH = Math.max(130, canvas.clientHeight - 24);
+    const scale = Math.min(boxW / spanW, boxH / spanH);
+
+    for (const r of rects) {
+      const el = document.createElement("div");
+      const isActive = router.active_node_id === r.node_id && router.active_display_id === r.display_id;
+      el.className = isActive ? "topo-monitor active" : "topo-monitor";
+      el.style.left = (12 + (r.origin_x_mm - minX) * scale) + "px";
+      el.style.top = (12 + (r.origin_y_mm - minY) * scale) + "px";
+      el.style.width = Math.max(40, r.physical_width_mm * scale) + "px";
+      el.style.height = Math.max(30, r.physical_height_mm * scale) + "px";
+      const label = (r.name || r.display_id) + " (" + Math.round(r.physical_width_mm) + "x" + Math.round(r.physical_height_mm) + "mm)";
+      el.textContent = label;
+
+      let dragStartX = 0;
+      let dragStartY = 0;
+      let origXMm = r.origin_x_mm;
+      let origYMm = r.origin_y_mm;
+      let activeDrag = false;
+
+      el.addEventListener("pointerdown", (e) => {
+        activeDrag = true;
+        topoDragging = true;
+        dragStartX = e.clientX;
+        dragStartY = e.clientY;
+        origXMm = r.origin_x_mm;
+        origYMm = r.origin_y_mm;
+        el.classList.add("dragging");
+        if (el.setPointerCapture) {
+          el.setPointerCapture(e.pointerId);
+        }
+      });
+
+      el.addEventListener("pointermove", (e) => {
+        if (!activeDrag) {
+          return;
+        }
+        const dxMm = (e.clientX - dragStartX) / scale;
+        const dyMm = (e.clientY - dragStartY) / scale;
+        const others = topoRects.filter((o) => o !== r);
+        const snappedX = snapCoordMm(origXMm + dxMm, r.physical_width_mm, others, true);
+        const snappedY = snapCoordMm(origYMm + dyMm, r.physical_height_mm, others, false);
+        r.origin_x_mm = Math.round(snappedX * 10) / 10;
+        r.origin_y_mm = Math.round(snappedY * 10) / 10;
+        el.style.left = (12 + (r.origin_x_mm - minX) * scale) + "px";
+        el.style.top = (12 + (r.origin_y_mm - minY) * scale) + "px";
+      });
+
+      const endDrag = (e) => {
+        if (!activeDrag) {
+          return;
+        }
+        activeDrag = false;
+        topoDragging = false;
+        el.classList.remove("dragging");
+        const moved = Math.abs(e.clientX - dragStartX) > 2 || Math.abs(e.clientY - dragStartY) > 2;
+        if (moved) {
+          saveTopologyLayout();
+        }
+      };
+
+      el.addEventListener("pointerup", endDrag);
+      el.addEventListener("pointercancel", endDrag);
+      canvas.appendChild(el);
+    }
+
+    summary.textContent = "Rev " + (graph.revision || 0)
+      + " | Active: " + (router.active_node_id || "--") + "/" + (router.active_display_id || "--")
+      + " | Transitions: " + (router.transition_count || 0);
+  } catch (e) {
+    summary.textContent = "Topology unavailable: " + e.message;
+  }
+}
+
+let launcherHits = [];
+let launcherSelectedIdx = 0;
+
+function closeLauncherModal() {
+  const modal = document.getElementById("launcherModal");
+  if (modal) {
+    modal.classList.add("hidden");
+  }
+}
+
+function renderLauncherResults() {
+  const container = document.getElementById("launcherResults");
+  if (!container) {
+    return;
+  }
+  container.replaceChildren();
+  if (!launcherHits.length) {
+    const empty = document.createElement("div");
+    empty.className = "kv";
+    empty.textContent = "No matching allowlisted apps.";
+    container.appendChild(empty);
+    return;
+  }
+  launcherHits.forEach((hit, idx) => {
+    const app = hit.app || {};
+    const item = document.createElement("div");
+    item.className = idx === launcherSelectedIdx ? "launcher-item selected" : "launcher-item";
+
+    const left = document.createElement("div");
+    const title = document.createElement("div");
+    title.className = "notif-title";
+    title.textContent = app.display_name || app.app_id || "App";
+    const meta = document.createElement("div");
+    meta.className = "launcher-meta";
+    meta.textContent = (app.os_name || "OS") + " • " + (app.node_id || "local") + " • " + (app.category || "app");
+    left.appendChild(title);
+    left.appendChild(meta);
+
+    const badge = document.createElement("span");
+    badge.className = hit.local_to_cursor ? "pill ok" : "pill";
+    badge.textContent = hit.local_to_cursor ? "native" : "proxy";
+
+    item.appendChild(left);
+    item.appendChild(badge);
+    item.addEventListener("click", () => launchSelectedApp(idx));
+    container.appendChild(item);
+  });
+}
+
+async function queryLauncher(q) {
+  try {
+    const cursorNode = topoRouter && topoRouter.active_node_id ? topoRouter.active_node_id : "";
+    const url = "/api/launcher/search?q=" + encodeURIComponent(q || "")
+      + "&cursor_node=" + encodeURIComponent(cursorNode)
+      + "&limit=12";
+    const resp = await api(url);
+    launcherHits = Array.isArray(resp.hits) ? resp.hits : [];
+    launcherSelectedIdx = 0;
+    renderLauncherResults();
+  } catch (e) {
+    toast("Launcher search failed: " + e.message, true);
+  }
+}
+
+async function openLauncherModal() {
+  const modal = document.getElementById("launcherModal");
+  const input = document.getElementById("launcherInput");
+  if (!modal || !input) {
+    return;
+  }
+  modal.classList.remove("hidden");
+  input.value = "";
+  input.focus();
+  await queryLauncher("");
+}
+
+async function launchSelectedApp(idx) {
+  const hit = launcherHits[idx];
+  if (!hit || !hit.app) {
+    return;
+  }
+  const app = hit.app;
+  const cursorNode = topoRouter && topoRouter.active_node_id ? topoRouter.active_node_id : "";
+  const cursorDisplay = topoRouter && topoRouter.active_display_id ? topoRouter.active_display_id : "display-1";
+  try {
+    const resp = await api("/api/launcher/launch", "POST", {
+      app_id: app.app_id,
+      cursor_node_id: cursorNode,
+      cursor_display_id: cursorDisplay,
+      dry_run: false
+    });
+    closeLauncherModal();
+    if (resp.toast_message) {
+      toast(resp.toast_message, false);
+    } else {
+      toast("Launched " + (app.display_name || app.app_id) + " (" + (resp.route || "ok") + ")");
+    }
+  } catch (e) {
+    toast("Launch failed: " + e.message, true);
+  }
+}
+
+async function refreshNotifications() {
+  const listEl = document.getElementById("notifList");
+  const pill = document.getElementById("notifCountPill");
+  if (!listEl || !pill) {
+    return;
+  }
+  try {
+    const data = await api("/api/notifications");
+    const items = Array.isArray(data.notifications) ? data.notifications : [];
+    pill.textContent = items.length + " active";
+    listEl.replaceChildren();
+    if (!items.length) {
+      const empty = document.createElement("div");
+      empty.className = "kv";
+      empty.textContent = "No active mirrored notifications.";
+      listEl.appendChild(empty);
+      return;
+    }
+    for (const n of items) {
+      const row = document.createElement("div");
+      row.className = "notif-item";
+
+      const main = document.createElement("div");
+      main.className = "notif-main";
+      const title = document.createElement("div");
+      title.className = "notif-title";
+      title.textContent = "[" + (n.app_name || "Hive") + "] " + (n.title || "Notification");
+      const body = document.createElement("div");
+      body.className = "notif-body";
+      body.textContent = (n.body || "") + (n.redacted ? " (redacted)" : "");
+      main.appendChild(title);
+      main.appendChild(body);
+
+      const dismissBtn = document.createElement("button");
+      dismissBtn.className = "sec";
+      dismissBtn.textContent = "Dismiss";
+      dismissBtn.addEventListener("click", async () => {
+        try {
+          await api("/api/notifications/dismiss", "POST", { notification_id: n.notification_id });
+          await refreshNotifications();
+        } catch (e) {
+          toast("Dismiss failed: " + e.message, true);
+        }
+      });
+
+      row.appendChild(main);
+      row.appendChild(dismissBtn);
+      listEl.appendChild(row);
+    }
+  } catch (e) {
+    pill.textContent = "error";
+  }
+}
+
+const btnQuickLaunch = document.getElementById("btnQuickLaunch");
+if (btnQuickLaunch) {
+  btnQuickLaunch.addEventListener("click", openLauncherModal);
+}
+const btnCloseLauncher = document.getElementById("btnCloseLauncher");
+if (btnCloseLauncher) {
+  btnCloseLauncher.addEventListener("click", closeLauncherModal);
+}
+const launcherInput = document.getElementById("launcherInput");
+if (launcherInput) {
+  launcherInput.addEventListener("input", (e) => queryLauncher(e.target.value));
+  launcherInput.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeLauncherModal();
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (launcherHits.length) {
+        launcherSelectedIdx = (launcherSelectedIdx + 1) % launcherHits.length;
+        renderLauncherResults();
+      }
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (launcherHits.length) {
+        launcherSelectedIdx = (launcherSelectedIdx - 1 + launcherHits.length) % launcherHits.length;
+        renderLauncherResults();
+      }
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      launchSelectedApp(launcherSelectedIdx);
+    }
+  });
+}
+document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    openLauncherModal();
+  } else if (e.key === "Escape") {
+    closeLauncherModal();
+  }
+});
 
 syncInputMasking(false);
 refresh().then(scheduleNextPoll);

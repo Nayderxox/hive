@@ -7,9 +7,12 @@ installers/
 *.zip
 *.tar.gz
 
-# Maven / Java build artifacts
+# Maven / Java / CMake build artifacts
 target/
 out/
+native/build/
+build/
+cmake-build-*/
 *.class
 *.jar
 *.war

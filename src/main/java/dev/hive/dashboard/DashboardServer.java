@@ -3,7 +3,9 @@ package dev.hive.dashboard;
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import dev.hive.config.ScreenEdge;
 import dev.hive.host.HiveHost;
+import dev.hive.mesh.MonitorRect;
 import dev.hive.security.Security;
 import dev.hive.util.Json;
 import java.io.ByteArrayOutputStream;
@@ -14,8 +16,10 @@ import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -59,8 +63,10 @@ public final class DashboardServer implements AutoCloseable {
     private ExecutorService executor;
 
     private final String indexHtmlTemplate;
+    private final String webDisplayHtmlTemplate;
     private final byte[] stylesCss;
     private final byte[] appJs;
+    private final byte[] webDisplayJs;
     private final byte[] iconPng;
     private final byte[] faviconIco;
 
@@ -73,8 +79,10 @@ public final class DashboardServer implements AutoCloseable {
         this.port = port;
         this.bootstrapTokens = Objects.requireNonNull(bootstrapTokens, "bootstrapTokens");
         this.indexHtmlTemplate = new String(loadResource("/web/index.html", true), StandardCharsets.UTF_8);
+        this.webDisplayHtmlTemplate = new String(loadResource("/web/web-display.html", true), StandardCharsets.UTF_8);
         this.stylesCss = loadResource("/web/styles.css", true);
         this.appJs = loadResource("/web/app.js", true);
+        this.webDisplayJs = loadResource("/web/web-display.js", true);
         this.iconPng = loadResource("/assets/hive.png", false);
         this.faviconIco = loadResource("/assets/hive.ico", false);
     }
@@ -210,6 +218,21 @@ public final class DashboardServer implements AutoCloseable {
             sendBytes(exchange, appJs, "application/javascript; charset=utf-8", 200);
             return;
         }
+        if ("/web-display".equals(route)) {
+            if (!checkRequest(exchange, true, false, false)) {
+                return;
+            }
+            byte[] body = webDisplayHtmlTemplate.replace("__CSRF_TOKEN__", csrfToken).getBytes(StandardCharsets.UTF_8);
+            sendBytes(exchange, body, "text/html; charset=utf-8", 200);
+            return;
+        }
+        if ("/web-display.js".equals(route)) {
+            if (!checkRequest(exchange, true, false, false)) {
+                return;
+            }
+            sendBytes(exchange, webDisplayJs, "application/javascript; charset=utf-8", 200);
+            return;
+        }
         if ("/icon.png".equals(route) && iconPng.length > 0) {
             if (!checkRequest(exchange, false, false, false)) {
                 return;
@@ -230,6 +253,67 @@ public final class DashboardServer implements AutoCloseable {
             }
             boolean reveal = "1".equals(query.get("reveal"));
             sendJson(exchange, host.getStatus(reveal), 200);
+            return;
+        }
+        if ("/api/topology".equals(route)) {
+            if (!checkRequest(exchange, true, true, false)) {
+                return;
+            }
+            sendJson(exchange, host.getTopologySnapshot(), 200);
+            return;
+        }
+        if ("/api/launcher/search".equals(route)) {
+            if (!checkRequest(exchange, true, true, false)) {
+                return;
+            }
+            String q = query.getOrDefault("q", "");
+            String cursorNode = query.getOrDefault("cursor_node", "");
+            int limit = 20;
+            String rawLimit = query.get("limit");
+            if (rawLimit != null && !rawLimit.isBlank()) {
+                try {
+                    limit = Integer.parseInt(rawLimit.trim());
+                } catch (NumberFormatException ignored) {
+                    limit = 20;
+                }
+            }
+            sendJson(exchange, host.searchLauncherApps(q, cursorNode, limit), 200);
+            return;
+        }
+        if ("/api/notifications".equals(route)) {
+            if (!checkRequest(exchange, true, true, false)) {
+                return;
+            }
+            boolean includeDismissed = "1".equals(query.get("include_dismissed"));
+            sendJson(exchange, host.getNotificationsSnapshot(includeDismissed), 200);
+            return;
+        }
+        if ("/api/vfs/stubs".equals(route)) {
+            if (!checkRequest(exchange, true, true, false)) {
+                return;
+            }
+            sendJson(exchange, host.getVfsStubsSnapshot(), 200);
+            return;
+        }
+        if ("/api/platform/linux".equals(route)) {
+            if (!checkRequest(exchange, true, true, false)) {
+                return;
+            }
+            sendJson(exchange, host.getLinuxPlatformSnapshot(), 200);
+            return;
+        }
+        if ("/api/mobile/android".equals(route)) {
+            if (!checkRequest(exchange, true, true, false)) {
+                return;
+            }
+            sendJson(exchange, host.getAndroidBridgeSnapshot(), 200);
+            return;
+        }
+        if ("/api/mobile/universal".equals(route)) {
+            if (!checkRequest(exchange, true, true, false)) {
+                return;
+            }
+            sendJson(exchange, host.getUniversalDisplaySnapshot(), 200);
             return;
         }
         sendJson(exchange, Map.of("error", "Not found"), 404);
@@ -282,6 +366,47 @@ public final class DashboardServer implements AutoCloseable {
                     triggerShutdown = true;
                 }
                 case "/api/config" -> responsePayload = host.updateConfig(body);
+                case "/api/topology/monitors" -> responsePayload = host.updateTopologyMonitors(
+                    requireString(body, "node_id"),
+                    parseMonitorsList(body.get("monitors"))
+                );
+                case "/api/topology/edge-test" -> responsePayload = host.testTopologyEdgeCrossing(
+                    requireString(body, "src_node_id"),
+                    requireString(body, "src_display_id"),
+                    ScreenEdge.fromWire(requireString(body, "edge")),
+                    Json.asDouble(body.get("norm_pos"), 0.5)
+                );
+                case "/api/topology/sink-toggle" -> responsePayload = host.setInputRouterMode(
+                    requireString(body, "mode"),
+                    optionalString(body, "peer_node_id"),
+                    optionalString(body, "display_id")
+                );
+                case "/api/launcher/launch" -> responsePayload = host.launchLauncherApp(
+                    requireString(body, "app_id"),
+                    optionalString(body, "cursor_node_id"),
+                    optionalString(body, "cursor_display_id"),
+                    Json.asBoolean(body.get("dry_run"), false)
+                );
+                case "/api/notifications/send" -> responsePayload = host.sendMirroredNotification(
+                    optionalString(body, "app_name"),
+                    requireString(body, "title"),
+                    optionalString(body, "body"),
+                    optionalString(body, "urgency"),
+                    Json.asBoolean(body.get("dry_run"), false)
+                );
+                case "/api/notifications/dismiss" -> responsePayload = host.dismissMirroredNotification(
+                    requireString(body, "notification_id")
+                );
+                case "/api/vfs/remove" -> responsePayload = host.removeVfsStub(
+                    requireString(body, "stub_id")
+                );
+                case "/api/mobile/android/viewport" -> responsePayload = host.registerAndroidSinkViewport(body);
+                case "/api/mobile/android/app-launch" -> responsePayload = host.launchAndroidVirtualApp(body);
+                case "/api/mobile/apple/register" -> responsePayload = host.registerAppleDisplay(body);
+                case "/api/webdisplay/register" -> responsePayload = host.registerWebDisplayClient(body);
+                case "/api/webdisplay/unregister" -> responsePayload = host.unregisterWebDisplayClient(
+                    requireString(body, "client_id")
+                );
                 default -> {
                     sendJson(exchange, Map.of("error", "Not found"), 404);
                     return;
@@ -538,6 +663,21 @@ public final class DashboardServer implements AutoCloseable {
             );
         }
         return map;
+    }
+
+    private static List<MonitorRect> parseMonitorsList(Object rawList) {
+        if (!(rawList instanceof List<?> items)) {
+            throw new IllegalArgumentException("monitors must be a JSON array");
+        }
+        List<MonitorRect> monitors = new ArrayList<>(items.size());
+        for (Object item : items) {
+            Map<String, Object> itemMap = Json.asMap(item);
+            if (itemMap == null) {
+                throw new IllegalArgumentException("Each monitor entry must be a JSON object");
+            }
+            monitors.add(MonitorRect.fromMap(itemMap));
+        }
+        return monitors;
     }
 
     private static byte[] loadResource(String path, boolean required) throws IOException {

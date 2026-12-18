@@ -8,7 +8,21 @@ import dev.hive.config.ScreenEdge;
 import dev.hive.config.WorkspaceMode;
 import dev.hive.drivers.Drivers;
 import dev.hive.drivers.UsbIpDevice;
+import dev.hive.launcher.CrossOsAppIndex;
 import dev.hive.launcher.Launcher;
+import dev.hive.launcher.MirroredNotification;
+import dev.hive.launcher.NotificationMirrorService;
+import dev.hive.launcher.UnifiedLauncherService;
+import dev.hive.mesh.BidirectionalInputRouter;
+import dev.hive.mesh.GlobalSceneGraph;
+import dev.hive.mesh.HyprlandBridge;
+import dev.hive.mobile.AndroidAppLaunchSpec;
+import dev.hive.mobile.AndroidNodeBridge;
+import dev.hive.mobile.AndroidSafeAreaViewport;
+import dev.hive.mobile.AppleDeviceSpec;
+import dev.hive.mobile.UniversalDisplayHub;
+import dev.hive.mobile.WebCodecsDisplaySpec;
+import dev.hive.mesh.MonitorRect;
 import dev.hive.protocol.BenchServer;
 import dev.hive.protocol.DiscoveryBeacon;
 import dev.hive.protocol.HiveCrypto;
@@ -19,6 +33,7 @@ import dev.hive.security.FileInbox;
 import dev.hive.security.SecureFiles;
 import dev.hive.security.Security;
 import dev.hive.transfer.FileTransferService;
+import dev.hive.transfer.LazyFileBroker;
 import dev.hive.util.Json;
 import dev.hive.util.ProcessUtil;
 import java.io.IOException;
@@ -31,10 +46,13 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -111,6 +129,16 @@ public final class HiveHost implements AutoCloseable {
     private final WorkspaceController workspaceController;
     private final ClipboardSyncController clipboardController;
     private final HostStatusService statusService;
+    private final GlobalSceneGraph sceneGraph = new GlobalSceneGraph();
+    private final BidirectionalInputRouter inputRouter;
+    private final AtomicReference<CrossOsAppIndex> appIndexRef = new AtomicReference<>(new CrossOsAppIndex());
+    private final CrossOsAppIndex appIndex = appIndexRef.get();
+    private final NotificationMirrorService notificationService = new NotificationMirrorService();
+    private final AndroidNodeBridge androidNodeBridge = new AndroidNodeBridge(null);
+    private final UniversalDisplayHub universalDisplayHub = new UniversalDisplayHub(null);
+    private final UnifiedLauncherService launcherService;
+    private final AtomicReference<LazyFileBroker> lazyFileBrokerRef = new AtomicReference<>();
+    private final LazyFileBroker lazyFileBroker;
 
     private DiscoveryBeacon beacon;
     private RpcServer rpcServer;
@@ -213,6 +241,31 @@ public final class HiveHost implements AutoCloseable {
         this.keyRing = HiveCrypto.KeyRing.forToken(initial.getPairToken());
         this.configPath = configPath != null ? configPath : HiveConfig.defaultConfigPath();
         this.configDir = SecureFiles.resolveParentDir(this.configPath);
+        String localId = initial.getNodeId();
+        this.sceneGraph.updateNodeMonitors(
+            localId,
+            List.of(new MonitorRect(
+                localId,
+                "display-1",
+                initial.getNodeName(),
+                0,
+                0,
+                1920,
+                1080,
+                0.0,
+                0.0,
+                597.0,
+                336.0,
+                1.0,
+                60,
+                true,
+                false
+            ))
+        );
+        this.inputRouter = new BidirectionalInputRouter(localId, this.sceneGraph, true);
+        this.launcherService = new UnifiedLauncherService(localId, this.appIndex, this.sceneGraph, null);
+        this.lazyFileBroker = new LazyFileBroker(localId, this.configDir.resolve("vfs-cache"), null, false);
+        this.lazyFileBrokerRef.set(this.lazyFileBroker);
         this.allowLoopbackPeers = allowLoopbackPeers;
         this.peer = new PeerState(initial.getPeerIp(), initial.getRpcPort(), initial.getBenchPort(), System::nanoTime);
         this.rpcCallerOverride = rpcCallerOverride;
@@ -923,6 +976,202 @@ public final class HiveHost implements AutoCloseable {
     }
 
     /** Assembles status completely off {@code configLock} so slow probes never block mutations or RPCs. */
+    public Map<String, Object> getTopologySnapshot() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("scene_graph", sceneGraph.toMap());
+        out.put("input_router", inputRouter.getStateSnapshot());
+        return out;
+    }
+
+    public Map<String, Object> updateTopologyMonitors(String nodeId, List<MonitorRect> monitors) {
+        sceneGraph.updateNodeMonitors(nodeId, monitors);
+        return getTopologySnapshot();
+    }
+
+    public Map<String, Object> setInputRouterMode(String mode, String peerNodeId, String displayId)
+        throws IOException {
+        if ("idle".equals(mode)) {
+            inputRouter.setIdle(null);
+        } else if ("sink".equals(mode)) {
+            String targetPeer = (peerNodeId == null || peerNodeId.isBlank())
+                ? String.valueOf(inputRouter.getStateSnapshot().get("local_node_id"))
+                : peerNodeId.trim();
+            String targetDisplay = (displayId == null || displayId.isBlank())
+                ? "display-1"
+                : displayId.trim();
+            inputRouter.activateSink(targetPeer, targetDisplay, null);
+        } else {
+            throw new IllegalArgumentException("mode must be 'idle' or 'sink'");
+        }
+        return getTopologySnapshot();
+    }
+
+    public Map<String, Object> testTopologyEdgeCrossing(
+        String srcNodeId,
+        String srcDisplayId,
+        ScreenEdge edge,
+        double normPos
+    ) throws IOException {
+        Optional<GlobalSceneGraph.EdgeCrossingResult> hit = inputRouter.handleEdgeHit(
+            srcNodeId,
+            srcDisplayId,
+            edge,
+            normPos
+        );
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("matched", hit.isPresent());
+        if (hit.isPresent()) {
+            GlobalSceneGraph.EdgeCrossingResult target = hit.get();
+            out.put("target_node_id", target.targetNodeId());
+            out.put("target_display_id", target.targetDisplayId());
+            out.put("target_x_px", target.targetXPx());
+            out.put("target_y_px", target.targetYPx());
+            out.put("target_physical_mm", target.targetPhysicalMm());
+        }
+        out.put("topology", getTopologySnapshot());
+        return out;
+    }
+
+    public CrossOsAppIndex getAppIndex() {
+        return appIndexRef.get();
+    }
+
+    public NotificationMirrorService getNotificationService() {
+        return notificationService;
+    }
+
+    public LazyFileBroker getLazyFileBroker() {
+        return lazyFileBrokerRef.get();
+    }
+
+    public Map<String, Object> getVfsStubsSnapshot() {
+        return lazyFileBroker.snapshot();
+    }
+
+    public Map<String, Object> getLinuxPlatformSnapshot() {
+        return HyprlandBridge.buildLocalPlatformSnapshot(null);
+    }
+
+    public Map<String, Object> getAndroidBridgeSnapshot() {
+        return androidNodeBridge.snapshot();
+    }
+
+    public Map<String, Object> registerAndroidSinkViewport(Map<String, Object> body) throws IOException {
+        AndroidSafeAreaViewport viewport = AndroidSafeAreaViewport.fromMap(body);
+        String displayName = body == null ? "" : Json.asString(body.get("display_name"), "");
+        double originXMm = body == null ? 0.0 : Json.asDouble(body.get("origin_x_mm"), 0.0);
+        double originYMm = body == null ? 0.0 : Json.asDouble(body.get("origin_y_mm"), 0.0);
+        return androidNodeBridge.registerSinkViewport(viewport, displayName, originXMm, originYMm, sceneGraph);
+    }
+
+    public Map<String, Object> launchAndroidVirtualApp(Map<String, Object> body) throws IOException {
+        AndroidAppLaunchSpec spec = AndroidAppLaunchSpec.fromMap(body);
+        return androidNodeBridge.launchAppOnVirtualDisplay(spec);
+    }
+
+    public Map<String, Object> getUniversalDisplaySnapshot() {
+        return universalDisplayHub.snapshot();
+    }
+
+    public Map<String, Object> registerAppleDisplay(Map<String, Object> body) throws IOException {
+        AppleDeviceSpec spec = AppleDeviceSpec.fromMap(body);
+        double originXMm = body == null ? 0.0 : Json.asDouble(body.get("origin_x_mm"), 0.0);
+        double originYMm = body == null ? 0.0 : Json.asDouble(body.get("origin_y_mm"), 0.0);
+        return universalDisplayHub.registerAppleDevice(spec, originXMm, originYMm, sceneGraph);
+    }
+
+    public Map<String, Object> registerWebDisplayClient(Map<String, Object> body) throws IOException {
+        WebCodecsDisplaySpec spec = WebCodecsDisplaySpec.fromMap(body);
+        double originXMm = body == null ? 0.0 : Json.asDouble(body.get("origin_x_mm"), 0.0);
+        double originYMm = body == null ? 0.0 : Json.asDouble(body.get("origin_y_mm"), 0.0);
+        return universalDisplayHub.registerWebClient(spec, originXMm, originYMm, sceneGraph);
+    }
+
+    public Map<String, Object> unregisterWebDisplayClient(String clientId) {
+        return universalDisplayHub.removeWebClient(clientId, sceneGraph);
+    }
+
+    public Map<String, Object> removeVfsStub(String stubId) throws IOException {
+        boolean removed = lazyFileBroker.removeStub(stubId);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("stub_id", stubId);
+        out.put("removed", removed);
+        return out;
+    }
+
+    public Map<String, Object> searchLauncherApps(String query, String cursorNodeId, int limit) {
+        List<CrossOsAppIndex.SearchHit> hits = appIndex.search(query, cursorNodeId, limit);
+        List<Map<String, Object>> hitMaps = new ArrayList<>(hits.size());
+        for (CrossOsAppIndex.SearchHit hit : hits) {
+            hitMaps.add(hit.toMap());
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("revision", appIndex.getRevision());
+        out.put("hits", hitMaps);
+        return out;
+    }
+
+    public Map<String, Object> launchLauncherApp(
+        String appId,
+        String cursorNodeId,
+        String cursorDisplayId,
+        boolean dryRun
+    ) throws IOException {
+        return launcherService.launch(appId, cursorNodeId, cursorDisplayId, dryRun);
+    }
+
+    public Map<String, Object> getNotificationsSnapshot(boolean includeDismissed) {
+        if (!includeDismissed) {
+            return notificationService.snapshot();
+        }
+        List<MirroredNotification> list = notificationService.listActive(true);
+        List<Map<String, Object>> maps = new ArrayList<>(list.size());
+        for (MirroredNotification item : list) {
+            maps.add(item.toMap());
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("total_count", list.size());
+        out.put("active_count", notificationService.listActive(false).size());
+        out.put("notifications", maps);
+        return out;
+    }
+
+    public Map<String, Object> sendMirroredNotification(
+        String appName,
+        String title,
+        String body,
+        String urgency,
+        boolean dryRun
+    ) throws IOException {
+        HiveConfig cfgSnap = currentConfig();
+        String notifId = "notif-" + UUID.randomUUID().toString().substring(0, 8);
+        MirroredNotification notif = new MirroredNotification(
+            notifId,
+            cfgSnap.getNodeId(),
+            cfgSnap.getNodeName(),
+            (appName == null || appName.isBlank()) ? "Hive" : appName,
+            title,
+            body == null ? "" : body,
+            (urgency == null || urgency.isBlank()) ? "normal" : urgency,
+            System.currentTimeMillis(),
+            false,
+            false,
+            false
+        );
+        return notificationService.ingest(notif, dryRun).toMap();
+    }
+
+    public Map<String, Object> dismissMirroredNotification(String notificationId) {
+        if (notificationId == null || notificationId.isBlank()) {
+            throw new IllegalArgumentException("notification_id cannot be blank");
+        }
+        boolean dismissed = notificationService.dismiss(notificationId);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("notification_id", notificationId.trim());
+        out.put("dismissed", dismissed);
+        return out;
+    }
+
     public Map<String, Object> getStatus(boolean revealSensitive) {
         HiveConfig cfgSnap = currentConfig();
         PeerState.PeerSnapshot peerSnap = peer.snapshot();

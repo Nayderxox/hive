@@ -5,16 +5,17 @@
 # Hive
 
 [![CI](https://github.com/Nayderxox/hive/actions/workflows/ci.yml/badge.svg)](https://github.com/Nayderxox/hive/actions/workflows/ci.yml)
-[![Release v2.0.0](https://img.shields.io/badge/release-v2.0.0-blue.svg)](https://github.com/Nayderxox/hive/releases)
+[![Release v3.0.0](https://img.shields.io/badge/release-v3.0.0-blue.svg)](https://github.com/Nayderxox/hive/releases)
 [![Java 21+](https://img.shields.io/badge/java-21%2B-orange.svg)](https://adoptium.net/)
+[![C++20](https://img.shields.io/badge/native-C%2B%2B20%20hive--engine-00599C.svg)](CMakeLists.txt)
 [![Maven](https://img.shields.io/badge/build-Maven%203.9%2B-C71A36.svg)](pom.xml)
 [![Zero Runtime Deps](https://img.shields.io/badge/dependencies-zero-brightgreen.svg)](pom.xml)
-[![Crypto: HIVE_V4 ChaCha20-Poly1305](https://img.shields.io/badge/crypto-HIVE__V4%20ChaCha20--Poly1305-blue.svg)](SECURITY.md)
+[![Crypto: HIVE_V4 / HIVE_V5 X25519 PFS](https://img.shields.io/badge/crypto-HIVE__V4%20%2F%20HIVE__V5%20X25519%20PFS-blue.svg)](SECURITY.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-**Zero-dependency Java 21 Windows 11 (primary) + macOS (satellite) unified desktop orchestrator over LAN.**
+**Hive v3.0.0 Fabric: zero-runtime-dependency Java 21 control plane + isolated C++20 `hive-engine` cross-OS workstation and mesh fabric over LAN.**
 
-Hive unifies a Windows PC and a MacBook into one workstation — mounting the Mac's built-in microphone natively into Windows Device Manager (for Discord/games), sliding your Windows mouse and keyboard across to macOS over an authenticated OpenSSH reverse tunnel, extending your Windows desktop onto the Mac screen, and sharing clipboard/files over a hardened **`HIVE_V4` ChaCha20-Poly1305 + HKDF-SHA256** control plane powered entirely by standard JDK 21 APIs.
+Hive unifies Windows, macOS, Linux (including native Hyprland IPC), Android, iOS/iPadOS, and self-hosted browser thin displays into one seamless workstation and symmetric N-node mesh (`hive mesh`) — pairing a pure JDK 21 control plane (`HIVE_V4` + `HIVE_V5` X25519 ephemeral PFS) with a process-isolated C++20 `hive-engine` over an authenticated owner-only `AF_UNIX` `HIPC` channel for low-latency bidirectional UDP input, hardware-accelerated dual-stream media, window teleportation, cross-OS Dwindle/Master tiling, unified app launching, lazy virtual file drag-and-drop, and universal mobile/web displays.
 
 ---
 
@@ -22,50 +23,44 @@ Hive unifies a Windows PC and a MacBook into one workstation — mounting the Ma
 
 ```mermaid
 flowchart LR
-    subgraph WIN["Windows 11 (Default Primary Host)"]
-        UI["Loopback Web UI\n127.0.0.1:47822\nSingle-Use 30s Bootstrap -> HttpOnly Cookie\nStrict CSP + CSRF + Server-Side Privacy Mode"]
-        HOST["dev.hive.host.HiveHost\nCohesive Controllers (Mic, Workspace,\nClipboard, Lock-Free Status)"]
-        USB["usbip-win2\nWHQL-signed Driver"]
-        DF_S["Deskflow 1.27 Server\n127.0.0.1:24800 ONLY"]
-        APO["Apollo\nVirtual Display Host"]
-        UI --> HOST
-        HOST --> USB
-        HOST --> DF_S
-        HOST --> APO
+    subgraph CP["Java 21 Control Plane (Zero Runtime Deps)"]
+        UI["Loopback Web UI & Thin Display\n127.0.0.1:47822\n30s Bootstrap -> HttpOnly Cookie\nStrict CSP + /web-display"]
+        MESH["dev.hive.mesh.HiveNode\nPeerRegistry · LeaderElection\nGlobalSceneGraph (physical mm)\nLinkProber · BidirectionalInputRouter\nWindowTeleportCoordinator"]
+        SERV["Services & Bridges\nCrossOsAppIndex · UnifiedLauncherService\nNotificationMirrorService · LayoutCoordinator\nLazyFileBroker · AndroidNodeBridge\nHyprlandBridge · UniversalDisplayHub"]
+        UI --> MESH
+        MESH --> SERV
     end
 
-    subgraph MAC["macOS (Satellite)"]
-        SAT["dev.hive.satellite.HiveSatellite\nMedia Controller + Telemetry + FileInbox"]
-        LC["Longcable\nCoreAudio Virtual USB Mic"]
-        DF_C["Deskflow 1.27 Client\n127.0.0.1:24800 ONLY"]
-        ML["Moonlight\nExtended Screen Client"]
-        SAT --> LC
-        SAT --> DF_C
-        SAT --> ML
+    subgraph ENG["Isolated C++20 hive-engine (native/)"]
+        CORE["hive_core\nAF_UNIX HIPC + HIVE-IPC-AUTH-V1\nChaCha20-Poly1305 · HMAC-SHA256"]
+        INP["hive_input\nEncrypted UDP Input (HINP)\nHID Keymap · game_guard"]
+        STR["hive_stream\nEncrypted UDP Media · Cauchy RS-FEC\nQOI Dirty-Tile · 4:4:4 Chroma · 10ms Audio"]
+        PRX["hive_proxy & hive_layout\nVirtual Display · PopupTree · drm_guard\nDwindle/Master · CBezierCurve · hive.conf"]
+        XFER["hive_transfer & hive_mobile & hive_hyprland\nVirtual File Stubs · android_viewport\napple_usbmux · Hyprland IPC"]
+        CORE --> INP
+        CORE --> STR
+        CORE --> PRX
+        CORE --> XFER
     end
 
-    HOST <-->|"HIVE_V4 (TCP 47821 / Bench TCP 47823 / UDP 47820)\nChaCha20-Poly1305 + HKDF-SHA256 KeyRing\nFail-Closed ReplayCache · Anti-Reflection · Read/Write Slowloris Guards"| SAT
-    USB <-->|"USB/IP Zero-Copy (TCP 3240)\nDevice Manager Mic + USB Peripherals"| LC
-    DF_S <-->|"SSH-Only Reverse Tunnel (TCP 22)\nStrictHostKeyChecking=yes · Loopback-Only Forwarding"| DF_C
-    APO <-->|"Hardware-Encoded LAN Stream\nVirtual Display + Optional Audio"| ML
+    CP <-->|"Owner-Only AF_UNIX HIPC\nStdin Secret + HIVE-IPC-AUTH-V1 HMAC-SHA256\nWatchdog + Crash-Loop Limiter"| CORE
+    MESH <-->|"HIVE_V4 / HIVE_V5 X25519 PFS (TCP 47821 / Bench TCP 47823 / UDP 47820)\nChaCha20-Poly1305 + HKDF-SHA256 · Fail-Closed ReplayCache · Anti-Reflection"| PEERS["Paired Mesh Peers\nWindows · macOS · Linux\nAndroid · iOS/iPadOS · WebCodecs"]
+    INP <-->|"Encrypted UDP (ChaCha20-Poly1305)"| PEERS
+    STR <-->|"Encrypted UDP + RS-FEC"| PEERS
 ```
 
 ## Key Engineering & Security Decisions
-- **Zero Runtime Dependencies (Pure Java 21):** Built solely with standard JDK 21 APIs (`javax.crypto.Cipher` ChaCha20-Poly1305, `HmacSHA256` RFC 5869 HKDF, `jdk.httpserver`, `java.net.http`, virtual threads, Java 21 `record`/`enum`). Only JUnit 5 is used in `test` scope.
-- **Why LAN instead of a USB-C cable?** Standard USB 3.2 Type-C ports on Windows laptops are host-to-device and cannot form a host-to-host data bridge without USB4/Thunderbolt networking. Over local 5 GHz Wi-Fi ↔ 1 Gbps Ethernet, real peer-to-peer latency is ~5 ms (300+ Mbps) — imperceptible for Discord voice, cursor KVM, and 60 Hz extended displays.
-- **Hardened `HIVE_V4` Wire Protocol (`ChaCha20-Poly1305` + `HKDF-SHA256`):** Uses RFC 8439 `ChaCha20-Poly1305`, RFC 5869 `HKDF-SHA256` with per-token `KeyRing` subkey caching, 64-bit `long` UTC epoch-ms timestamps, a 69-byte pre-body header MAC (blocks unauthenticated RAM amplification), direction + `senderId` reflection protection, a monotonic-clock **fail-closed `ReplayCache`** (never evicts active nonces under load), and a unified 76-byte MAC-authenticated `BenchV4` header with a write-side Slowloris watchdog.
-- **Strict 256-Bit Hex Pairing & Hidden Secret Entry:** Enforces 64-character (256-bit) hexadecimal `pair_token` values with low-entropy/repeating-pattern rejection, refuses silent fallback to visible token prompts when no hidden `Console` is available (supporting `HIVE_PAIR_TOKEN` or explicit `--token-stdin`), and provides explicit migration (`--migrate-token`) and rotation (`--rotate-token`).
-- **Explicit Microphone & Workspace State Machines:**
-  - **Microphone (`MicState`):** Transitions explicitly through `disconnected`, `connecting`, `waiting_for_sharing`, `waiting_for_device`, `attaching`, `active`, `disconnecting`, and `failed` — distinguishing Longcable installation, macOS sharing toggle, USB/IP device export, and verified local port attachment while propagating failed `mic_start` RPCs and cleaning up partial connections on failure, reconnect, or disconnect.
-  - **Workspace (`WorkspaceTransitionState`):** Transitions through `idle`, `transitioning`, `operational`, `failed`, and `recovering` — verifying Windows Apollo startup (`sc start` + `RUNNING` state) and macOS Moonlight/Deskflow post-launch health, tearing down both local and remote processes on failure, never reporting a failed mode as operational, and recovering cleanly via `Stop` or retry.
-- **SSH-Only Fail-Closed KVM (`127.0.0.1`-only bind):** Hive binds `deskflow-core` strictly to `127.0.0.1:24800` on Windows and forwards it over an authenticated OpenSSH reverse tunnel (`StrictHostKeyChecking=yes`, `IdentitiesOnly=yes`). Unverified LAN TLS fallback (`checkPeerFingerprints=false`) is completely removed; missing `mac_ssh_user` or failed tunnel/RPC startup fails closed and cleans up all subprocesses.
-- **Network Exposure & Firewall Hardening:** RPC (`47821`) and Bench (`47823`) default to `0.0.0.0` (overridable via `--bind` or `bind_address`) with pre-auth private-LAN source-IP filtering and per-IP/global concurrency limits; UDP discovery (`47820`) remains wildcard-bound unless disabled with `--no-broadcast`; the dashboard (`127.0.0.1:47822`) and Deskflow (`127.0.0.1:24800`) bind strictly to loopback. See [SECURITY.md](SECURITY.md) and `./scripts/setup_macos.sh --firewall-guidance` for Windows and macOS firewall rules.
-- **Single-Use Bootstrap Dashboard, Clipboard Privacy & Streamer Safety:** Loopback-only (`127.0.0.1:47822`) UI exchanges a single-use 30-second bootstrap nonce (`GET /?auth=<nonce>`) into an independent `HttpOnly; SameSite=Strict` session cookie behind strict CSP, DNS-rebinding `Host` allowlist, `Origin`/`Sec-Fetch-Site`, `X-Hive-CSRF`, and **server-side Privacy Mode**. Clipboard auto-sync includes an immediate **Pause/Resume** control, header/card visibility, automatic sensitive-content blocking (keys, tokens, JWTs, credentials, cards, probable passwords), and zero clipboard content logging.
-- **Atomic Owner-Only Persistence & Hardened Inbox:** Secrets (`config.json`, `runtime.json`) are written atomically via temp file + rename with owner-only creation permissions (`0600` POSIX attributes / Windows `AclFileAttributeView` NTFS ACLs). Incoming files use atomic `CREATE_NEW` writes in `FileInbox`, blocking path traversal, symlinks, trailing dots/spaces, and Windows reserved device names (`CON`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`).
-- **Strict IP Allowlist & Runtime-Only CLI Overrides:** Rejects public IPs, hostnames, and link-local addresses (`169.254.0.0/16`, `fe80::/10`), keeping loopback disabled for LAN peers/SSH/USBIP. CLI overrides (`--peer`, `--host`, `--bind`, `--token`, `--dashboard-port`, `--no-broadcast`) apply only to the current process without mutating `config.json`.
-- **Pinned Supply Chain & Build Quality Gates:** Setup scripts pin SHA-256 digests, verify `usbip-win2` Authenticode publisher (`Cloudyne Systems`), verify macOS `Deskflow.app` `codesign --verify --deep --strict` + Team ID (`5QCJCX8C37`) **before** copying via `ditto`, and scope Windows Firewall rules strictly to Hive's ports + Java binaries on the **`Private`** profile by default. Builds enforce `-Xlint:all -Werror`, Maven Enforcer (Java 21+, Maven 3.9+), Checkstyle, SpotBugs, JaCoCo, reproducible builds, and SHA-pinned GitHub Actions with `shellcheck`, `PSScriptAnalyzer`, and `node --check`.
+- **Zero Runtime Dependencies (Pure Java 21) + Isolated C++20 `hive-engine`:** The control plane uses solely standard JDK 21 APIs (`javax.crypto.Cipher` ChaCha20-Poly1305, `X25519` KeyAgreement, `HmacSHA256` RFC 5869 HKDF, `jdk.httpserver`, `java.net.http`, virtual threads, Java 21 `record`/`enum`), with JUnit 5 in `test` scope only. Performance-critical capture, encoding, input injection, tiling, and virtual filesystem stubs run in a separate C++20 `hive-engine` process (`native/`) supervised by `NativeEngineSupervisor` over an owner-only `AF_UNIX` `HIPC` binary socket (96-byte path cap, stdin secret delivery, `HIVE-IPC-AUTH-V1` HMAC-SHA256 authentication, `secure_zero` key wiping, and a 5-crashes-in-60s crash-loop limiter).
+- **Symmetric N-Node Mesh & Physical-mm Scene Graph (`M1`):** `hive mesh` launches `HiveNode` with `PeerRegistry`, deterministic `LeaderElection`, `GlobalSceneGraph` (modeling monitor geometries in physical millimeters `MonitorRect` for DPI-consistent edge transitions), and `LinkProber` multi-tier transport probing (`LinkTier`, `LinkCandidate`).
+- **`HIVE_V4` + `HIVE_V5` X25519 Ephemeral PFS (`M1`):** `HIVE_V4` secures bootstrap, discovery (`UDP 47820`), RPC (`TCP 47821`), and benchmarks (`TCP 47823`) with RFC 8439 `ChaCha20-Poly1305`, RFC 5869 `HKDF-SHA256`, 69-byte pre-body header MACs, direction + `senderId` reflection protection, and a monotonic **fail-closed `ReplayCache`**. `HIVE_V5` (`SessionKeyExchange`) adds ephemeral `X25519` key agreement bound to the 256-bit `pair_token` via `HKDF-SHA256` (domain `hive-v5-pfs-2026`), rejecting all-zero shared secrets and deriving isolated 32-byte `mediaKey32` and `inputKey32` keys with a 1-hour TTL and 10-minute pre-expiry rotation.
+- **Encrypted UDP Bidirectional Input & Topology UI (`M1.3`):** `hive_input` (`UdpInputChannel`) and `BidirectionalInputRouter` exchange 68-byte `HINP` ChaCha20-Poly1305 packets with anti-replay sequence windows, HID keymap translation, `game_guard` protected-process detection, and an interactive physical-mm topology view in the dashboard.
+- **Encrypted UDP Media, RS-FEC, QOI & 10 ms Follow-Me Audio (`M2`):** `hive_stream` (`UdpMediaChannel`) delivers `ChaCha20-Poly1305` encrypted media shards with Cauchy Reed-Solomon FEC (`rs_fec`), QOI dirty-tile snap (`qoi_codec`, `dirty_tile_snap`), dual-stream 4:4:4 chroma (`chroma444`) with hardware video pipelines (VideoToolbox / MediaFoundation / D3D11 / Linux), and 10 ms follow-me per-app audio (`audio_pipeline`, `audio_codec`).
+- **Window Teleport, Native Proxy Windows & DRM Guard (`M3`):** `hive_proxy` and `WindowTeleportCoordinator` teleport windows across OS boundaries using DPI-matched virtual displays (`virtual_display`), native proxy windows (`proxy_window`), transient popup tree overlays (`popup_tree`), and `drm_guard` (detecting `WindowDisplayAffinity`, HDCP, protected-content processes, and black-frame heuristics).
+- **Cross-OS Hyprland-Style Tiling, Unified Launcher & Lazy Virtual File Drop (`M4`):** `hive_layout` and `LayoutCoordinator` provide Dwindle BSP and Master-stack tiling, `CBezierCurve` cubic-Bézier timing math, and `hive.conf` configuration (`HiveConfLoader`), with BSD-3-Clause attribution in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). `CrossOsAppIndex`, `UnifiedLauncherService`, and `NotificationMirrorService` unify app launching and notifications across nodes, while `hive_transfer` and `LazyFileBroker` support lazy virtual file drag-and-drop stubs with allowlisted `1 MiB` chunk hydration and per-chunk SHA-256 verification.
+- **Universal Endpoints — Linux/Hyprland, Android, iOS/iPadOS & WebCodecs (`M5`):** `hive_hyprland` + `HyprlandBridge` integrate native Linux/Hyprland IPC; `AndroidNodeBridge` + `android_viewport` drive bidirectional Android `scrcpy` `VirtualDisplay` sessions with safe-area cutouts; `apple_usbmux` supports iOS/iPadOS `usbmuxd` + VideoToolbox; and `UniversalDisplayHub` serves a zero-install self-hosted `/web-display` `WebCodecs` thin display client behind single-use 256-bit join tokens (120s TTL) and strict CSP.
+- **Proven v2 Host/Satellite Hardening Preserved:** Retains SSH-only fail-closed Deskflow KVM (`127.0.0.1:24800`), Longcable USB/IP mic (`TCP 3240`), Apollo + Moonlight extended display, single-use 30s bootstrap dashboard (`127.0.0.1:47822`) with `HttpOnly; SameSite=Strict` cookies and Privacy Mode, clipboard sensitive-content blocking, atomic `0600`/NTFS-ACL `SecureFiles`, `FileInbox` `CREATE_NEW` traversal/symlink guards, strict IP allowlists, and SHA-256/Authenticode/codesign-pinned setup scripts.
 
-See [SECURITY.md](SECURITY.md) for the complete threat model, trust boundaries, and the **"Why `HIVE_V4` instead of TLS 1.3 / mTLS?"** architecture decision record.
+See [SECURITY.md](SECURITY.md) for the complete threat model, trust boundaries, and the **"Why `HIVE_V4` + `HIVE_V5` instead of TLS 1.3 / mTLS?"** architecture decision record.
 
 ---
 
@@ -129,11 +124,12 @@ Open **Hive** from Spotlight or `/Applications/Hive.app` anytime (or let the Lau
 | Command | Platform | Purpose |
 | :--- | :--- | :--- |
 | `app [--config PATH]` | Windows / macOS | Single-instance desktop launcher (starts/attaches daemon via single-use bootstrap URL or kickstarts Mac LaunchAgent) |
-| `pair --role <host\|satellite> [--migrate-token] [--rotate-token] [--token-stdin]` | Both | Interactive pairing wizard (strict 256-bit hex `pair_token`, hidden `Console` or explicit `HIVE_PAIR_TOKEN` / `--token-stdin`) |
+| `pair --role <host\|satellite\|peer> [--migrate-token] [--rotate-token] [--token-stdin]` | All | Interactive pairing wizard (strict 256-bit hex `pair_token`, hidden `Console` or explicit `HIVE_PAIR_TOKEN` / `--token-stdin`) |
 | `host [--peer IP] [--bind IP] [--dashboard-port P] [--no-browser] [--no-broadcast]` | Windows | Runs primary host daemon, `HIVE_V4` RPC/Bench servers, and loopback web dashboard (`127.0.0.1:47822`) |
 | `satellite [--host IP] [--bind IP] [--no-broadcast]` | macOS | Runs satellite daemon, `caffeinate` awake guard, and SSRF-locked device handlers |
-| `bench <target_ip> [--pings N] [--mb M]` | Both | Runs `HIVE_V4` MAC-authenticated LAN RTT, jitter, and TCP bulk throughput benchmark |
-| `--version` / `--help` | Both | Prints manifest-driven version (`hive 2.0.0`) or CLI usage |
+| `mesh [--config PATH] [--bind IP] [--peer IP] [--no-broadcast]` | All | Runs symmetric N-node Hive Fabric mesh daemon (`HiveNode`, `HIVE_V5` X25519 PFS, `hive-engine` IPC) |
+| `bench <target_ip> [--pings N] [--mb M]` | All | Runs `HIVE_V4` MAC-authenticated LAN RTT, jitter, and TCP bulk throughput benchmark |
+| `--version` / `--help` | All | Prints manifest-driven version (`hive 3.0.0`) or CLI usage |
 
 ---
 
@@ -142,40 +138,53 @@ Open **Hive** from Spotlight or `/Applications/Hive.app` anytime (or let the Lau
 ```text
 hive/
 ├── pom.xml                                        # Java 21 + Maven 3.9+ build (zero runtime deps, Checkstyle, SpotBugs, JaCoCo, Enforcer)
+├── CMakeLists.txt                                 # C++20 native hive-engine + 8 CTest suites (Windows MSVC / Linux GCC / macOS Clang+ObjCXX)
+├── THIRD_PARTY_LICENSES.md                        # MIT + BSD-3-Clause (Hyprland layout/bezier math) + RFC 6234/2104 attributions
 ├── config/checkstyle.xml                          # Checkstyle 10.x ruleset
 ├── hive / hive.cmd                                # Thin CLI launchers with Java 21+ version checks
 ├── setup-win.cmd / install-win.cmd                # One-click ExecutionPolicy-bypass Windows wrappers
+├── native/                                        # Isolated C++20 hive-engine (core, input, stream, proxy, layout, transfer, linux, platform, tests)
 ├── src/main/java/dev/hive/
-│   ├── HiveMain.java                              # Thin CLI router, manifest VERSION, idempotent shutdown hooks
-│   ├── config/                                    # HiveConfig + NodeRole, WorkspaceMode, MicBackend, ScreenEdge, DisplayMode enums
-│   ├── security/                                  # Security (strict IP allowlist/validators), SecureFiles (atomic 0600/NTFS ACL), FileInbox (CREATE_NEW)
+│   ├── HiveMain.java                              # Thin CLI router (app/pair/host/satellite/mesh/bench), manifest VERSION, shutdown hooks
+│   ├── config/                                    # HiveConfig + NodeRole (host/satellite/peer), WorkspaceMode, MicBackend, ScreenEdge, DisplayMode
+│   ├── security/                                  # Security (strict IP allowlist/validators), SecureFiles (atomic 0600/NTFS ACL), FileInbox
 │   ├── util/                                      # Strict RFC 8259 Json codec + deadlock-free bounded ProcessUtil
-│   ├── protocol/                                  # HIVE_V4 HiveCrypto/KeyRing, fail-closed ReplayCache, TcpServerSupport, RpcServer, BenchServer, DiscoveryBeacon
+│   ├── protocol/                                  # HIVE_V4 HiveCrypto/KeyRing, HIVE_V5 SessionKeyExchange (X25519 PFS), ReplayCache, RpcServer, BenchServer, DiscoveryBeacon
+│   ├── ipc/                                       # NativeEngineSupervisor (AF_UNIX HIPC + HIVE-IPC-AUTH-V1), IpcFrame, NativeEngineLocator
+│   ├── mesh/                                      # HiveNode, PeerRegistry, LeaderElection, GlobalSceneGraph, BidirectionalInputRouter, WindowTeleportCoordinator, HyprlandBridge
+│   ├── transport/                                 # LinkProber, LinkCandidate, LinkTier multi-path transport probing
+│   ├── layout/                                    # LayoutCoordinator, HiveConfLoader (Dwindle/Master + hive.conf)
+│   ├── mobile/                                    # AndroidNodeBridge, AndroidSafeAreaViewport, UniversalDisplayHub (usbmuxd + WebCodecs)
 │   ├── drivers/                                   # Cached tool discovery, immutable UsbIpDevice record, SSH-only Deskflow INI generators
-│   ├── transfer/                                  # Shared FileTransferService (Base64 cap + FileInbox)
-│   ├── host/                                      # HiveHost + PeerState, MicUsbController/MicState, WorkspaceController/WorkspaceTransitionState, ClipboardSyncController, HostStatusService
+│   ├── transfer/                                  # FileTransferService + LazyFileBroker (allowlisted 1 MiB chunk hydration + SHA-256)
+│   ├── host/                                      # HiveHost + PeerState, MicUsbController/MicState, WorkspaceController, ClipboardSyncController, HostStatusService
 │   ├── satellite/                                 # HiveSatellite + MacOsTelemetry, SatelliteMediaController
-│   ├── launcher/                                  # Atomic runtime.json, allowlisted single-quoted SSH boot, argv osascript, shell-free browser launch
-│   └── dashboard/                                 # BootstrapTokenStore (30s single-use) + hardened loopback DashboardServer
+│   ├── launcher/                                  # Launcher, CrossOsAppIndex, UnifiedLauncherService, NotificationMirrorService
+│   └── dashboard/                                 # BootstrapTokenStore (30s single-use) + hardened loopback DashboardServer (/ + /web-display)
 ├── src/main/resources/
-│   ├── assets/                                    # Canonical app icons (hive.png, hive.ico, hive.icns — served directly by DashboardServer)
-│   └── web/                                       # Static frontend (index.html, styles.css, app.js — zero inline JS/XSS)
-├── scripts/
-│   ├── setup_windows.ps1                          # Pinned SHA-256 + Authenticode setup, Private-profile port/program Firewall rules
-│   ├── setup_macos.sh                             # Pinned SHA-256 + pre-copy codesign Team ID verification via ditto + macOS firewall guidance
-│   ├── install_windows_app.ps1                    # Desktop/Start Menu shortcuts + user-level Hive-Windows-Host logon task
-│   └── install_macos_app.sh                       # /Applications/Hive.app + XML-escaped Aqua LaunchAgent
-├── src/test/java/dev/hive/                        # 13 focused JUnit 5 unit, lifecycle & adversarial security test suites
-├── .github/workflows/ci.yml                       # SHA-pinned cross-OS CI + shellcheck, PSScriptAnalyzer, node --check
+│   ├── assets/                                    # Canonical app icons (hive.png, hive.ico, hive.icns)
+│   └── web/                                       # Static frontend (index.html, styles.css, app.js, web-display.html, web-display.js)
+├── scripts/                                       # Windows & macOS setup/install scripts (pinned SHA-256, Authenticode, codesign)
+├── src/test/java/dev/hive/                        # 27 JUnit 5 unit, lifecycle, integration & adversarial security test suites
+├── .github/workflows/ci.yml                       # SHA-pinned 3-OS CI (Windows MSVC, Ubuntu GCC, macOS Clang + lint)
 ├── SECURITY.md
 └── LICENSE
 ```
 
 ## Building & Verifying
 ```bash
+# Native C++20 hive-engine + 8 CTest suites
+cmake -S . -B native/build -DCMAKE_BUILD_TYPE=Release
+cmake --build native/build --config Release
+ctest --test-dir native/build --output-on-failure -C Release
+
+# Java 21 control plane + Enforcer, Checkstyle, SpotBugs, JaCoCo, JUnit 5
 mvn -B clean verify
 java -jar target/hive.jar --version
 java -jar target/hive.jar --help
-shellcheck hive scripts/setup_macos.sh scripts/install_macos_app.sh
+
+# Frontend & shell lint
 node --check src/main/resources/web/app.js
+node --check src/main/resources/web/web-display.js
+shellcheck hive scripts/setup_macos.sh scripts/install_macos_app.sh
 ```

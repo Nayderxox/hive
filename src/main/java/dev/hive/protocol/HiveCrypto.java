@@ -25,7 +25,9 @@ import javax.crypto.spec.SecretKeySpec;
  */
 public final class HiveCrypto {
     public static final String MAGIC = "HIVE_V4";
+    public static final String MAGIC_V5 = "HIVE_V5";
     public static final String HKDF_INFO_PREFIX = "hive-v4:";
+    public static final String HKDF_V5_INFO_PREFIX = "hive-v5:";
 
     public static final int DIR_REQ = 0x01;
     public static final int DIR_RES = 0x02;
@@ -91,6 +93,7 @@ public final class HiveCrypto {
 
     /** Immutable per-token subkey ring caching HKDF-SHA256 derived keys to avoid redundant KDF work. */
     public static final class KeyRing {
+        private final String infoPrefix;
         private final byte[] prk;
         private final SecretKeySpec rpcAead;
         private final SecretKeySpec rpcHdr;
@@ -100,9 +103,16 @@ public final class HiveCrypto {
         private final ConcurrentHashMap<String, SecretKeySpec> extraKeys = new ConcurrentHashMap<>();
 
         private KeyRing(String token) {
-            String normalized = Security.validatePairToken(token);
-            byte[] ikm = normalized.getBytes(StandardCharsets.UTF_8);
-            this.prk = hmacSha256(HKDF_SALT, ikm);
+            this(
+                Security.validatePairToken(token).getBytes(StandardCharsets.UTF_8),
+                HKDF_SALT,
+                HKDF_INFO_PREFIX
+            );
+        }
+
+        private KeyRing(byte[] ikm, byte[] salt, String infoPrefix) {
+            this.infoPrefix = infoPrefix;
+            this.prk = hmacSha256(salt, ikm);
             this.rpcAead = new SecretKeySpec(expandScope("rpc-aead"), "ChaCha20");
             this.rpcHdr = new SecretKeySpec(expandScope("rpc-hdr"), "HmacSHA256");
             this.discAead = new SecretKeySpec(expandScope("disc-aead"), "ChaCha20");
@@ -112,6 +122,23 @@ public final class HiveCrypto {
 
         public static KeyRing forToken(String token) {
             return new KeyRing(token);
+        }
+
+        public static KeyRing forDerivedSecret(byte[] sharedSecret, byte[] salt) {
+            if (sharedSecret == null || sharedSecret.length < 32) {
+                throw new IllegalArgumentException("sharedSecret must be at least 32 bytes");
+            }
+            if (salt == null || salt.length < 16) {
+                throw new IllegalArgumentException("salt must be at least 16 bytes");
+            }
+            return new KeyRing(sharedSecret, salt, HKDF_V5_INFO_PREFIX);
+        }
+
+        public byte[] deriveExtraKey(String purpose) {
+            if (purpose == null || purpose.isBlank()) {
+                throw new IllegalArgumentException("purpose cannot be blank");
+            }
+            return expandScope(purpose);
         }
 
         SecretKeySpec aeadKey(String scope) {
@@ -145,7 +172,7 @@ public final class HiveCrypto {
         }
 
         private byte[] expandScope(String purpose) {
-            byte[] info = (HKDF_INFO_PREFIX + purpose).getBytes(StandardCharsets.US_ASCII);
+            byte[] info = (this.infoPrefix + purpose).getBytes(StandardCharsets.US_ASCII);
             return hkdfExpand(prk, info, 32);
         }
     }

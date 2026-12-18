@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, "refactor/**"]
+    branches: [main, "refactor/**", "feat/**"]
   pull_request:
     branches: [main]
 
@@ -23,6 +23,11 @@ jobs:
           distribution: temurin
           java-version: "21"
           cache: maven
+      - name: Build native hive-engine and run CTest
+        run: |
+          cmake -S . -B native/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build native/build --config Release
+          ctest --test-dir native/build --output-on-failure -C Release
       - name: Build, static analysis (Checkstyle, SpotBugs, JaCoCo), package JAR, and run JUnit 5 suites
         run: mvn -B clean verify
       - name: Smoke-test CLI entrypoint (--version & --help)
@@ -139,7 +144,7 @@ jobs:
       - name: ShellCheck bash launchers & macOS scripts
         run: shellcheck hive scripts/setup_macos.sh scripts/install_macos_app.sh
       - name: JavaScript syntax check (web dashboard)
-        run: node --check src/main/resources/web/app.js
+        run: node --check src/main/resources/web/app.js && node --check src/main/resources/web/web-display.js
       - name: PSScriptAnalyzer on Windows PowerShell scripts
         shell: pwsh
         run: |

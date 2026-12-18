@@ -31,6 +31,7 @@ public final class Security {
     private static final Pattern SAFE_LABEL_RE = Pattern.compile("^[^-\\x00-\\x1f\\x7f][^\\x00-\\x1f\\x7f]{0,127}$");
     private static final Pattern UNSAFE_NODE_CHARS_RE = Pattern.compile("[^A-Za-z0-9_-]");
     private static final Pattern MAC_REPO_DIR_RE = Pattern.compile("^(?:~(?:/[A-Za-z0-9._/ -]{0,254})?|/[A-Za-z0-9._/ -]{0,255})$");
+    private static final Pattern NODE_ID_RE = Pattern.compile("^[0-9a-f]{16}$");
 
     private static final SecureRandom RNG = new SecureRandom();
 
@@ -45,6 +46,11 @@ public final class Security {
         return os.contains("mac") || os.contains("darwin");
     }
 
+    public static boolean isLinux() {
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        return os.contains("nux") || os.contains("nix");
+    }
+
     public static String osDisplayName() {
         if (isWindows()) {
             return "Windows";
@@ -52,7 +58,25 @@ public final class Security {
         if (isMac()) {
             return "Darwin";
         }
+        if (isLinux()) {
+            return "Linux";
+        }
         return System.getProperty("os.name", "Linux");
+    }
+
+    public static String validateNodeId(String value) {
+        if (value == null) {
+            throw new IllegalArgumentException("node_id cannot be null");
+        }
+        String normalized = value.trim().toLowerCase(Locale.ROOT);
+        if (!NODE_ID_RE.matcher(normalized).matches()) {
+            throw new IllegalArgumentException("node_id must be a 16-character lowercase hex string");
+        }
+        return normalized;
+    }
+
+    public static String generateNodeId() {
+        return randomHex(8);
     }
 
     /**

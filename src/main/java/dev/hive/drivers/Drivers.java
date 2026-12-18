@@ -239,6 +239,31 @@ public final class Drivers {
         ));
     }
 
+    public static String findAdbExe() {
+        return cachedLookup("adb", () -> findExecutable(
+            List.of("adb", "adb.exe"),
+            List.of(
+                "/opt/homebrew/bin/adb",
+                "/usr/local/bin/adb",
+                "/usr/bin/adb",
+                "~/Library/Android/sdk/platform-tools/adb",
+                "%LOCALAPPDATA%\\Android\\Sdk\\platform-tools\\adb.exe"
+            )
+        ));
+    }
+
+    public static String findScrcpyExe() {
+        return cachedLookup("scrcpy", () -> findExecutable(
+            List.of("scrcpy", "scrcpy.exe"),
+            List.of(
+                "/opt/homebrew/bin/scrcpy",
+                "/usr/local/bin/scrcpy",
+                "/usr/bin/scrcpy",
+                "%LOCALAPPDATA%\\Programs\\scrcpy\\scrcpy.exe"
+            )
+        ));
+    }
+
     public static String findLongcableMac() {
         return cachedLookup("longcable", () -> findExecutable(
             List.of("longcable-server", "longcable"),

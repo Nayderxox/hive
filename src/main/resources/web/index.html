@@ -30,6 +30,7 @@
       <span class="pill" id="clipHeaderPill">Clipboard Sync: off</span>
       <span class="pill" id="peerPill">macOS: offline</span>
       <button class="sec" id="btnBootPeer">Wake &amp; Connect Mac</button>
+      <button class="sec" id="btnQuickLaunch" title="Open Cross-OS Command Palette (Ctrl+K)">Quick Launch (Ctrl+K)</button>
       <button class="sec" id="btnRefresh">Refresh</button>
       <button class="danger" id="btnQuitDaemon" title="Stop the background Hive daemon cleanly">Quit Daemon</button>
     </div>
@@ -137,8 +138,35 @@
   </div>
 
   <div class="card">
+    <h2>5. Physical-mm Topology &amp; Bidirectional KVM <span class="pill" id="topoModePill">idle</span></h2>
+    <div class="kv" id="topoSummary">Loading topology...</div>
+    <div id="topoCanvas" class="topo-canvas" aria-label="Physical-mm display topology"></div>
+    <div class="row">
+      <button class="sec" id="btnTopoRefresh">Refresh Topology</button>
+      <button class="sec" id="btnSinkToggle">Toggle Sink Mode</button>
+      <button id="btnTopoSave">Save Layout</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>6. Mirrored Notifications <span class="pill" id="notifCountPill">0 active</span></h2>
+    <div class="kv">Cross-OS notification stream with automatic secret, token, and OTP redaction.</div>
+    <div id="notifList" class="notif-list"></div>
+  </div>
+
+  <div class="card">
     <h2>Live Log</h2>
     <pre id="logs">Waiting...</pre>
+  </div>
+</div>
+
+<div id="launcherModal" class="launcher-modal hidden" role="dialog" aria-modal="true" aria-label="Unified Cross-OS Launcher">
+  <div class="launcher-panel">
+    <div class="row launcher-head">
+      <input id="launcherInput" type="text" autocomplete="off" placeholder="Search apps across Windows, macOS, and Linux...">
+      <button class="sec" id="btnCloseLauncher">Esc</button>
+    </div>
+    <div id="launcherResults" class="launcher-results"></div>
   </div>
 </div>
 </body>
