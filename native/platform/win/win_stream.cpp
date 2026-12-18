@@ -15,6 +15,7 @@
 #include <mfidl.h>
 #include <mftransform.h>
 #include <mferror.h>
+#include <icodecapi.h>
 #include <codecapi.h>
 #include <inspectable.h>
 #include <winstring.h>
