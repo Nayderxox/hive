@@ -1065,6 +1065,46 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         );
     }
 
+    public Map<String, Object> probeAppleUsbmux(long timeoutMs) throws IOException {
+        return sendProxyEmptyExpectType(
+            IpcMessageType.APPLE_USBMUX_PROBE_REQ,
+            IpcMessageType.APPLE_USBMUX_PROBE_RESP,
+            timeoutMs
+        );
+    }
+
+    public Map<String, Object> registerAppleDeviceSession(Map<String, Object> specMap) throws IOException {
+        if (specMap == null || specMap.isEmpty()) {
+            throw new IllegalArgumentException("specMap cannot be empty");
+        }
+        return sendProxyJsonExpectType(
+            IpcMessageType.APPLE_DEVICE_REGISTER,
+            IpcMessageType.UNIVERSAL_CLIENTS_ACK,
+            specMap,
+            HANDSHAKE_TIMEOUT_MS
+        );
+    }
+
+    public Map<String, Object> registerWebCodecsClient(Map<String, Object> specMap) throws IOException {
+        if (specMap == null || specMap.isEmpty()) {
+            throw new IllegalArgumentException("specMap cannot be empty");
+        }
+        return sendProxyJsonExpectType(
+            IpcMessageType.WEB_CLIENT_REGISTER,
+            IpcMessageType.UNIVERSAL_CLIENTS_ACK,
+            specMap,
+            HANDSHAKE_TIMEOUT_MS
+        );
+    }
+
+    public Map<String, Object> listUniversalClients(long timeoutMs) throws IOException {
+        return sendProxyEmptyExpectType(
+            IpcMessageType.UNIVERSAL_CLIENTS_LIST_REQ,
+            IpcMessageType.UNIVERSAL_CLIENTS_ACK,
+            timeoutMs
+        );
+    }
+
     private Map<String, Object> sendLayoutJsonExpectAck(
         int msgType,
         Map<String, Object> body,

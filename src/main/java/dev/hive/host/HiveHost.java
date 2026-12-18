@@ -19,6 +19,9 @@ import dev.hive.mesh.HyprlandBridge;
 import dev.hive.mobile.AndroidAppLaunchSpec;
 import dev.hive.mobile.AndroidNodeBridge;
 import dev.hive.mobile.AndroidSafeAreaViewport;
+import dev.hive.mobile.AppleDeviceSpec;
+import dev.hive.mobile.UniversalDisplayHub;
+import dev.hive.mobile.WebCodecsDisplaySpec;
 import dev.hive.mesh.MonitorRect;
 import dev.hive.protocol.BenchServer;
 import dev.hive.protocol.DiscoveryBeacon;
@@ -132,6 +135,7 @@ public final class HiveHost implements AutoCloseable {
     private final CrossOsAppIndex appIndex = appIndexRef.get();
     private final NotificationMirrorService notificationService = new NotificationMirrorService();
     private final AndroidNodeBridge androidNodeBridge = new AndroidNodeBridge(null);
+    private final UniversalDisplayHub universalDisplayHub = new UniversalDisplayHub(null);
     private final UnifiedLauncherService launcherService;
     private final AtomicReference<LazyFileBroker> lazyFileBrokerRef = new AtomicReference<>();
     private final LazyFileBroker lazyFileBroker;
@@ -1063,6 +1067,28 @@ public final class HiveHost implements AutoCloseable {
     public Map<String, Object> launchAndroidVirtualApp(Map<String, Object> body) throws IOException {
         AndroidAppLaunchSpec spec = AndroidAppLaunchSpec.fromMap(body);
         return androidNodeBridge.launchAppOnVirtualDisplay(spec);
+    }
+
+    public Map<String, Object> getUniversalDisplaySnapshot() {
+        return universalDisplayHub.snapshot();
+    }
+
+    public Map<String, Object> registerAppleDisplay(Map<String, Object> body) throws IOException {
+        AppleDeviceSpec spec = AppleDeviceSpec.fromMap(body);
+        double originXMm = body == null ? 0.0 : Json.asDouble(body.get("origin_x_mm"), 0.0);
+        double originYMm = body == null ? 0.0 : Json.asDouble(body.get("origin_y_mm"), 0.0);
+        return universalDisplayHub.registerAppleDevice(spec, originXMm, originYMm, sceneGraph);
+    }
+
+    public Map<String, Object> registerWebDisplayClient(Map<String, Object> body) throws IOException {
+        WebCodecsDisplaySpec spec = WebCodecsDisplaySpec.fromMap(body);
+        double originXMm = body == null ? 0.0 : Json.asDouble(body.get("origin_x_mm"), 0.0);
+        double originYMm = body == null ? 0.0 : Json.asDouble(body.get("origin_y_mm"), 0.0);
+        return universalDisplayHub.registerWebClient(spec, originXMm, originYMm, sceneGraph);
+    }
+
+    public Map<String, Object> unregisterWebDisplayClient(String clientId) {
+        return universalDisplayHub.removeWebClient(clientId, sceneGraph);
     }
 
     public Map<String, Object> removeVfsStub(String stubId) throws IOException {

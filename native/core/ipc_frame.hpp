@@ -80,6 +80,12 @@ inline constexpr uint16_t kMsgAndroidViewportRemove = 0x00A1U;
 inline constexpr uint16_t kMsgAndroidViewportListReq = 0x00A2U;
 inline constexpr uint16_t kMsgAndroidViewportListResp = 0x00A3U;
 inline constexpr uint16_t kMsgAndroidAck = 0x00A4U;
+inline constexpr uint16_t kMsgAppleUsbmuxProbeReq = 0x00B0U;
+inline constexpr uint16_t kMsgAppleUsbmuxProbeResp = 0x00B1U;
+inline constexpr uint16_t kMsgAppleDeviceRegister = 0x00B2U;
+inline constexpr uint16_t kMsgWebClientRegister = 0x00B3U;
+inline constexpr uint16_t kMsgUniversalClientsListReq = 0x00B4U;
+inline constexpr uint16_t kMsgUniversalClientsAck = 0x00B5U;
 inline constexpr uint16_t kMsgError = 0x00FFU;
 
 inline constexpr uint16_t kFlagAckRequired = 0x0001U;

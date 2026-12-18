@@ -74,6 +74,12 @@ public final class IpcMessageType {
     public static final int ANDROID_VIEWPORT_LIST_REQ = 0x00A2;
     public static final int ANDROID_VIEWPORT_LIST_RESP = 0x00A3;
     public static final int ANDROID_ACK = 0x00A4;
+    public static final int APPLE_USBMUX_PROBE_REQ = 0x00B0;
+    public static final int APPLE_USBMUX_PROBE_RESP = 0x00B1;
+    public static final int APPLE_DEVICE_REGISTER = 0x00B2;
+    public static final int WEB_CLIENT_REGISTER = 0x00B3;
+    public static final int UNIVERSAL_CLIENTS_LIST_REQ = 0x00B4;
+    public static final int UNIVERSAL_CLIENTS_ACK = 0x00B5;
     public static final int ERROR = 0x00FF;
 
     public static final int FLAG_ACK_REQUIRED = 0x0001;

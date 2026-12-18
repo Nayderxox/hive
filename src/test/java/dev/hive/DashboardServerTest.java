@@ -712,6 +712,158 @@ class DashboardServerTest {
             );
             assertEquals(200, androidViewportOk.statusCode());
             assertTrue(androidViewportOk.body().contains("\"stream_height_px\":1600"));
+
+            String appLaunchJson = """
+                {
+                  "device_serial": "R5CT12345AB",
+                  "package_name": "com.spotify.music",
+                  "width_px": 1080,
+                  "height_px": 1920,
+                  "dpi": 420,
+                  "max_fps": 60,
+                  "bitrate_mbps": 12,
+                  "flex_display": true,
+                  "turn_screen_off": false,
+                  "dry_run": true
+                }
+                """;
+            HttpResponse<String> appLaunchNoCsrf = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/mobile/android/app-launch"))
+                    .header("Cookie", authCookie)
+                    .header("Origin", "http://127.0.0.1:" + port)
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(appLaunchJson))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(403, appLaunchNoCsrf.statusCode());
+
+            HttpResponse<String> appLaunchOk = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/mobile/android/app-launch"))
+                    .header("Cookie", authCookie)
+                    .header("Origin", "http://127.0.0.1:" + port)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(appLaunchJson))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, appLaunchOk.statusCode());
+            assertTrue(appLaunchOk.body().contains("scrcpy"));
+
+            HttpResponse<String> webDisplayNoAuth = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/web-display"))
+                    .GET()
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(401, webDisplayNoAuth.statusCode());
+
+            HttpResponse<String> webDisplayOk = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/web-display"))
+                    .header("Cookie", authCookie)
+                    .GET()
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, webDisplayOk.statusCode());
+            assertTrue(webDisplayOk.body().contains("hive-display-canvas"));
+
+            HttpResponse<String> webDisplayJsOk = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/web-display.js"))
+                    .header("Cookie", authCookie)
+                    .GET()
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, webDisplayJsOk.statusCode());
+
+            HttpResponse<String> universalGetOk = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/mobile/universal"))
+                    .header("Cookie", authCookie)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .GET()
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, universalGetOk.statusCode());
+            assertTrue(universalGetOk.body().contains("\"apple_devices\""));
+
+            String appleRegJson = """
+                {
+                  "udid": "00008110-00123456789A001E",
+                  "node_id": "aaaa5555bbbb6666",
+                  "device_name": "iPad Pro",
+                  "width_px": 2732,
+                  "height_px": 2048,
+                  "dpi": 264,
+                  "refresh_hz": 120,
+                  "usbmux_port": 47821,
+                  "codec": "hevc",
+                  "dry_run": true
+                }
+                """;
+            HttpResponse<String> appleRegOk = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/mobile/apple/register"))
+                    .header("Cookie", authCookie)
+                    .header("Origin", "http://127.0.0.1:" + port)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(appleRegJson))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, appleRegOk.statusCode());
+            assertTrue(appleRegOk.body().contains("\"stream_width_px\":2732"));
+
+            String webRegJson = """
+                {
+                  "client_id": "web-client-1",
+                  "node_id": "cccc7777dddd8888",
+                  "display_name": "Browser Tab",
+                  "width_px": 1920,
+                  "height_px": 1080,
+                  "dpi_scale_milli": 1000,
+                  "refresh_hz": 60,
+                  "codec": "avc1.640028",
+                  "webtransport_supported": true,
+                  "dry_run": true
+                }
+                """;
+            HttpResponse<String> webRegOk = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/webdisplay/register"))
+                    .header("Cookie", authCookie)
+                    .header("Origin", "http://127.0.0.1:" + port)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(webRegJson))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, webRegOk.statusCode());
+            assertTrue(webRegOk.body().contains("\"stream_width_px\":1920"));
+
+            HttpResponse<String> webUnregOk = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/webdisplay/unregister"))
+                    .header("Cookie", authCookie)
+                    .header("Origin", "http://127.0.0.1:" + port)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"client_id\":\"web-client-1\"}"))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, webUnregOk.statusCode());
+            assertTrue(webUnregOk.body().contains("\"removed\":true"));
         }
     }
 

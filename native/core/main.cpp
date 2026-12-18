@@ -1,4 +1,5 @@
 #include "android_viewport.hpp"
+#include "apple_usbmux.hpp"
 #include "audio_pipeline.hpp"
 #include "bezier_curve.hpp"
 #include "dirty_tile_snap.hpp"
@@ -34,6 +35,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <locale>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -627,6 +629,7 @@ int main(int argc, char** argv) {
     hive::layout::PlatformTiler platform_tiler;
     hive::transfer::VirtualFileRegistry vfs_registry;
     hive::mobile::AndroidViewportRegistry android_viewports;
+    hive::mobile::UniversalClientRegistry universal_clients;
     SessionKeyStore key_store;
     uint64_t qoi_tiles_decoded = 0;
     uint64_t qoi_tile_errors = 0;
@@ -2556,18 +2559,39 @@ int main(int argc, char** argv) {
 
         if (req.type == hive::ipc::kMsgAndroidViewportSet) {
             const std::string json(req.payload.begin(), req.payload.end());
+            const uint64_t raw_panel_w = extract_json_uint64(json, "panel_width_px", 1440ULL);
+            const uint64_t raw_panel_h = extract_json_uint64(json, "panel_height_px", 3088ULL);
+            const uint64_t raw_dpi = extract_json_uint64(json, "dpi", 500ULL);
+            const uint64_t raw_refresh = extract_json_uint64(json, "refresh_hz", 120ULL);
+            const uint64_t raw_rot = extract_json_uint64(json, "rotation_deg", 0ULL);
+            const uint64_t raw_crop_x = extract_json_uint64(json, "crop_x", 0ULL);
+            const uint64_t raw_crop_y = extract_json_uint64(json, "crop_y", 0ULL);
+            const uint64_t raw_crop_w = extract_json_uint64(json, "crop_width", 0ULL);
+            const uint64_t raw_crop_h = extract_json_uint64(json, "crop_height", 0ULL);
+
+            if (raw_panel_w > 0xFFFFFFFFULL || raw_panel_h > 0xFFFFFFFFULL
+                || raw_dpi > 0xFFFFFFFFULL || raw_refresh > 0xFFFFFFFFULL
+                || raw_rot > 360ULL || raw_crop_x > 0xFFFFFFFFULL
+                || raw_crop_y > 0xFFFFFFFFULL || raw_crop_w > 0xFFFFFFFFULL
+                || raw_crop_h > 0xFFFFFFFFULL) {
+                if (!send_error(client, "Android viewport numeric field out of range")) {
+                    break;
+                }
+                continue;
+            }
+
             hive::mobile::AndroidViewportSpec spec{};
             spec.device_serial = extract_json_string(json, "device_serial");
             spec.node_id = extract_json_string(json, "node_id");
-            spec.panel_width_px = static_cast<uint32_t>(extract_json_uint64(json, "panel_width_px", 1440ULL));
-            spec.panel_height_px = static_cast<uint32_t>(extract_json_uint64(json, "panel_height_px", 3088ULL));
-            spec.dpi = static_cast<uint32_t>(extract_json_uint64(json, "dpi", 500ULL));
-            spec.refresh_hz = static_cast<uint32_t>(extract_json_uint64(json, "refresh_hz", 120ULL));
-            spec.rotation_deg = static_cast<uint16_t>(extract_json_uint64(json, "rotation_deg", 0ULL));
-            spec.safe_area.x = static_cast<uint32_t>(extract_json_uint64(json, "crop_x", 0ULL));
-            spec.safe_area.y = static_cast<uint32_t>(extract_json_uint64(json, "crop_y", 0ULL));
-            spec.safe_area.width = static_cast<uint32_t>(extract_json_uint64(json, "crop_width", 0ULL));
-            spec.safe_area.height = static_cast<uint32_t>(extract_json_uint64(json, "crop_height", 0ULL));
+            spec.panel_width_px = static_cast<uint32_t>(raw_panel_w);
+            spec.panel_height_px = static_cast<uint32_t>(raw_panel_h);
+            spec.dpi = static_cast<uint32_t>(raw_dpi);
+            spec.refresh_hz = static_cast<uint32_t>(raw_refresh);
+            spec.rotation_deg = static_cast<uint16_t>(raw_rot);
+            spec.safe_area.x = static_cast<uint32_t>(raw_crop_x);
+            spec.safe_area.y = static_cast<uint32_t>(raw_crop_y);
+            spec.safe_area.width = static_cast<uint32_t>(raw_crop_w);
+            spec.safe_area.height = static_cast<uint32_t>(raw_crop_h);
             spec.dry_run = extract_json_bool(json, "dry_run", true);
 
             hive::mobile::AndroidViewportRecord rec{};
@@ -2580,6 +2604,7 @@ int main(int argc, char** argv) {
             }
 
             std::ostringstream oss;
+            oss.imbue(std::locale::classic());
             oss << std::fixed << std::setprecision(4)
                 << "{\"device_serial\":\"" << escape_json_string(rec.spec.device_serial) << "\""
                 << ",\"node_id\":\"" << escape_json_string(rec.spec.node_id) << "\""
@@ -2637,6 +2662,7 @@ int main(int argc, char** argv) {
         if (req.type == hive::ipc::kMsgAndroidViewportListReq) {
             const auto list = android_viewports.list();
             std::ostringstream oss;
+            oss.imbue(std::locale::classic());
             oss << std::fixed << std::setprecision(4) << "{\"viewports\":[";
             for (size_t i = 0U; i < list.size(); ++i) {
                 if (i > 0U) {
@@ -2675,11 +2701,235 @@ int main(int argc, char** argv) {
             continue;
         }
 
+        if (req.type == hive::ipc::kMsgAppleUsbmuxProbeReq) {
+            const auto caps = hive::mobile::probe_usbmux_capabilities();
+            std::ostringstream oss;
+            oss.imbue(std::locale::classic());
+            oss << "{\"platform\":\"" << escape_json_string(caps.platform) << "\""
+                << ",\"endpoint\":\"" << escape_json_string(caps.endpoint) << "\""
+                << ",\"daemon_available\":" << (caps.daemon_available ? "true" : "false")
+                << ",\"videotoolbox_hw_ready\":" << (caps.videotoolbox_hw_ready ? "true" : "false")
+                << ",\"sip_safe\":" << (caps.sip_safe ? "true" : "false")
+                << ",\"notes\":\"" << escape_json_string(caps.notes) << "\""
+                << "}";
+            const std::string body = oss.str();
+
+            hive::ipc::IpcFrame resp;
+            resp.type = hive::ipc::kMsgAppleUsbmuxProbeResp;
+            resp.flags = 0;
+            resp.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(resp, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgAppleDeviceRegister) {
+            const std::string json(req.payload.begin(), req.payload.end());
+            const uint64_t raw_w = extract_json_uint64(json, "width_px", 2732ULL);
+            const uint64_t raw_h = extract_json_uint64(json, "height_px", 2048ULL);
+            const uint64_t raw_dpi = extract_json_uint64(json, "dpi", 264ULL);
+            const uint64_t raw_hz = extract_json_uint64(json, "refresh_hz", 120ULL);
+            const uint64_t raw_port = extract_json_uint64(json, "usbmux_port", 47821ULL);
+
+            if (raw_w > 0xFFFFFFFFULL || raw_h > 0xFFFFFFFFULL
+                || raw_dpi > 0xFFFFFFFFULL || raw_hz > 0xFFFFFFFFULL
+                || raw_port > 65535ULL) {
+                if (!send_error(client, "Apple device numeric field out of range")) {
+                    break;
+                }
+                continue;
+            }
+
+            hive::mobile::AppleDeviceSessionSpec spec{};
+            spec.udid = extract_json_string(json, "udid");
+            spec.node_id = extract_json_string(json, "node_id");
+            spec.device_name = extract_json_string(json, "device_name");
+            spec.width_px = static_cast<uint32_t>(raw_w);
+            spec.height_px = static_cast<uint32_t>(raw_h);
+            spec.dpi = static_cast<uint32_t>(raw_dpi);
+            spec.refresh_hz = static_cast<uint32_t>(raw_hz);
+            spec.usbmux_port = static_cast<uint16_t>(raw_port);
+            const std::string codec = extract_json_string(json, "codec");
+            spec.codec = codec.empty() ? "hevc" : codec;
+            spec.dry_run = extract_json_bool(json, "dry_run", true);
+
+            hive::mobile::AppleDeviceSessionRecord rec{};
+            std::string err;
+            if (!universal_clients.upsert_apple(spec, rec, err)) {
+                if (!send_error(client, err.empty() ? "Invalid Apple device session" : err)) {
+                    break;
+                }
+                continue;
+            }
+
+            std::ostringstream oss;
+            oss.imbue(std::locale::classic());
+            oss << std::fixed << std::setprecision(4)
+                << "{\"kind\":\"apple\""
+                << ",\"udid\":\"" << escape_json_string(rec.spec.udid) << "\""
+                << ",\"node_id\":\"" << escape_json_string(rec.spec.node_id) << "\""
+                << ",\"device_name\":\"" << escape_json_string(rec.spec.device_name) << "\""
+                << ",\"width_px\":" << rec.spec.width_px
+                << ",\"height_px\":" << rec.spec.height_px
+                << ",\"dpi\":" << rec.spec.dpi
+                << ",\"refresh_hz\":" << rec.spec.refresh_hz
+                << ",\"usbmux_port\":" << rec.spec.usbmux_port
+                << ",\"codec\":\"" << escape_json_string(rec.spec.codec) << "\""
+                << ",\"dry_run\":" << (rec.spec.dry_run ? "true" : "false")
+                << ",\"stream_width_px\":" << rec.stream_width_px
+                << ",\"stream_height_px\":" << rec.stream_height_px
+                << ",\"physical_width_mm\":" << rec.physical_width_mm
+                << ",\"physical_height_mm\":" << rec.physical_height_mm
+                << "}";
+            const std::string body = oss.str();
+
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgUniversalClientsAck;
+            ack.flags = 0;
+            ack.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgWebClientRegister) {
+            const std::string json(req.payload.begin(), req.payload.end());
+            const uint64_t raw_w = extract_json_uint64(json, "width_px", 1920ULL);
+            const uint64_t raw_h = extract_json_uint64(json, "height_px", 1080ULL);
+            const uint64_t raw_scale = extract_json_uint64(json, "dpi_scale_milli", 1000ULL);
+            const uint64_t raw_hz = extract_json_uint64(json, "refresh_hz", 60ULL);
+
+            if (raw_w > 0xFFFFFFFFULL || raw_h > 0xFFFFFFFFULL
+                || raw_scale > 0xFFFFFFFFULL || raw_hz > 0xFFFFFFFFULL) {
+                if (!send_error(client, "WebCodecs client numeric field out of range")) {
+                    break;
+                }
+                continue;
+            }
+
+            hive::mobile::WebCodecsClientSpec spec{};
+            spec.client_id = extract_json_string(json, "client_id");
+            spec.node_id = extract_json_string(json, "node_id");
+            spec.display_name = extract_json_string(json, "display_name");
+            spec.width_px = static_cast<uint32_t>(raw_w);
+            spec.height_px = static_cast<uint32_t>(raw_h);
+            spec.dpi_scale_milli = static_cast<uint32_t>(raw_scale);
+            spec.refresh_hz = static_cast<uint32_t>(raw_hz);
+            const std::string codec = extract_json_string(json, "codec");
+            spec.codec = codec.empty() ? "avc1.640028" : codec;
+            spec.webtransport_supported = extract_json_bool(json, "webtransport_supported", false);
+            spec.dry_run = extract_json_bool(json, "dry_run", true);
+
+            hive::mobile::WebCodecsClientRecord rec{};
+            std::string err;
+            if (!universal_clients.upsert_web(spec, rec, err)) {
+                if (!send_error(client, err.empty() ? "Invalid WebCodecs client spec" : err)) {
+                    break;
+                }
+                continue;
+            }
+
+            std::ostringstream oss;
+            oss.imbue(std::locale::classic());
+            oss << std::fixed << std::setprecision(4)
+                << "{\"kind\":\"web\""
+                << ",\"client_id\":\"" << escape_json_string(rec.spec.client_id) << "\""
+                << ",\"node_id\":\"" << escape_json_string(rec.spec.node_id) << "\""
+                << ",\"display_name\":\"" << escape_json_string(rec.spec.display_name) << "\""
+                << ",\"width_px\":" << rec.spec.width_px
+                << ",\"height_px\":" << rec.spec.height_px
+                << ",\"dpi_scale_milli\":" << rec.spec.dpi_scale_milli
+                << ",\"refresh_hz\":" << rec.spec.refresh_hz
+                << ",\"codec\":\"" << escape_json_string(rec.spec.codec) << "\""
+                << ",\"webtransport_supported\":" << (rec.spec.webtransport_supported ? "true" : "false")
+                << ",\"dry_run\":" << (rec.spec.dry_run ? "true" : "false")
+                << ",\"stream_width_px\":" << rec.stream_width_px
+                << ",\"stream_height_px\":" << rec.stream_height_px
+                << ",\"physical_width_mm\":" << rec.physical_width_mm
+                << ",\"physical_height_mm\":" << rec.physical_height_mm
+                << "}";
+            const std::string body = oss.str();
+
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgUniversalClientsAck;
+            ack.flags = 0;
+            ack.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
+        if (req.type == hive::ipc::kMsgUniversalClientsListReq) {
+            const auto apple_list = universal_clients.list_apple();
+            const auto web_list = universal_clients.list_web();
+            std::ostringstream oss;
+            oss.imbue(std::locale::classic());
+            oss << std::fixed << std::setprecision(4) << "{\"apple_devices\":[";
+            for (size_t i = 0U; i < apple_list.size(); ++i) {
+                if (i > 0U) {
+                    oss << ',';
+                }
+                const auto& rec = apple_list[i];
+                oss << "{\"udid\":\"" << escape_json_string(rec.spec.udid) << "\""
+                    << ",\"node_id\":\"" << escape_json_string(rec.spec.node_id) << "\""
+                    << ",\"device_name\":\"" << escape_json_string(rec.spec.device_name) << "\""
+                    << ",\"width_px\":" << rec.spec.width_px
+                    << ",\"height_px\":" << rec.spec.height_px
+                    << ",\"dpi\":" << rec.spec.dpi
+                    << ",\"refresh_hz\":" << rec.spec.refresh_hz
+                    << ",\"usbmux_port\":" << rec.spec.usbmux_port
+                    << ",\"codec\":\"" << escape_json_string(rec.spec.codec) << "\""
+                    << ",\"dry_run\":" << (rec.spec.dry_run ? "true" : "false")
+                    << ",\"stream_width_px\":" << rec.stream_width_px
+                    << ",\"stream_height_px\":" << rec.stream_height_px
+                    << ",\"physical_width_mm\":" << rec.physical_width_mm
+                    << ",\"physical_height_mm\":" << rec.physical_height_mm
+                    << "}";
+            }
+            oss << "],\"web_clients\":[";
+            for (size_t i = 0U; i < web_list.size(); ++i) {
+                if (i > 0U) {
+                    oss << ',';
+                }
+                const auto& rec = web_list[i];
+                oss << "{\"client_id\":\"" << escape_json_string(rec.spec.client_id) << "\""
+                    << ",\"node_id\":\"" << escape_json_string(rec.spec.node_id) << "\""
+                    << ",\"display_name\":\"" << escape_json_string(rec.spec.display_name) << "\""
+                    << ",\"width_px\":" << rec.spec.width_px
+                    << ",\"height_px\":" << rec.spec.height_px
+                    << ",\"dpi_scale_milli\":" << rec.spec.dpi_scale_milli
+                    << ",\"refresh_hz\":" << rec.spec.refresh_hz
+                    << ",\"codec\":\"" << escape_json_string(rec.spec.codec) << "\""
+                    << ",\"webtransport_supported\":" << (rec.spec.webtransport_supported ? "true" : "false")
+                    << ",\"dry_run\":" << (rec.spec.dry_run ? "true" : "false")
+                    << ",\"stream_width_px\":" << rec.stream_width_px
+                    << ",\"stream_height_px\":" << rec.stream_height_px
+                    << ",\"physical_width_mm\":" << rec.physical_width_mm
+                    << ",\"physical_height_mm\":" << rec.physical_height_mm
+                    << "}";
+            }
+            oss << "]}";
+            const std::string body = oss.str();
+
+            hive::ipc::IpcFrame ack;
+            ack.type = hive::ipc::kMsgUniversalClientsAck;
+            ack.flags = 0;
+            ack.payload.assign(body.begin(), body.end());
+            if (!client.send_frame(ack, 2000)) {
+                break;
+            }
+            continue;
+        }
+
         if (!send_error(client, "Unsupported IPC message type")) {
             break;
         }
     }
 
+    universal_clients.clear();
     android_viewports.clear();
     vfs_registry.clear();
     popup_tree.clear();

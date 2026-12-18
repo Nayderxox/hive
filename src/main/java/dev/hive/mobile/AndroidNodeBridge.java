@@ -198,6 +198,7 @@ public final class AndroidNodeBridge {
             supervisor.removeAndroidViewport(deviceSerial);
         }
         AndroidSafeAreaViewport removed = viewports.remove(deviceSerial);
+        activeTunnels.keySet().removeIf(k -> k.startsWith(deviceSerial + ":"));
         if (removed != null && sceneGraph != null) {
             sceneGraph.removeNode(removed.nodeId());
         }

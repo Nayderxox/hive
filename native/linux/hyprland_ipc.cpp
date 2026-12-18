@@ -230,6 +230,9 @@ bool is_safe_single_hypr_command(std::string_view cmd) {
     std::string lower;
     lower.reserve(trimmed.size());
     for (char ch : trimmed) {
+        if (ch == ' ' && !lower.empty() && lower.back() == ' ') {
+            continue;
+        }
         const unsigned char uch = static_cast<unsigned char>(ch);
         lower.push_back(
             (uch >= 'A' && uch <= 'Z') ? static_cast<char>(uch + ('a' - 'A')) : ch

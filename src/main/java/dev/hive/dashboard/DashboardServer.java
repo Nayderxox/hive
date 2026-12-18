@@ -63,8 +63,10 @@ public final class DashboardServer implements AutoCloseable {
     private ExecutorService executor;
 
     private final String indexHtmlTemplate;
+    private final String webDisplayHtmlTemplate;
     private final byte[] stylesCss;
     private final byte[] appJs;
+    private final byte[] webDisplayJs;
     private final byte[] iconPng;
     private final byte[] faviconIco;
 
@@ -77,8 +79,10 @@ public final class DashboardServer implements AutoCloseable {
         this.port = port;
         this.bootstrapTokens = Objects.requireNonNull(bootstrapTokens, "bootstrapTokens");
         this.indexHtmlTemplate = new String(loadResource("/web/index.html", true), StandardCharsets.UTF_8);
+        this.webDisplayHtmlTemplate = new String(loadResource("/web/web-display.html", true), StandardCharsets.UTF_8);
         this.stylesCss = loadResource("/web/styles.css", true);
         this.appJs = loadResource("/web/app.js", true);
+        this.webDisplayJs = loadResource("/web/web-display.js", true);
         this.iconPng = loadResource("/assets/hive.png", false);
         this.faviconIco = loadResource("/assets/hive.ico", false);
     }
@@ -214,6 +218,21 @@ public final class DashboardServer implements AutoCloseable {
             sendBytes(exchange, appJs, "application/javascript; charset=utf-8", 200);
             return;
         }
+        if ("/web-display".equals(route)) {
+            if (!checkRequest(exchange, true, false, false)) {
+                return;
+            }
+            byte[] body = webDisplayHtmlTemplate.replace("__CSRF_TOKEN__", csrfToken).getBytes(StandardCharsets.UTF_8);
+            sendBytes(exchange, body, "text/html; charset=utf-8", 200);
+            return;
+        }
+        if ("/web-display.js".equals(route)) {
+            if (!checkRequest(exchange, true, false, false)) {
+                return;
+            }
+            sendBytes(exchange, webDisplayJs, "application/javascript; charset=utf-8", 200);
+            return;
+        }
         if ("/icon.png".equals(route) && iconPng.length > 0) {
             if (!checkRequest(exchange, false, false, false)) {
                 return;
@@ -288,6 +307,13 @@ public final class DashboardServer implements AutoCloseable {
                 return;
             }
             sendJson(exchange, host.getAndroidBridgeSnapshot(), 200);
+            return;
+        }
+        if ("/api/mobile/universal".equals(route)) {
+            if (!checkRequest(exchange, true, true, false)) {
+                return;
+            }
+            sendJson(exchange, host.getUniversalDisplaySnapshot(), 200);
             return;
         }
         sendJson(exchange, Map.of("error", "Not found"), 404);
@@ -376,6 +402,11 @@ public final class DashboardServer implements AutoCloseable {
                 );
                 case "/api/mobile/android/viewport" -> responsePayload = host.registerAndroidSinkViewport(body);
                 case "/api/mobile/android/app-launch" -> responsePayload = host.launchAndroidVirtualApp(body);
+                case "/api/mobile/apple/register" -> responsePayload = host.registerAppleDisplay(body);
+                case "/api/webdisplay/register" -> responsePayload = host.registerWebDisplayClient(body);
+                case "/api/webdisplay/unregister" -> responsePayload = host.unregisterWebDisplayClient(
+                    requireString(body, "client_id")
+                );
                 default -> {
                     sendJson(exchange, Map.of("error", "Not found"), 404);
                     return;

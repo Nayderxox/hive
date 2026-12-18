@@ -137,6 +137,10 @@ class AndroidNodeBridgeTest {
             List.of("/opt/homebrew/bin/adb", "-s", "R5CT12345AB", "reverse", "tcp:49152", "tcp:49152"),
             captured.get(0)
         );
+        assertEquals(1, ((List<?>) bridge.snapshot().get("active_tunnels")).size());
+
+        bridge.removeSinkViewport("R5CT12345AB", null);
+        assertEquals(0, ((List<?>) bridge.snapshot().get("active_tunnels")).size());
     }
 
     @Test

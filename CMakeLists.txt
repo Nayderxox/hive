@@ -225,6 +225,7 @@ endif()
 
 add_library(hive_mobile STATIC
     native/platform/mobile/android_viewport.cpp
+    native/platform/mobile/apple_usbmux.cpp
 )
 target_include_directories(hive_mobile PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/native/platform/mobile)
 target_link_libraries(hive_mobile PUBLIC hive_core)
