@@ -363,6 +363,14 @@ bool UdpInputChannel::bind_local(
         WSACleanup();
         return false;
     }
+    {
+        const int dscp_ef = 0xB8;
+        if (family == AF_INET) {
+            (void)::setsockopt(s, IPPROTO_IP, IP_TOS, reinterpret_cast<const char*>(&dscp_ef), sizeof(dscp_ef));
+        } else {
+            (void)::setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS, reinterpret_cast<const char*>(&dscp_ef), sizeof(dscp_ef));
+        }
+    }
     close_socket_locked();
     sock_ = static_cast<uintptr_t>(s);
     wsa_initialized_ = true;
@@ -385,6 +393,14 @@ bool UdpInputChannel::bind_local(
     if (::getsockname(fd, reinterpret_cast<sockaddr*>(&bound_ss), &bound_len) < 0) {
         ::close(fd);
         return false;
+    }
+    {
+        const int dscp_ef = 0xB8;
+        if (family == AF_INET) {
+            (void)::setsockopt(fd, IPPROTO_IP, IP_TOS, &dscp_ef, sizeof(dscp_ef));
+        } else {
+            (void)::setsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, &dscp_ef, sizeof(dscp_ef));
+        }
     }
     close_socket_locked();
     fd_ = fd;

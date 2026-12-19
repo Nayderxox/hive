@@ -289,6 +289,7 @@ bool UnixIpcClient::send_frame(const IpcFrame& frame, int timeout_ms) {
     if (!serialize_frame(frame, raw)) {
         return false;
     }
+    std::lock_guard<std::mutex> lock(send_mutex_);
     return write_exact(raw.data(), raw.size(), timeout_ms);
 }
 

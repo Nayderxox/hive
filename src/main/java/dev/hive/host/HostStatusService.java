@@ -14,6 +14,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.IntSupplier;
 import java.util.function.Supplier;
 
 /**
@@ -38,6 +39,11 @@ public final class HostStatusService {
     private final Object probeLock = new Object();
     private long apolloExpiresAtNanos;
     private Map<String, Object> cachedApollo = Map.of("installed", false, "running", false, "service_name", "");
+    private volatile Supplier<Map<String, Object>> nativeEngineStatusSupplier =
+        () -> Map.of("native_engine_state", "STOPPED");
+    private volatile Supplier<Map<String, Object>> nativeInputStatsSupplier = Map::of;
+    private volatile IntSupplier tilerTrackedWindowsSupplier = () -> 0;
+    private volatile Supplier<String> activeKvmTransportSupplier = () -> "none";
 
     public HostStatusService(UsbDeviceLister usbLister) {
         this(
@@ -61,6 +67,22 @@ public final class HostStatusService {
         this.deskflowFinder = Objects.requireNonNull(deskflowFinder, "deskflowFinder");
         this.apolloProbe = Objects.requireNonNull(apolloProbe, "apolloProbe");
         this.usbLister = Objects.requireNonNull(usbLister, "usbLister");
+    }
+
+    public void setNativeTelemetrySuppliers(
+        Supplier<Map<String, Object>> engineStatusSupplier,
+        Supplier<Map<String, Object>> inputStatsSupplier,
+        IntSupplier trackedWindowsSupplier
+    ) {
+        this.nativeEngineStatusSupplier = engineStatusSupplier != null
+            ? engineStatusSupplier
+            : () -> Map.of("native_engine_state", "STOPPED");
+        this.nativeInputStatsSupplier = inputStatsSupplier != null ? inputStatsSupplier : Map::of;
+        this.tilerTrackedWindowsSupplier = trackedWindowsSupplier != null ? trackedWindowsSupplier : () -> 0;
+    }
+
+    public void setActiveKvmTransportSupplier(Supplier<String> supplier) {
+        this.activeKvmTransportSupplier = supplier != null ? supplier : () -> "none";
     }
 
     /** Backwards-compatible status snapshot builder using default lifecycle wrappers. */
@@ -276,6 +298,11 @@ public final class HostStatusService {
         modules.put("kvm_active", kvmActive);
         modules.put("kvm_running", kvmRunning);
         modules.put("kvm_ssh_tunnel_running", kvmTunnelRunning);
+        modules.put("kvm_transport", activeKvmTransportSupplier.get());
+        modules.put("native_engine", nativeEngineStatusSupplier.get());
+        modules.put("native_input_stats", nativeInputStatsSupplier.get());
+        modules.put("tiler_tracked_windows", tilerTrackedWindowsSupplier.getAsInt());
+        modules.put("tiler_enabled", cfg.isTilerEnabled());
         modules.put("usb_devices", usbDevices);
         modules.put("clipboard_auto_sync", cfg.isClipboardAutoSync());
         modules.put("clipboard_paused", clipboardStatus.paused());
@@ -307,6 +334,10 @@ public final class HostStatusService {
         cfgObj.put("trusted_auto_boot", cfg.isTrustedAutoBoot());
         cfgObj.put("trusted_auto_connect_mic", cfg.isTrustedAutoConnectMic());
         cfgObj.put("trusted_auto_connect_kvm", cfg.isTrustedAutoConnectKvm());
+        cfgObj.put("kvm_transport", cfg.getKvmTransport().wireValue());
+        cfgObj.put("deskflow_clipboard_sync", cfg.isDeskflowClipboardSync());
+        cfgObj.put("deskflow_switch_delay_ms", cfg.getDeskflowSwitchDelayMs());
+        cfgObj.put("tiler_enabled", cfg.isTilerEnabled());
 
         int logFrom = Math.max(0, recentLogs.size() - 30);
         Map<String, Object> out = new LinkedHashMap<>();

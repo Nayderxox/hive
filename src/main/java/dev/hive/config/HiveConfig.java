@@ -82,6 +82,10 @@ public final class HiveConfig {
     private List<String> knownPeers = new ArrayList<>();
     private boolean preferUsb4Transport = true;
     private String nativeEnginePath = "";
+    private KvmTransport kvmTransport = KvmTransport.AUTO;
+    private boolean deskflowClipboardSync = false;
+    private int deskflowSwitchDelayMs = 80;
+    private boolean tilerEnabled = false;
 
     public HiveConfig() {}
 
@@ -120,6 +124,10 @@ public final class HiveConfig {
         c.knownPeers = new ArrayList<>(this.knownPeers);
         c.preferUsb4Transport = this.preferUsb4Transport;
         c.nativeEnginePath = this.nativeEnginePath;
+        c.kvmTransport = this.kvmTransport;
+        c.deskflowClipboardSync = this.deskflowClipboardSync;
+        c.deskflowSwitchDelayMs = this.deskflowSwitchDelayMs;
+        c.tilerEnabled = this.tilerEnabled;
         return c;
     }
 
@@ -436,6 +444,41 @@ public final class HiveConfig {
         this.nativeEnginePath = Security.validateCliLabel(nativeEnginePath, "native_engine_path", true);
     }
 
+    public KvmTransport getKvmTransport() {
+        return kvmTransport;
+    }
+
+    public void setKvmTransport(KvmTransport kvmTransport) {
+        this.kvmTransport = Objects.requireNonNull(kvmTransport, "kvmTransport");
+    }
+
+    public boolean isDeskflowClipboardSync() {
+        return deskflowClipboardSync;
+    }
+
+    public void setDeskflowClipboardSync(boolean deskflowClipboardSync) {
+        this.deskflowClipboardSync = deskflowClipboardSync;
+    }
+
+    public int getDeskflowSwitchDelayMs() {
+        return deskflowSwitchDelayMs;
+    }
+
+    public void setDeskflowSwitchDelayMs(int deskflowSwitchDelayMs) {
+        if (deskflowSwitchDelayMs < 0 || deskflowSwitchDelayMs > 2000) {
+            throw new IllegalArgumentException("deskflow_switch_delay_ms must be between 0 and 2000");
+        }
+        this.deskflowSwitchDelayMs = deskflowSwitchDelayMs;
+    }
+
+    public boolean isTilerEnabled() {
+        return tilerEnabled;
+    }
+
+    public void setTilerEnabled(boolean tilerEnabled) {
+        this.tilerEnabled = tilerEnabled;
+    }
+
     public void validate() {
         validate(false);
     }
@@ -534,6 +577,10 @@ public final class HiveConfig {
         map.put("known_peers", new ArrayList<>(knownPeers));
         map.put("prefer_usb4_transport", preferUsb4Transport);
         map.put("native_engine_path", nativeEnginePath);
+        map.put("kvm_transport", kvmTransport.wireValue());
+        map.put("deskflow_clipboard_sync", deskflowClipboardSync);
+        map.put("deskflow_switch_delay_ms", deskflowSwitchDelayMs);
+        map.put("tiler_enabled", tilerEnabled);
         return map;
     }
 
@@ -708,6 +755,14 @@ public final class HiveConfig {
         if (raw.containsKey("native_engine_path") && raw.get("native_engine_path") != null) {
             cfg.setNativeEnginePath(Json.asString(raw.get("native_engine_path"), ""));
         }
+        if (raw.containsKey("kvm_transport") && raw.get("kvm_transport") != null) {
+            cfg.setKvmTransport(KvmTransport.fromWire(Json.asString(raw.get("kvm_transport"), "auto")));
+        }
+        cfg.setDeskflowClipboardSync(Json.asBoolean(raw.get("deskflow_clipboard_sync"), cfg.deskflowClipboardSync));
+        if (raw.containsKey("deskflow_switch_delay_ms") && raw.get("deskflow_switch_delay_ms") != null) {
+            cfg.setDeskflowSwitchDelayMs(Json.asInt(raw.get("deskflow_switch_delay_ms"), cfg.deskflowSwitchDelayMs));
+        }
+        cfg.setTilerEnabled(Json.asBoolean(raw.get("tiler_enabled"), cfg.tilerEnabled));
         return cfg;
     }
 }

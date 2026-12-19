@@ -316,6 +316,27 @@ public final class DashboardServer implements AutoCloseable {
             sendJson(exchange, host.getUniversalDisplaySnapshot(), 200);
             return;
         }
+        if ("/api/layout/state".equals(route)) {
+            if (!checkRequest(exchange, true, true, false)) {
+                return;
+            }
+            sendJson(exchange, host.getLayoutStateSnapshot(), 200);
+            return;
+        }
+        if ("/api/layout/config".equals(route)) {
+            if (!checkRequest(exchange, true, true, false)) {
+                return;
+            }
+            sendJson(exchange, host.getLayoutConfig(), 200);
+            return;
+        }
+        if ("/api/teleport/state".equals(route)) {
+            if (!checkRequest(exchange, true, true, false)) {
+                return;
+            }
+            sendJson(exchange, host.getTeleportState(), 200);
+            return;
+        }
         sendJson(exchange, Map.of("error", "Not found"), 404);
     }
 
@@ -406,6 +427,24 @@ public final class DashboardServer implements AutoCloseable {
                 case "/api/webdisplay/register" -> responsePayload = host.registerWebDisplayClient(body);
                 case "/api/webdisplay/unregister" -> responsePayload = host.unregisterWebDisplayClient(
                     requireString(body, "client_id")
+                );
+                case "/api/layout/config" -> responsePayload = host.loadLayoutConfig(
+                    requireString(body, "config")
+                );
+                case "/api/layout/enable" -> responsePayload = host.setTilerEnabled(
+                    Json.asBoolean(body.get("enabled"), false)
+                );
+                case "/api/layout/dispatch" -> responsePayload = host.dispatchLayoutAction(
+                    requireString(body, "dispatcher"),
+                    optionalString(body, "arg")
+                );
+                case "/api/layout/sync" -> responsePayload = host.syncLayoutMonitors();
+                case "/api/teleport/window" -> responsePayload = host.teleportWindow(
+                    requireString(body, "window_id"),
+                    optionalString(body, "target")
+                );
+                case "/api/teleport/return" -> responsePayload = host.returnTeleportedWindow(
+                    requireString(body, "window_id")
                 );
                 default -> {
                     sendJson(exchange, Map.of("error", "Not found"), 404);

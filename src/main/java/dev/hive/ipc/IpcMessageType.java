@@ -57,6 +57,11 @@ public final class IpcMessageType {
     public static final int LAYOUT_BEZIER_EVAL_REQ = 0x0076;
     public static final int LAYOUT_BEZIER_EVAL_RESP = 0x0077;
     public static final int LAYOUT_ACK = 0x0078;
+    public static final int LAYOUT_WINDOW_EVENT = 0x0074;
+    public static final int LAYOUT_HOTKEY_EVENT = 0x0075;
+    public static final int WINDOW_DRAG_EDGE_EVENT = 0x005B;
+    public static final int PROXY_INPUT_EVENT = 0x0079;
+    public static final int PROXY_WINDOW_CLOSED = 0x007A;
     public static final int VFS_STUB_CREATE = 0x0080;
     public static final int VFS_STUB_HYDRATE = 0x0081;
     public static final int VFS_STUB_MISSING_REQ = 0x0082;
@@ -84,6 +89,7 @@ public final class IpcMessageType {
 
     public static final int FLAG_ACK_REQUIRED = 0x0001;
     public static final int FLAG_ERROR = 0x0002;
+    public static final int FLAG_EVENT = 0x0004;
 
     private IpcMessageType() {}
 }

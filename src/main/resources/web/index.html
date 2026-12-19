@@ -131,8 +131,17 @@
       </label>
       <label class="chk">
         <input type="checkbox" id="trustedAutoKvm">
-        Auto-start SSH-tunneled Mouse &amp; Keyboard KVM on authenticated handshake
+        Auto-start Mouse &amp; Keyboard KVM on authenticated handshake
       </label>
+      <div class="row">
+        <label for="kvmTransport">KVM Transport:</label>
+        <select id="kvmTransport">
+          <option value="auto">Auto (Native UDP)</option>
+          <option value="native_udp">Native UDP (Encrypted)</option>
+          <option value="deskflow_ssh">Deskflow + SSH</option>
+        </select>
+        <span class="pill" id="kvmTransportPill">none</span>
+      </div>
       <div class="kv" id="pairHint"></div>
     </div>
   </div>
@@ -149,7 +158,35 @@
   </div>
 
   <div class="card">
-    <h2>6. Mirrored Notifications <span class="pill" id="notifCountPill">0 active</span></h2>
+    <h2>6. Hyprland Overseer Tiler &amp; Window Teleport <span class="pill" id="tilerStatePill">standby</span></h2>
+    <label class="chk">
+      <input type="checkbox" id="tilerEnabled">
+      Enable Live Window Tiling (applies OS window moves)
+    </label>
+    <div class="kv" id="tilerSummary">Waiting for native layout engine...</div>
+    <div class="row">
+      <button class="sec" id="btnWs1">WS 1</button>
+      <button class="sec" id="btnWs2">WS 2</button>
+      <button class="sec" id="btnWs3">WS 3</button>
+      <button class="sec" id="btnWs4">WS 4</button>
+      <button class="sec" id="btnFocusLeft">Focus Left</button>
+      <button class="sec" id="btnFocusRight">Focus Right</button>
+      <button class="sec" id="btnToggleFloat">Toggle Float</button>
+      <button id="btnTilerSync">Sync Monitors</button>
+    </div>
+    <div id="tilerWindowList" class="kv" style="margin-top:8px;"></div>
+    <details style="margin-top:8px;">
+      <summary>hive.conf Viewer / Editor</summary>
+      <textarea id="hiveConfEditor" rows="6" style="width:100%;font-family:monospace;margin-top:6px;"></textarea>
+      <div class="row" style="margin-top:6px;">
+        <button class="sec" id="btnLoadHiveConf">Reload hive.conf</button>
+        <button id="btnSaveHiveConf">Save &amp; Apply hive.conf</button>
+      </div>
+    </details>
+  </div>
+
+  <div class="card">
+    <h2>7. Mirrored Notifications <span class="pill" id="notifCountPill">0 active</span></h2>
     <div class="kv">Cross-OS notification stream with automatic secret, token, and OTP redaction.</div>
     <div id="notifList" class="notif-list"></div>
   </div>

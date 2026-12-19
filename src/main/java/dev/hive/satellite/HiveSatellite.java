@@ -4,6 +4,10 @@ import dev.hive.config.DisplayMode;
 import dev.hive.config.HiveConfig;
 import dev.hive.config.MicBackend;
 import dev.hive.config.NodeRole;
+import dev.hive.mesh.BidirectionalInputRouter;
+import dev.hive.mesh.GlobalSceneGraph;
+import dev.hive.mesh.MonitorDiscovery;
+import dev.hive.mesh.NativeFabricRuntime;
 import dev.hive.protocol.BenchServer;
 import dev.hive.protocol.DiscoveryBeacon;
 import dev.hive.protocol.HiveCrypto;
@@ -32,6 +36,9 @@ public final class HiveSatellite implements AutoCloseable {
     private final SatelliteMediaController mediaController;
     private final FileTransferService fileTransfer;
     private final boolean allowLoopbackPeers;
+    private final GlobalSceneGraph sceneGraph = new GlobalSceneGraph();
+    private final BidirectionalInputRouter inputRouter;
+    private final NativeFabricRuntime nativeFabric;
 
     private final ReentrantLock endpointLock = new ReentrantLock();
     private final Object lifecycleLock = new Object();
@@ -69,6 +76,21 @@ public final class HiveSatellite implements AutoCloseable {
         this.mediaController = mediaController != null ? mediaController : new SatelliteMediaController();
         this.fileTransfer = fileTransfer != null ? fileTransfer : new FileTransferService();
         this.allowLoopbackPeers = allowLoopbackPeers;
+        this.sceneGraph.updateNodeMonitors(
+            copy.getNodeId(),
+            MonitorDiscovery.discoverLocalMonitors(copy.getNodeId(), copy.getNodeName())
+        );
+        this.inputRouter = new BidirectionalInputRouter(copy.getNodeId(), this.sceneGraph, false);
+        this.nativeFabric = new NativeFabricRuntime(
+            copy.getNodeId(),
+            copy.getNodeName(),
+            copy.getPairToken(),
+            this.keyRing,
+            this.sceneGraph,
+            this.inputRouter,
+            allowLoopbackPeers,
+            msg -> System.out.println("[Hive Satellite] " + msg)
+        );
         this.hostIp = copy.getPeerIp();
         this.hostRpcPort = copy.getRpcPort();
     }
@@ -182,6 +204,7 @@ public final class HiveSatellite implements AutoCloseable {
             }
         }
 
+        nativeFabric.startIfBinaryPresent();
         Thread.ofPlatform().daemon(true).name("hive-sat-hb").start(this::heartbeatLoop);
         String bindNote = ("0.0.0.0".equals(bindHost) || "::".equals(bindHost))
             ? "bind:" + bindHost + " (LAN-filtered; use --bind or macOS firewall on shared Wi-Fi)"
@@ -200,6 +223,7 @@ public final class HiveSatellite implements AutoCloseable {
         synchronized (lifecycleLock) {
             stopNetworkServersLocked();
         }
+        nativeFabric.close();
     }
 
     private void stopNetworkServersLocked() {
@@ -365,6 +389,11 @@ public final class HiveSatellite implements AutoCloseable {
                 Json.asString(safeParams.get("mac_name"), config.getNodeName())
             );
             case "kvm_stop" -> mediaController.stopKvm();
+            case "mesh_key_exchange" -> nativeFabric.handleMeshKeyExchange(safeParams, safePeerIp);
+            case "mesh_input_activate" -> nativeFabric.handleInputActivate(safeParams);
+            case "mesh_teleport_offer" -> nativeFabric.handleTeleportOffer(safeParams, safePeerIp);
+            case "mesh_teleport_complete" -> nativeFabric.handleTeleportComplete(safeParams);
+            case "mesh_proxy_input" -> nativeFabric.handleProxyInput(safeParams);
             default -> throw new IllegalArgumentException("Unknown satellite RPC method: " + method);
         };
     }

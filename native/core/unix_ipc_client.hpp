@@ -2,6 +2,7 @@
 
 #include "ipc_frame.hpp"
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 namespace hive::ipc {
@@ -25,6 +26,7 @@ private:
     bool write_exact(const uint8_t* data, size_t len, int timeout_ms);
     bool read_exact(uint8_t* data, size_t len, int timeout_ms);
 
+    std::mutex send_mutex_;
 #ifdef _WIN32
     uintptr_t sock_ = ~uintptr_t{0};
     bool wsa_initialized_ = false;

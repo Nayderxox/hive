@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -73,6 +74,29 @@ struct ProxyWindowCapabilities {
     std::string notes;
 };
 
+struct ProxyInputEvent {
+    std::string window_id;
+    std::string owner_node_id;
+    std::string kind;  // mouse_move, mouse_button, mouse_wheel, key, move, close
+    int32_t x = 0;
+    int32_t y = 0;
+    int32_t dx = 0;
+    int32_t dy = 0;
+    uint32_t button = 0;
+    bool pressed = false;
+    uint32_t key_code = 0;
+    uint32_t scan_code = 0;
+    int32_t wheel_delta = 0;
+};
+
+using ProxyEventCallback = std::function<void(const ProxyInputEvent&)>;
+void set_proxy_event_callback(ProxyEventCallback cb);
+void emit_proxy_event(const ProxyInputEvent& ev);
+
+using UiThreadDispatcher = std::function<void(std::function<void()>)>;
+void set_win_ui_dispatcher(UiThreadDispatcher dispatcher);
+void run_on_win_ui_thread(std::function<void()> fn);
+
 std::string sanitize_window_title(std::string_view title);
 bool validate_proxy_window_spec(const ProxyWindowSpec& spec, std::string& err);
 ProxyWindowCapabilities probe_proxy_window_capabilities();
@@ -98,6 +122,19 @@ public:
         std::string& out_err
     ) = 0;
 
+    virtual bool present_surface(
+        uint64_t native_handle_id,
+        uintptr_t native_surface,
+        uint32_t width,
+        uint32_t height
+    ) {
+        (void)native_handle_id;
+        (void)native_surface;
+        (void)width;
+        (void)height;
+        return false;
+    }
+
     virtual void destroy_window(std::string_view window_id, uint64_t native_handle_id) = 0;
 };
 
@@ -122,6 +159,7 @@ public:
 
     std::vector<ProxyWindowInfo> list() const;
     bool find(std::string_view window_id, ProxyWindowInfo& out) const;
+    bool present_surface(uintptr_t native_surface, uint32_t width, uint32_t height, uint64_t pts_us);
     ProxyWindowCapabilities probe_capabilities() const;
 
 private:

@@ -34,6 +34,7 @@ struct VideoPipelineConfig {
     uint32_t fps = 60;
     uint32_t bitrate_kbps = 12000;
     uint32_t display_index = 0;
+    uint64_t target_window_handle = 0;
     bool dry_run = true;
 };
 
@@ -51,6 +52,7 @@ struct DecodedFrameInfo {
     uint32_t height = 0;
     uint64_t pts_us = 0;
     bool zero_copy_surface = false;
+    uintptr_t native_surface = 0;
 };
 
 struct StreamCapabilities {

@@ -64,6 +64,8 @@ struct VirtualDisplayCapabilities {
     std::string platform;
     std::string backend;
     bool supported = false;
+    bool iddcx_available = false;
+    bool direct_wgc_capture_supported = false;
     bool sip_safe = true;
     size_t max_virtual_displays = kMaxVirtualDisplays;
     std::string notes;

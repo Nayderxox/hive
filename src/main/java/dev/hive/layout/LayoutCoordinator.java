@@ -27,7 +27,7 @@ public final class LayoutCoordinator {
     private final GlobalSceneGraph sceneGraph;
     private final NativeEngineSupervisor supervisor;
     private final EdgeEscapeTeleport edgeEscapeTeleport;
-    private final boolean dryRun;
+    private volatile boolean dryRun;
     private final Map<String, LayoutWindowSpec> windowsById = new LinkedHashMap<>();
     private final Map<String, MonitorRect> monitorsByLayoutId = new LinkedHashMap<>();
     private String lastConfigText = "";
@@ -113,6 +113,29 @@ public final class LayoutCoordinator {
         throws IOException {
         String confText = HiveConfLoader.load(path, createDefaultIfMissing);
         return loadConfigText(confText);
+    }
+
+    public synchronized void setDryRun(boolean dryRun) {
+        this.dryRun = dryRun;
+    }
+
+    public synchronized boolean isDryRun() {
+        return dryRun;
+    }
+
+    public synchronized String getLastConfigText() {
+        return lastConfigText;
+    }
+
+    public synchronized Map<String, LayoutWindowSpec> getTrackedWindows() {
+        return new LinkedHashMap<>(windowsById);
+    }
+
+    public synchronized Map<String, Object> focusWindow(String windowId) throws IOException {
+        if (windowId == null || windowId.isBlank()) {
+            throw new IllegalArgumentException("windowId cannot be blank");
+        }
+        return dispatch("focuswindow", windowId);
     }
 
     public synchronized Map<String, Object> registerWindow(LayoutWindowSpec spec) throws IOException {

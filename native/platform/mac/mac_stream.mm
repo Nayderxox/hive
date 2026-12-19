@@ -523,11 +523,35 @@ private:
                 return false;
             }
 
-            const NSUInteger idx = (cfg.display_index < captured_content.displays.count)
-                ? static_cast<NSUInteger>(cfg.display_index)
-                : 0U;
-            SCDisplay* display = captured_content.displays[idx];
-            SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
+            SCContentFilter* filter = nil;
+            if (cfg.target_window_handle != 0ULL) {
+                SCWindow* target_win = nil;
+                for (SCWindow* w in captured_content.windows) {
+                    if (static_cast<uint64_t>(w.windowID) == cfg.target_window_handle) {
+                        target_win = w;
+                        break;
+                    }
+                }
+                if (target_win == nil) {
+                    for (SCWindow* w in captured_content.windows) {
+                        if (w.owningApplication != nil
+                            && static_cast<uint64_t>(w.owningApplication.processID) == cfg.target_window_handle) {
+                            target_win = w;
+                            break;
+                        }
+                    }
+                }
+                if (target_win != nil) {
+                    filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target_win];
+                }
+            }
+            if (filter == nil) {
+                const NSUInteger idx = (cfg.display_index < captured_content.displays.count)
+                    ? static_cast<NSUInteger>(cfg.display_index)
+                    : 0U;
+                SCDisplay* display = captured_content.displays[idx];
+                filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
+            }
 
             SCStreamConfiguration* sc_cfg = [[SCStreamConfiguration alloc] init];
             sc_cfg.width = cfg.width;
@@ -845,6 +869,7 @@ private:
         info.height = static_cast<uint32_t>(CVPixelBufferGetHeight(imageBuffer));
         info.pts_us = cmtime_to_us(presentationTimeStamp);
         info.zero_copy_surface = (CVPixelBufferGetIOSurface(imageBuffer) != nullptr);
+        info.native_surface = reinterpret_cast<uintptr_t>(imageBuffer);
 
         if (self->on_decoded_) {
             self->on_decoded_(info);

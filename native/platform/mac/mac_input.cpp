@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <string>
 #include <thread>
 
 namespace hive::input {
@@ -86,18 +87,154 @@ struct PlatformInputCapture::Impl {
     std::atomic<bool> running{false};
     std::atomic<bool> stop_requested{false};
     std::atomic<bool> swap_cmd_ctrl{false};
+    std::atomic<bool> suppress_local{false};
+    std::atomic<uint32_t> edge_dwell_ms{80};
     std::mutex state_mutex;
     std::mutex cb_mutex;
     EventCallback callback;
+    EdgeCallback edge_callback;
+    EscapeCallback escape_callback;
     std::thread worker;
     CFRunLoopRef run_loop = nullptr;
     CFMachPortRef event_tap = nullptr;
     CFRunLoopSourceRef run_loop_source = nullptr;
 
-    void emit(const InputEvent& ev) {
+    std::mutex coalesce_mutex;
+    int32_t pending_dx = 0;
+    int32_t pending_dy = 0;
+    uint64_t last_move_flush_us = 0;
+
+    std::string active_edge;
+    uint64_t edge_enter_us = 0;
+    bool edge_fired = false;
+
+    void emit_raw(const InputEvent& ev) {
         std::lock_guard<std::mutex> lock(cb_mutex);
         if (callback) {
             callback(ev);
+        }
+    }
+
+    void flush_pending_move(uint64_t ts) {
+        int32_t dx = 0;
+        int32_t dy = 0;
+        {
+            std::lock_guard<std::mutex> lock(coalesce_mutex);
+            if (pending_dx == 0 && pending_dy == 0) {
+                return;
+            }
+            dx = pending_dx;
+            dy = pending_dy;
+            pending_dx = 0;
+            pending_dy = 0;
+            last_move_flush_us = ts;
+        }
+        InputEvent ev;
+        ev.type = InputEventType::kMouseMoveRel;
+        ev.timestamp_us = ts;
+        ev.dx = dx;
+        ev.dy = dy;
+        emit_raw(ev);
+    }
+
+    void emit(const InputEvent& ev) {
+        if (ev.type == InputEventType::kMouseMoveRel) {
+            int32_t flush_dx = 0;
+            int32_t flush_dy = 0;
+            bool should_flush = false;
+            {
+                std::lock_guard<std::mutex> lock(coalesce_mutex);
+                pending_dx += ev.dx;
+                pending_dy += ev.dy;
+                if (last_move_flush_us == 0 || (ev.timestamp_us - last_move_flush_us) >= 4000ULL) {
+                    flush_dx = pending_dx;
+                    flush_dy = pending_dy;
+                    pending_dx = 0;
+                    pending_dy = 0;
+                    last_move_flush_us = ev.timestamp_us;
+                    should_flush = (flush_dx != 0 || flush_dy != 0);
+                }
+            }
+            if (should_flush) {
+                InputEvent out = ev;
+                out.dx = flush_dx;
+                out.dy = flush_dy;
+                emit_raw(out);
+            }
+            return;
+        }
+        flush_pending_move(ev.timestamp_us);
+        emit_raw(ev);
+    }
+
+    void check_screen_edge(CGEventRef event, uint64_t ts) {
+        if (suppress_local.load()) {
+            active_edge.clear();
+            edge_fired = false;
+            return;
+        }
+        const CGPoint pt = CGEventGetLocation(event);
+        uint32_t display_count = 0;
+        CGDirectDisplayID displays[16]{};
+        CGRect bounds = CGDisplayBounds(CGMainDisplayID());
+        if (CGGetOnlineDisplayList(16, displays, &display_count) == kCGErrorSuccess && display_count > 0) {
+            bounds = CGDisplayBounds(displays[0]);
+            for (uint32_t i = 1; i < display_count; ++i) {
+                bounds = CGRectUnion(bounds, CGDisplayBounds(displays[i]));
+            }
+        }
+        if (bounds.size.width <= 2.0 || bounds.size.height <= 2.0) {
+            return;
+        }
+        std::string hit;
+        double norm = 0.5;
+        if (pt.x <= bounds.origin.x + 1.0) {
+            hit = "left";
+            norm = (pt.y - bounds.origin.y) / (bounds.size.height - 1.0);
+        } else if (pt.x >= bounds.origin.x + bounds.size.width - 2.0) {
+            hit = "right";
+            norm = (pt.y - bounds.origin.y) / (bounds.size.height - 1.0);
+        } else if (pt.y <= bounds.origin.y + 1.0) {
+            hit = "top";
+            norm = (pt.x - bounds.origin.x) / (bounds.size.width - 1.0);
+        } else if (pt.y >= bounds.origin.y + bounds.size.height - 2.0) {
+            hit = "bottom";
+            norm = (pt.x - bounds.origin.x) / (bounds.size.width - 1.0);
+        }
+        if (hit.empty()) {
+            active_edge.clear();
+            edge_fired = false;
+            return;
+        }
+        if (hit != active_edge) {
+            active_edge = hit;
+            edge_enter_us = ts;
+            edge_fired = false;
+            return;
+        }
+        const uint64_t dwell_us = static_cast<uint64_t>(edge_dwell_ms.load()) * 1000ULL;
+        if (!edge_fired && (ts - edge_enter_us) >= dwell_us) {
+            edge_fired = true;
+            EdgeCallback cb;
+            {
+                std::lock_guard<std::mutex> lock(cb_mutex);
+                cb = edge_callback;
+            }
+            if (cb) {
+                cb(hit, norm);
+            }
+        }
+    }
+
+    void trigger_escape() {
+        suppress_local.store(false);
+        EscapeCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(cb_mutex);
+            cb = escape_callback;
+        }
+        if (cb) {
+            cb();
         }
     }
 
@@ -115,7 +252,7 @@ struct PlatformInputCapture::Impl {
             if (self->event_tap != nullptr) {
                 CGEventTapEnable(self->event_tap, true);
             }
-            return event;
+            return self->suppress_local.load() ? nullptr : event;
         }
 
         const uint64_t ts = current_timestamp_us();
@@ -133,6 +270,7 @@ struct PlatformInputCapture::Impl {
                     ev.dx = static_cast<int32_t>(dx);
                     ev.dy = static_cast<int32_t>(dy);
                     self->emit(ev);
+                    self->check_screen_edge(event, ts);
                 }
                 break;
             }
@@ -177,6 +315,16 @@ struct PlatformInputCapture::Impl {
             case kCGEventKeyUp: {
                 const int64_t keycode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
                 const uint32_t mapped = mac_keycode_to_hid_usage(static_cast<int32_t>(keycode));
+                if (type == kCGEventKeyDown && mapped == 0x29U && self->suppress_local.load()) {
+                    const uint64_t flags = static_cast<uint64_t>(CGEventGetFlags(event));
+                    const bool ctrl = (flags & static_cast<uint64_t>(kCGEventFlagMaskControl)) != 0ULL;
+                    const bool alt = (flags & static_cast<uint64_t>(kCGEventFlagMaskAlternate)) != 0ULL;
+                    const bool shift = (flags & static_cast<uint64_t>(kCGEventFlagMaskShift)) != 0ULL;
+                    if (ctrl && alt && shift) {
+                        self->trigger_escape();
+                        return nullptr;
+                    }
+                }
                 if (mapped != 0U) {
                     InputEvent ev;
                     ev.type = (type == kCGEventKeyDown) ? InputEventType::kKeyDown : InputEventType::kKeyUp;
@@ -202,7 +350,7 @@ struct PlatformInputCapture::Impl {
             default:
                 break;
         }
-        return event;
+        return self->suppress_local.load() ? nullptr : event;
     }
 };
 
@@ -248,11 +396,21 @@ bool PlatformInputCapture::start(bool swap_cmd_ctrl, EventCallback cb) {
         CFMachPortRef tap = CGEventTapCreate(
             kCGSessionEventTap,
             kCGHeadInsertEventTap,
-            kCGEventTapOptionListenOnly,
+            kCGEventTapOptionDefault,
             mask,
             &Impl::event_tap_callback,
             impl_.get()
         );
+        if (tap == nullptr) {
+            tap = CGEventTapCreate(
+                kCGSessionEventTap,
+                kCGHeadInsertEventTap,
+                kCGEventTapOptionListenOnly,
+                mask,
+                &Impl::event_tap_callback,
+                impl_.get()
+            );
+        }
         if (tap == nullptr) {
             init_ok.store(false);
             init_done.store(true);
@@ -341,6 +499,24 @@ bool PlatformInputCapture::is_running() const {
 
 void PlatformInputCapture::set_swap_cmd_ctrl(bool enabled) {
     impl_->swap_cmd_ctrl.store(enabled);
+}
+
+void PlatformInputCapture::set_suppress_local(bool suppress) {
+    impl_->suppress_local.store(suppress);
+}
+
+void PlatformInputCapture::set_edge_dwell_ms(uint32_t dwell_ms) {
+    impl_->edge_dwell_ms.store(dwell_ms > 0 ? dwell_ms : 80U);
+}
+
+void PlatformInputCapture::set_edge_callback(EdgeCallback cb) {
+    std::lock_guard<std::mutex> lock(impl_->cb_mutex);
+    impl_->edge_callback = std::move(cb);
+}
+
+void PlatformInputCapture::set_escape_callback(EscapeCallback cb) {
+    std::lock_guard<std::mutex> lock(impl_->cb_mutex);
+    impl_->escape_callback = std::move(cb);
 }
 
 }  // namespace hive::input

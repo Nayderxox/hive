@@ -864,6 +864,47 @@ class DashboardServerTest {
             );
             assertEquals(200, webUnregOk.statusCode());
             assertTrue(webUnregOk.body().contains("\"removed\":true"));
+
+            // Layout enable/config and teleport state endpoints
+            HttpResponse<String> layoutEnable = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/layout/enable"))
+                    .header("Cookie", authCookie)
+                    .header("Origin", "http://127.0.0.1:" + port)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"enabled\":true}"))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, layoutEnable.statusCode());
+            assertTrue(layoutEnable.body().contains("\"enabled\":true"));
+
+            HttpResponse<String> layoutConfGet = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/layout/config"))
+                    .header("Cookie", authCookie)
+                    .header("Origin", "http://127.0.0.1:" + port)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .GET()
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, layoutConfGet.statusCode());
+            assertTrue(layoutConfGet.body().contains("\"config\""));
+
+            HttpResponse<String> tpState = http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/teleport/state"))
+                    .header("Cookie", authCookie)
+                    .header("Origin", "http://127.0.0.1:" + port)
+                    .header("X-Hive-CSRF", dash.getCsrfToken())
+                    .GET()
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, tpState.statusCode());
+            assertTrue(tpState.body().contains("\"coordinator\""));
         }
     }
 

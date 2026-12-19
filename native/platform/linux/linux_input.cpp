@@ -86,4 +86,12 @@ bool PlatformInputCapture::is_running() const {
 
 void PlatformInputCapture::set_swap_cmd_ctrl(bool /*enabled*/) {}
 
+void PlatformInputCapture::set_suppress_local(bool /*suppress*/) {}
+
+void PlatformInputCapture::set_edge_dwell_ms(uint32_t /*dwell_ms*/) {}
+
+void PlatformInputCapture::set_edge_callback(EdgeCallback /*cb*/) {}
+
+void PlatformInputCapture::set_escape_callback(EscapeCallback /*cb*/) {}
+
 }  // namespace hive::input

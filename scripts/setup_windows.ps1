@@ -195,7 +195,9 @@ if ($ConfigureFirewall) {
             "Hive LAN Discovery (UDP 47820 - java.exe)",
             "Hive LAN Discovery (UDP 47820 - javaw.exe)",
             "Hive LAN RPC & Bench (TCP 47821,47823 - java.exe)",
-            "Hive LAN RPC & Bench (TCP 47821,47823 - javaw.exe)"
+            "Hive LAN RPC & Bench (TCP 47821,47823 - javaw.exe)",
+            "Hive Native KVM & Media Inbound (UDP 47824,47825 - hive-engine.exe)",
+            "Hive Native KVM & Media Outbound (UDP 47824,47825 - hive-engine.exe)"
         )
         foreach ($ruleName in $hiveRuleNames) {
             Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
@@ -229,7 +231,34 @@ if ($ConfigureFirewall) {
                 -Action Allow `
                 -ErrorAction Stop | Out-Null
         }
-        Write-Host "Firewall rules added (UDP 47820 + TCP 47821,47823 for Java 21 on $fwProfile LocalSubnet)." -ForegroundColor Green
+        $hiveEngineExe = Join-Path $repoRoot "native\build\Release\hive-engine.exe"
+        if (-not (Test-Path $hiveEngineExe)) {
+            $hiveEngineExe = Join-Path $repoRoot "target\hive-engine.exe"
+        }
+        if (Test-Path $hiveEngineExe) {
+            New-NetFirewallRule `
+                -DisplayName "Hive Native KVM & Media Inbound (UDP 47824,47825 - hive-engine.exe)" `
+                -Direction Inbound `
+                -Program $hiveEngineExe `
+                -Protocol UDP `
+                -LocalPort 47824,47825 `
+                -RemoteAddress LocalSubnet `
+                -Profile $fwProfile `
+                -Action Allow `
+                -ErrorAction Stop | Out-Null
+
+            New-NetFirewallRule `
+                -DisplayName "Hive Native KVM & Media Outbound (UDP 47824,47825 - hive-engine.exe)" `
+                -Direction Outbound `
+                -Program $hiveEngineExe `
+                -Protocol UDP `
+                -RemotePort 47824,47825 `
+                -RemoteAddress LocalSubnet `
+                -Profile $fwProfile `
+                -Action Allow `
+                -ErrorAction Stop | Out-Null
+        }
+        Write-Host "Firewall rules added (UDP 47820 + TCP 47821,47823 for Java 21; UDP 47824,47825 for hive-engine.exe on $fwProfile LocalSubnet)." -ForegroundColor Green
     }
 }
 

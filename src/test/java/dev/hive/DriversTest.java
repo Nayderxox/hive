@@ -6,8 +6,10 @@ import dev.hive.drivers.UsbIpDevice;
 import dev.hive.security.Security;
 import dev.hive.util.ProcessUtil;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -65,6 +67,8 @@ class DriversTest {
         assertFalse(conf.contains("section: screens"));
         assertTrue(conf.contains("up = MAC-BOOK"));
         assertTrue(conf.contains("down = WIN-HOST"));
+        assertTrue(conf.contains("clipboardSharing = false"));
+        assertTrue(conf.contains("switchDelay = 80"));
 
         String confEnum = Drivers.generateDeskflowConf("WIN-HOST", "MAC-BOOK", ScreenEdge.RIGHT);
         assertTrue(confEnum.contains("right = MAC-BOOK"));
@@ -80,6 +84,7 @@ class DriversTest {
         assertTrue(srv.contains("tlsEnabled=false"));
         assertTrue(srv.contains("checkPeerFingerprints=true"));
         assertFalse(srv.contains("checkPeerFingerprints=false"));
+        assertTrue(srv.contains("enableClipboard=false"));
 
         String cli = Drivers.generateDeskflowClientSettings("MAC-BOOK", 24800);
         assertTrue(cli.contains("remoteHost=127.0.0.1"));
@@ -130,5 +135,47 @@ class DriversTest {
         );
         assertTrue(timedOut.timedOut());
         assertEquals(-1, timedOut.exitCode());
+    }
+
+    @Test
+    void checkWindowsServiceFallsBackToPowerShellWhenScQueryStdoutIsBlank() {
+        Assumptions.assumeTrue(Security.isWindows());
+
+        List<List<String>> cmds = new ArrayList<>();
+        Map<String, Object> runningRes = Drivers.checkWindowsService(
+            List.of("Apollo", "ApolloService"),
+            (cmd, in, timeout) -> {
+                cmds.add(cmd);
+                if ("sc".equals(cmd.get(0)) && "Apollo".equals(cmd.get(2))) {
+                    return new ProcessUtil.CommandResult(1060, "", "");
+                }
+                if ("sc".equals(cmd.get(0)) && "ApolloService".equals(cmd.get(2))) {
+                    // Simulates Windows missing sc.exe.mui: exit 0 with empty stdout
+                    return new ProcessUtil.CommandResult(0, "", "");
+                }
+                if ("powershell".equals(cmd.get(0))) {
+                    return new ProcessUtil.CommandResult(0, "Running\r\n", "");
+                }
+                return new ProcessUtil.CommandResult(1, "", "");
+            }
+        );
+        assertEquals(true, runningRes.get("installed"));
+        assertEquals(true, runningRes.get("running"));
+        assertEquals("ApolloService", runningRes.get("service_name"));
+        assertEquals(3, cmds.size());
+        assertEquals("powershell", cmds.get(2).get(0));
+
+        // When sc query already reports STOPPED, no PowerShell fallback is needed
+        List<List<String>> stoppedCmds = new ArrayList<>();
+        Map<String, Object> stoppedRes = Drivers.checkWindowsService(
+            List.of("ApolloService"),
+            (cmd, in, timeout) -> {
+                stoppedCmds.add(cmd);
+                return new ProcessUtil.CommandResult(0, "        STATE              : 1  STOPPED\r\n", "");
+            }
+        );
+        assertEquals(true, stoppedRes.get("installed"));
+        assertEquals(false, stoppedRes.get("running"));
+        assertEquals(1, stoppedCmds.size());
     }
 }

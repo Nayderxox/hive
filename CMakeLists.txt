@@ -157,13 +157,16 @@ if(APPLE)
     target_link_libraries(hive_proxy PUBLIC
         "-framework AppKit"
         "-framework ApplicationServices"
+        "-framework AVFoundation"
+        "-framework CoreMedia"
+        "-framework CoreVideo"
         "-framework QuartzCore"
         "-framework Metal"
         "-framework CoreGraphics"
         "-framework Foundation"
     )
 elseif(WIN32)
-    target_link_libraries(hive_proxy PUBLIC user32)
+    target_link_libraries(hive_proxy PUBLIC user32 d3d11 dxgi)
 else()
     target_link_libraries(hive_proxy PUBLIC hive_hyprland)
 endif()
@@ -196,7 +199,7 @@ if(APPLE)
         "-framework Foundation"
     )
 elseif(WIN32)
-    target_link_libraries(hive_layout PUBLIC user32)
+    target_link_libraries(hive_layout PUBLIC user32 dwmapi gdi32)
 else()
     target_link_libraries(hive_layout PUBLIC hive_hyprland)
 endif()

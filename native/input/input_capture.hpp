@@ -26,6 +26,8 @@ GameGuardStatus probe_platform_game_guard();
 class PlatformInputCapture {
 public:
     using EventCallback = std::function<void(const InputEvent&)>;
+    using EdgeCallback = std::function<void(std::string_view edge, double normalized_pos)>;
+    using EscapeCallback = std::function<void()>;
 
     PlatformInputCapture();
     ~PlatformInputCapture();
@@ -42,6 +44,14 @@ public:
     bool is_running() const;
 
     void set_swap_cmd_ctrl(bool enabled);
+
+    void set_suppress_local(bool suppress);
+
+    void set_edge_dwell_ms(uint32_t dwell_ms);
+
+    void set_edge_callback(EdgeCallback cb);
+
+    void set_escape_callback(EscapeCallback cb);
 
 private:
     struct Impl;

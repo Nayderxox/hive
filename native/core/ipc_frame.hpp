@@ -38,6 +38,7 @@ inline constexpr uint16_t kMsgStreamPipelineStop = 0x0058U;
 inline constexpr uint16_t kMsgAudioPipelineStart = 0x0059U;
 inline constexpr uint16_t kMsgAudioPipelineStop = 0x005AU;
 inline constexpr uint16_t kMsgAudioRouteSet = 0x005BU;
+inline constexpr uint16_t kMsgWindowDragEdgeEvent = 0x005BU;
 inline constexpr uint16_t kMsgVDisplayCreate = 0x0060U;
 inline constexpr uint16_t kMsgVDisplayDestroy = 0x0061U;
 inline constexpr uint16_t kMsgVDisplayListReq = 0x0062U;
@@ -63,6 +64,8 @@ inline constexpr uint16_t kMsgLayoutStateResp = 0x0075U;
 inline constexpr uint16_t kMsgLayoutBezierEvalReq = 0x0076U;
 inline constexpr uint16_t kMsgLayoutBezierEvalResp = 0x0077U;
 inline constexpr uint16_t kMsgLayoutAck = 0x0078U;
+inline constexpr uint16_t kMsgProxyInputEvent = 0x0079U;
+inline constexpr uint16_t kMsgProxyWindowClosed = 0x007AU;
 inline constexpr uint16_t kMsgVfsStubCreate = 0x0080U;
 inline constexpr uint16_t kMsgVfsStubHydrate = 0x0081U;
 inline constexpr uint16_t kMsgVfsStubMissingReq = 0x0082U;
@@ -90,6 +93,7 @@ inline constexpr uint16_t kMsgError = 0x00FFU;
 
 inline constexpr uint16_t kFlagAckRequired = 0x0001U;
 inline constexpr uint16_t kFlagError = 0x0002U;
+inline constexpr uint16_t kFlagEvent = 0x0004U;
 
 struct IpcHeader {
     uint16_t type = 0;

@@ -2,6 +2,7 @@ package dev.hive.host;
 
 import dev.hive.config.DisplayMode;
 import dev.hive.config.HiveConfig;
+import dev.hive.config.KvmTransport;
 import dev.hive.config.MicBackend;
 import dev.hive.config.NodeRole;
 import dev.hive.config.ScreenEdge;
@@ -16,6 +17,8 @@ import dev.hive.launcher.UnifiedLauncherService;
 import dev.hive.mesh.BidirectionalInputRouter;
 import dev.hive.mesh.GlobalSceneGraph;
 import dev.hive.mesh.HyprlandBridge;
+import dev.hive.mesh.MonitorDiscovery;
+import dev.hive.mesh.NativeFabricRuntime;
 import dev.hive.mobile.AndroidAppLaunchSpec;
 import dev.hive.mobile.AndroidNodeBridge;
 import dev.hive.mobile.AndroidSafeAreaViewport;
@@ -78,7 +81,9 @@ public final class HiveHost implements AutoCloseable {
         "enable_udp_discovery",
         "trusted_auto_boot",
         "trusted_auto_connect_mic",
-        "trusted_auto_connect_kvm"
+        "trusted_auto_connect_kvm",
+        "deskflow_clipboard_sync",
+        "tiler_enabled"
     );
     private static final Set<String> ALLOWED_CONFIG_KEYS = Set.of(
         "peer_ip",
@@ -101,13 +106,19 @@ public final class HiveHost implements AutoCloseable {
         "enable_udp_discovery",
         "trusted_auto_boot",
         "trusted_auto_connect_mic",
-        "trusted_auto_connect_kvm"
+        "trusted_auto_connect_kvm",
+        "kvm_transport",
+        "deskflow_clipboard_sync",
+        "deskflow_switch_delay_ms",
+        "tiler_enabled"
     );
 
     private final Path configPath;
     private final Path configDir;
     private final PeerState peer;
+    private final NativeFabricRuntime nativeFabric;
     private final boolean allowLoopbackPeers;
+    private final boolean enableNativeEngine;
 
     private final ReentrantLock configLock = new ReentrantLock();
     private final Object logLock = new Object();
@@ -161,7 +172,13 @@ public final class HiveHost implements AutoCloseable {
             null,
             false,
             700L,
-            1000L
+            1000L,
+            500L,
+            600L,
+            200L,
+            5,
+            400L,
+            true
         );
     }
 
@@ -205,7 +222,8 @@ public final class HiveHost implements AutoCloseable {
             deskflowStartDelayMs > 0L ? 600L : 0L,
             deskflowStartDelayMs > 0L ? 200L : 0L,
             deskflowStartDelayMs > 0L ? 5 : 3,
-            deskflowStartDelayMs > 0L ? 400L : 0L
+            deskflowStartDelayMs > 0L ? 400L : 0L,
+            false
         );
     }
 
@@ -231,8 +249,10 @@ public final class HiveHost implements AutoCloseable {
         long micReconnectDelayMs,
         long micbridgeStartDelayMs,
         int apolloVerifyAttempts,
-        long apolloVerifyDelayMs
+        long apolloVerifyDelayMs,
+        boolean enableNativeEngine
     ) {
+        this.enableNativeEngine = enableNativeEngine;
         Objects.requireNonNull(config, "config");
         HiveConfig initial = config.copy();
         initial.setRole(NodeRole.HOST);
@@ -262,7 +282,18 @@ public final class HiveHost implements AutoCloseable {
                 false
             ))
         );
-        this.inputRouter = new BidirectionalInputRouter(localId, this.sceneGraph, true);
+        this.inputRouter = new BidirectionalInputRouter(localId, this.sceneGraph, false);
+        this.nativeFabric = new NativeFabricRuntime(
+            localId,
+            initial.getNodeName(),
+            initial.getPairToken(),
+            this.keyRing,
+            this.sceneGraph,
+            this.inputRouter,
+            allowLoopbackPeers,
+            this.configDir,
+            this::log
+        );
         this.launcherService = new UnifiedLauncherService(localId, this.appIndex, this.sceneGraph, null);
         this.lazyFileBroker = new LazyFileBroker(localId, this.configDir.resolve("vfs-cache"), null, false);
         this.lazyFileBrokerRef.set(this.lazyFileBroker);
@@ -328,6 +359,55 @@ public final class HiveHost implements AutoCloseable {
                 () -> svcChecker.apply(List.of("Apollo", "ApolloService", "SunshineService")),
                 micController::listRemoteUsbDevices
             );
+        this.workspaceController.setNativeKvmBridge(new WorkspaceController.NativeKvmBridge() {
+            @Override
+            public boolean isReady() {
+                return nativeFabric.isNativeReady();
+            }
+
+            @Override
+            public Map<String, Object> startUdpKvm(String peerIp, int peerRpcPort, String peerNodeId)
+                throws IOException {
+                var keys = nativeFabric.initiateNativeUdpKvm(
+                    peerIp,
+                    peerRpcPort,
+                    peerNodeId,
+                    currentConfig().getMacScreenEdge()
+                );
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("transport", "native_udp");
+                out.put("udp_port", NativeFabricRuntime.DEFAULT_INPUT_UDP_PORT);
+                out.put("session_id", keys.sessionIdHex());
+                out.put("peer_node_id", peerNodeId);
+                return out;
+            }
+
+            @Override
+            public void disengageUdpKvm() {
+                nativeFabric.disengageNativeUdpKvm();
+            }
+        });
+        this.statusService.setNativeTelemetrySuppliers(
+            this.nativeFabric::getStatusSnapshot,
+            this.nativeFabric::getInputStats,
+            () -> {
+                try {
+                    Map<String, Object> layoutSnap = this.nativeFabric.getLayoutState();
+                    Object placementsObj = layoutSnap.get("placements");
+                    if (placementsObj instanceof List<?> list) {
+                        return list.size();
+                    }
+                    Object winsObj = layoutSnap.get("windows");
+                    if (winsObj instanceof List<?> list) {
+                        return list.size();
+                    }
+                } catch (IOException | RuntimeException ignored) {
+                    return 0;
+                }
+                return 0;
+            }
+        );
+        this.statusService.setActiveKvmTransportSupplier(this.workspaceController::getActiveKvmTransport);
     }
 
     public HiveConfig getConfigSnapshot() {
@@ -409,8 +489,15 @@ public final class HiveHost implements AutoCloseable {
                 throw e;
             }
         }
-
         Thread.ofPlatform().daemon(true).name("hive-supervisor").start(this::supervisorLoop);
+        sceneGraph.updateNodeMonitors(
+            cfg.getNodeId(),
+            MonitorDiscovery.discoverLocalMonitors(cfg.getNodeId(), cfg.getNodeName())
+        );
+        if (enableNativeEngine) {
+            nativeFabric.setTilerEnabled(cfg.isTilerEnabled());
+            nativeFabric.startIfBinaryPresent();
+        }
         String bindNote = ("0.0.0.0".equals(bindHost) || "::".equals(bindHost))
             ? "bind:" + bindHost + " (LAN-filtered; use --bind or firewall on shared Wi-Fi)"
             : "bind:" + bindHost;
@@ -556,6 +643,7 @@ public final class HiveHost implements AutoCloseable {
         synchronized (lifecycleLock) {
             stopNetworkServersLocked();
         }
+        nativeFabric.close();
     }
 
     @Override
@@ -618,6 +706,21 @@ public final class HiveHost implements AutoCloseable {
             Path fn = received.savedTo().getFileName();
             log("Received encrypted file '" + (fn != null ? fn : "file") + "' (" + received.bytes() + " bytes)");
             return received.toMap();
+        }
+        if ("mesh_key_exchange".equals(method)) {
+            return nativeFabric.handleMeshKeyExchange(params, safeIp);
+        }
+        if ("mesh_input_activate".equals(method)) {
+            return nativeFabric.handleInputActivate(params);
+        }
+        if ("mesh_teleport_offer".equals(method)) {
+            return nativeFabric.handleTeleportOffer(params, safeIp);
+        }
+        if ("mesh_teleport_complete".equals(method)) {
+            return nativeFabric.handleTeleportComplete(params);
+        }
+        if ("mesh_proxy_input".equals(method)) {
+            return nativeFabric.handleProxyInput(params);
         }
         throw new IllegalArgumentException("Unknown host RPC method: " + method);
     }
@@ -920,6 +1023,14 @@ public final class HiveHost implements AutoCloseable {
                     DisplayMode.fromWire(Json.asString(updates.get("moonlight_display_mode"), ""))
                 );
             }
+            if (updates.containsKey("kvm_transport")) {
+                draft.setKvmTransport(KvmTransport.fromWire(Json.asString(updates.get("kvm_transport"), "auto")));
+            }
+            if (updates.containsKey("deskflow_switch_delay_ms")) {
+                draft.setDeskflowSwitchDelayMs(
+                    Json.asInt(updates.get("deskflow_switch_delay_ms"), draft.getDeskflowSwitchDelayMs())
+                );
+            }
             for (String boolField : BOOL_CONFIG_FIELDS) {
                 if (updates.containsKey(boolField)) {
                     applyBoolField(draft, boolField, Json.asBoolean(updates.get(boolField), false));
@@ -971,6 +1082,8 @@ public final class HiveHost implements AutoCloseable {
             case "trusted_auto_boot" -> draft.setTrustedAutoBoot(value);
             case "trusted_auto_connect_mic" -> draft.setTrustedAutoConnectMic(value);
             case "trusted_auto_connect_kvm" -> draft.setTrustedAutoConnectKvm(value);
+            case "deskflow_clipboard_sync" -> draft.setDeskflowClipboardSync(value);
+            case "tiler_enabled" -> draft.setTilerEnabled(value);
             default -> throw new IllegalArgumentException("Unknown boolean config field: " + name);
         }
     }
@@ -981,6 +1094,51 @@ public final class HiveHost implements AutoCloseable {
         out.put("scene_graph", sceneGraph.toMap());
         out.put("input_router", inputRouter.getStateSnapshot());
         return out;
+    }
+
+    public Map<String, Object> getLayoutStateSnapshot() throws IOException {
+        return nativeFabric.getLayoutState();
+    }
+
+    public Map<String, Object> loadLayoutConfig(String confText) throws IOException {
+        return nativeFabric.loadLayoutConfig(confText);
+    }
+
+    public Map<String, Object> dispatchLayoutAction(String dispatcher, String arg) throws IOException {
+        return nativeFabric.dispatchLayout(dispatcher, arg);
+    }
+
+    public Map<String, Object> syncLayoutMonitors() throws IOException {
+        return nativeFabric.syncLayoutMonitors();
+    }
+
+    public Map<String, Object> setTilerEnabled(boolean enabled) throws IOException {
+        configLock.lock();
+        try {
+            HiveConfig draft = config.copy();
+            draft.setTilerEnabled(enabled);
+            draft.save(configPath, allowLoopbackPeers);
+            this.config = draft;
+        } finally {
+            configLock.unlock();
+        }
+        return nativeFabric.setTilerEnabled(enabled);
+    }
+
+    public Map<String, Object> getLayoutConfig() throws IOException {
+        return Map.of("config", nativeFabric.getLayoutConfigText());
+    }
+
+    public Map<String, Object> teleportWindow(String windowId, String targetHint) throws IOException {
+        return nativeFabric.teleportWindowToPeer(windowId, targetHint);
+    }
+
+    public Map<String, Object> returnTeleportedWindow(String windowId) throws IOException {
+        return nativeFabric.returnTeleportedWindow(windowId);
+    }
+
+    public Map<String, Object> getTeleportState() throws IOException {
+        return nativeFabric.getTeleportState();
     }
 
     public Map<String, Object> updateTopologyMonitors(String nodeId, List<MonitorRect> monitors) {

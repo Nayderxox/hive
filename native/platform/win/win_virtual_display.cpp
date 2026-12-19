@@ -64,16 +64,19 @@ public:
         caps.platform = "Windows";
         caps.sip_safe = true;
         caps.max_virtual_displays = kMaxVirtualDisplays;
+        caps.direct_wgc_capture_supported = true;
 
         std::wstring dev_name;
         if (probe_iddcx_present(dev_name)) {
             caps.backend = "iddcx";
             caps.supported = true;
+            caps.iddcx_available = true;
             caps.notes = "Read-only EnumDisplayDevicesW detected IddCx/SudoVDA virtual display output";
         } else {
             caps.backend = "iddcx-unavailable";
             caps.supported = false;
-            caps.notes = "No IddCx/SudoVDA virtual display driver output detected (kernel/Secure Boot untouched)";
+            caps.iddcx_available = false;
+            caps.notes = "No IddCx/SudoVDA virtual display driver output detected; direct WGC single-window capture supported";
         }
         return caps;
     }

@@ -371,6 +371,37 @@ void test_udp_concurrent_thread_safety() {
     expect(all_unique, "concurrent seal_event_packet produces unique strictly sequential nonces 1..200");
 }
 
+void test_input_sink_return_edge_dwell() {
+    hive::input::InputSink sink;
+    sink.set_virtual_bounds(0, 0, 1920, 1080);
+    sink.set_edge_dwell_ms(50);
+    sink.set_target("win-host", "display-1", hive::input::InputMode::kSink, true);
+
+    std::string hit_edge;
+    double hit_norm = -1.0;
+    int hit_count = 0;
+    sink.set_edge_callback([&](std::string_view edge, double norm) {
+        hit_edge = std::string(edge);
+        hit_norm = norm;
+        ++hit_count;
+    });
+
+    hive::input::InputEvent ev;
+    ev.type = hive::input::InputEventType::kMouseMoveRel;
+    ev.dx = -2000;
+    ev.dy = 0;
+    ev.timestamp_us = 1000000ULL;
+    expect(sink.inject(ev), "first edge move injected");
+    expect(hit_count == 0, "dwell not fired immediately on edge entry");
+
+    ev.dx = -1;
+    ev.timestamp_us = 1060000ULL;  // +60 ms >= 50 ms
+    expect(sink.inject(ev), "second edge move injected");
+    expect(hit_count == 1, "return edge dwell fires after 60 ms");
+    expect(hit_edge == "left", "return edge is left");
+    expect(hit_norm >= 0.0 && hit_norm <= 1.0, "normalized pos in [0,1]");
+}
+
 }  // namespace
 
 int main() {
@@ -382,6 +413,7 @@ int main() {
     test_game_guard_and_sink_suppression();
     test_udp_reconfigure_epoch_and_tailscale_cgnat();
     test_udp_concurrent_thread_safety();
+    test_input_sink_return_edge_dwell();
     if (failures != 0) {
         std::cerr << failures << " test(s) failed.\n";
         return 1;

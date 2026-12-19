@@ -5,6 +5,7 @@ import dev.hive.security.SecureFiles;
 import dev.hive.security.Security;
 import dev.hive.util.Json;
 import dev.hive.util.ProcessUtil;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.SocketTimeoutException;
@@ -30,10 +31,17 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
@@ -56,7 +64,10 @@ public final class NativeEngineSupervisor implements AutoCloseable {
     private final AtomicReference<EngineState> state = new AtomicReference<>(EngineState.STOPPED);
     private final AtomicInteger restartCount = new AtomicInteger(0);
     private final Object ioLock = new Object();
+    private final Object writeLock = new Object();
     private final Deque<Long> crashTimestampsNanos = new ArrayDeque<>();
+    private final CopyOnWriteArrayList<Consumer<IpcFrame>> eventListeners = new CopyOnWriteArrayList<>();
+    private final AtomicReference<CompletableFuture<IpcFrame>> pendingRpcResponse = new AtomicReference<>();
 
     private volatile boolean stopping = false;
     private volatile Process childProcess;
@@ -65,6 +76,8 @@ public final class NativeEngineSupervisor implements AutoCloseable {
     private volatile Path activeSocketPath;
     private CountDownLatch watchdogStopLatch;
     private Thread watchdogThread;
+    private volatile Thread readerThread;
+    private volatile ExecutorService eventExecutor;
 
     public NativeEngineSupervisor() {
         this(null, defaultRunDir(), DEFAULT_RESTART_BACKOFF_MS);
@@ -126,7 +139,9 @@ public final class NativeEngineSupervisor implements AutoCloseable {
             if (ch != null && ch.isOpen()) {
                 try {
                     long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500L);
-                    new IpcFrame(IpcMessageType.SHUTDOWN, 0, new byte[0]).writeTo(ch, deadline);
+                    synchronized (writeLock) {
+                        new IpcFrame(IpcMessageType.SHUTDOWN, 0, new byte[0]).writeTo(ch, deadline);
+                    }
                 } catch (IOException ignored) {
                     /* best-effort graceful shutdown */
                 }
@@ -158,27 +173,37 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         return p != null ? Optional.of(p.toHandle()) : Optional.empty();
     }
 
+    public void addEventListener(Consumer<IpcFrame> listener) {
+        if (listener != null) {
+            eventListeners.addIfAbsent(listener);
+        }
+    }
+
+    public void removeEventListener(Consumer<IpcFrame> listener) {
+        if (listener != null) {
+            eventListeners.remove(listener);
+        }
+    }
+
     public long ping(long timeoutMs) throws IOException {
         if (timeoutMs <= 0L) {
             throw new IllegalArgumentException("timeoutMs must be positive");
         }
-        synchronized (ioLock) {
-            SocketChannel ch = requireReadyChannel();
-            long startNanos = System.nanoTime();
-            long deadline = startNanos + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
-            byte[] payload = ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN).putLong(startNanos).array();
-            new IpcFrame(IpcMessageType.PING, IpcMessageType.FLAG_ACK_REQUIRED, payload).writeTo(ch, deadline);
-            IpcFrame resp = IpcFrame.readFrom(ch, deadline);
-            long endNanos = System.nanoTime();
-            if (resp.type() != IpcMessageType.PONG || resp.payload().length != 12) {
-                throw new IOException("Unexpected PONG response type=" + resp.type() + " len=" + resp.payload().length);
-            }
-            long echoed = ByteBuffer.wrap(resp.payload(), 0, 8).order(ByteOrder.BIG_ENDIAN).getLong();
-            if (echoed != startNanos) {
-                throw new IOException("PONG timestamp mismatch");
-            }
-            return Math.max(1L, endNanos - startNanos);
+        long startNanos = System.nanoTime();
+        byte[] payload = ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN).putLong(startNanos).array();
+        IpcFrame resp = exchangeFrame(
+            new IpcFrame(IpcMessageType.PING, IpcMessageType.FLAG_ACK_REQUIRED, payload),
+            timeoutMs
+        );
+        long endNanos = System.nanoTime();
+        if (resp.type() != IpcMessageType.PONG || resp.payload().length != 12) {
+            throw new IOException("Unexpected PONG response type=" + resp.type() + " len=" + resp.payload().length);
         }
+        long echoed = ByteBuffer.wrap(resp.payload(), 0, 8).order(ByteOrder.BIG_ENDIAN).getLong();
+        if (echoed != startNanos) {
+            throw new IOException("PONG timestamp mismatch");
+        }
+        return Math.max(1L, endNanos - startNanos);
     }
 
     public void pushSessionKeys(String peerNodeId, SessionKeyExchange.SessionKeys keys) throws IOException {
@@ -191,19 +216,16 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         body.put("input_key_hex", Security.bytesToHex(keys.inputKey32()));
         byte[] jsonBytes = Json.stringify(body).getBytes(StandardCharsets.UTF_8);
 
-        synchronized (ioLock) {
-            SocketChannel ch = requireReadyChannel();
-            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HANDSHAKE_TIMEOUT_MS);
-            new IpcFrame(IpcMessageType.SESSION_KEYS_PUSH, IpcMessageType.FLAG_ACK_REQUIRED, jsonBytes)
-                .writeTo(ch, deadline);
-            IpcFrame ack = IpcFrame.readFrom(ch, deadline);
-            if (ack.type() != IpcMessageType.SESSION_KEYS_ACK) {
-                throw new IOException("Unexpected SESSION_KEYS_ACK type=" + ack.type());
-            }
-            String ackSessionId = new String(ack.payload(), StandardCharsets.UTF_8);
-            if (!keys.sessionIdHex().equals(ackSessionId)) {
-                throw new IOException("SESSION_KEYS_ACK session_id mismatch");
-            }
+        IpcFrame ack = exchangeFrame(
+            new IpcFrame(IpcMessageType.SESSION_KEYS_PUSH, IpcMessageType.FLAG_ACK_REQUIRED, jsonBytes),
+            HANDSHAKE_TIMEOUT_MS
+        );
+        if (ack.type() != IpcMessageType.SESSION_KEYS_ACK) {
+            throw new IOException("Unexpected SESSION_KEYS_ACK type=" + ack.type());
+        }
+        String ackSessionId = new String(ack.payload(), StandardCharsets.UTF_8);
+        if (!keys.sessionIdHex().equals(ackSessionId)) {
+            throw new IOException("SESSION_KEYS_ACK session_id mismatch");
         }
     }
 
@@ -233,15 +255,12 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         body.put("swap_cmd_ctrl", swapCmdCtrl);
         byte[] jsonBytes = Json.stringify(body).getBytes(StandardCharsets.UTF_8);
 
-        synchronized (ioLock) {
-            SocketChannel ch = requireReadyChannel();
-            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HANDSHAKE_TIMEOUT_MS);
-            new IpcFrame(IpcMessageType.INPUT_TARGET_SET, IpcMessageType.FLAG_ACK_REQUIRED, jsonBytes)
-                .writeTo(ch, deadline);
-            IpcFrame ack = IpcFrame.readFrom(ch, deadline);
-            if (ack.type() != IpcMessageType.INPUT_TARGET_ACK) {
-                throw new IOException("Unexpected INPUT_TARGET_ACK type=" + ack.type());
-            }
+        IpcFrame ack = exchangeFrame(
+            new IpcFrame(IpcMessageType.INPUT_TARGET_SET, IpcMessageType.FLAG_ACK_REQUIRED, jsonBytes),
+            HANDSHAKE_TIMEOUT_MS
+        );
+        if (ack.type() != IpcMessageType.INPUT_TARGET_ACK) {
+            throw new IOException("Unexpected INPUT_TARGET_ACK type=" + ack.type());
         }
     }
 
@@ -287,17 +306,14 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         body.put("allow_loopback", allowLoopback);
         byte[] jsonBytes = Json.stringify(body).getBytes(StandardCharsets.UTF_8);
 
-        synchronized (ioLock) {
-            SocketChannel ch = requireReadyChannel();
-            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HANDSHAKE_TIMEOUT_MS);
-            new IpcFrame(IpcMessageType.INPUT_UDP_CONFIGURE, IpcMessageType.FLAG_ACK_REQUIRED, jsonBytes)
-                .writeTo(ch, deadline);
-            IpcFrame ack = IpcFrame.readFrom(ch, deadline);
-            if (ack.type() != IpcMessageType.INPUT_TARGET_ACK) {
-                throw new IOException("Unexpected INPUT_UDP_CONFIGURE ack type=" + ack.type());
-            }
-            return new LinkedHashMap<>(Json.parseObject(new String(ack.payload(), StandardCharsets.UTF_8)));
+        IpcFrame ack = exchangeFrame(
+            new IpcFrame(IpcMessageType.INPUT_UDP_CONFIGURE, IpcMessageType.FLAG_ACK_REQUIRED, jsonBytes),
+            HANDSHAKE_TIMEOUT_MS
+        );
+        if (ack.type() != IpcMessageType.INPUT_TARGET_ACK) {
+            throw new IOException("Unexpected INPUT_UDP_CONFIGURE ack type=" + ack.type());
         }
+        return new LinkedHashMap<>(Json.parseObject(new String(ack.payload(), StandardCharsets.UTF_8)));
     }
 
     public boolean sendInputEvent(InputEvent event, boolean requireAck) throws IOException {
@@ -305,56 +321,47 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         byte[] payload = event.encode();
         int flags = requireAck ? IpcMessageType.FLAG_ACK_REQUIRED : 0;
 
-        synchronized (ioLock) {
-            SocketChannel ch = requireReadyChannel();
-            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HANDSHAKE_TIMEOUT_MS);
-            new IpcFrame(IpcMessageType.INPUT_EVENT, flags, payload).writeTo(ch, deadline);
-            if (!requireAck) {
-                return true;
-            }
-            IpcFrame ack = IpcFrame.readFrom(ch, deadline);
-            if (ack.type() != IpcMessageType.INPUT_TARGET_ACK) {
-                throw new IOException("Unexpected INPUT_EVENT ack type=" + ack.type());
-            }
-            Map<String, Object> parsed = Json.parseObject(new String(ack.payload(), StandardCharsets.UTF_8));
-            return Json.asBoolean(parsed.get("injected"), false);
+        IpcFrame req = new IpcFrame(IpcMessageType.INPUT_EVENT, flags, payload);
+        if (!requireAck) {
+            sendFrameNoAck(req, HANDSHAKE_TIMEOUT_MS);
+            return true;
         }
+        IpcFrame ack = exchangeFrame(req, HANDSHAKE_TIMEOUT_MS);
+        if (ack.type() != IpcMessageType.INPUT_TARGET_ACK) {
+            throw new IOException("Unexpected INPUT_EVENT ack type=" + ack.type());
+        }
+        Map<String, Object> parsed = Json.parseObject(new String(ack.payload(), StandardCharsets.UTF_8));
+        return Json.asBoolean(parsed.get("injected"), false);
     }
 
     public Map<String, Object> getInputStats(long timeoutMs) throws IOException {
         if (timeoutMs <= 0L) {
             throw new IllegalArgumentException("timeoutMs must be positive");
         }
-        synchronized (ioLock) {
-            SocketChannel ch = requireReadyChannel();
-            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
-            new IpcFrame(IpcMessageType.INPUT_STATS_REQ, IpcMessageType.FLAG_ACK_REQUIRED, new byte[0])
-                .writeTo(ch, deadline);
-            IpcFrame resp = IpcFrame.readFrom(ch, deadline);
-            if (resp.type() != IpcMessageType.INPUT_STATS_RESP) {
-                throw new IOException("Unexpected INPUT_STATS_RESP type=" + resp.type());
-            }
-            Map<String, Object> parsed = Json.parseObject(new String(resp.payload(), StandardCharsets.UTF_8));
-            return new LinkedHashMap<>(parsed);
+        IpcFrame resp = exchangeFrame(
+            new IpcFrame(IpcMessageType.INPUT_STATS_REQ, IpcMessageType.FLAG_ACK_REQUIRED, new byte[0]),
+            timeoutMs
+        );
+        if (resp.type() != IpcMessageType.INPUT_STATS_RESP) {
+            throw new IOException("Unexpected INPUT_STATS_RESP type=" + resp.type());
         }
+        Map<String, Object> parsed = Json.parseObject(new String(resp.payload(), StandardCharsets.UTF_8));
+        return new LinkedHashMap<>(parsed);
     }
 
     public Map<String, Object> getGameGuardStatus(long timeoutMs) throws IOException {
         if (timeoutMs <= 0L) {
             throw new IllegalArgumentException("timeoutMs must be positive");
         }
-        synchronized (ioLock) {
-            SocketChannel ch = requireReadyChannel();
-            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
-            new IpcFrame(IpcMessageType.INPUT_GAME_GUARD_STATUS, IpcMessageType.FLAG_ACK_REQUIRED, new byte[0])
-                .writeTo(ch, deadline);
-            IpcFrame resp = IpcFrame.readFrom(ch, deadline);
-            if (resp.type() != IpcMessageType.INPUT_GAME_GUARD_STATUS) {
-                throw new IOException("Unexpected INPUT_GAME_GUARD_STATUS type=" + resp.type());
-            }
-            Map<String, Object> parsed = Json.parseObject(new String(resp.payload(), StandardCharsets.UTF_8));
-            return new LinkedHashMap<>(parsed);
+        IpcFrame resp = exchangeFrame(
+            new IpcFrame(IpcMessageType.INPUT_GAME_GUARD_STATUS, IpcMessageType.FLAG_ACK_REQUIRED, new byte[0]),
+            timeoutMs
+        );
+        if (resp.type() != IpcMessageType.INPUT_GAME_GUARD_STATUS) {
+            throw new IOException("Unexpected INPUT_GAME_GUARD_STATUS type=" + resp.type());
         }
+        Map<String, Object> parsed = Json.parseObject(new String(resp.payload(), StandardCharsets.UTF_8));
+        return new LinkedHashMap<>(parsed);
     }
 
     public Map<String, Object> configureUdpStream(
@@ -409,17 +416,14 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         body.put("fec_parity_shards", fecParityShards);
         byte[] jsonBytes = Json.stringify(body).getBytes(StandardCharsets.UTF_8);
 
-        synchronized (ioLock) {
-            SocketChannel ch = requireReadyChannel();
-            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HANDSHAKE_TIMEOUT_MS);
-            new IpcFrame(IpcMessageType.STREAM_UDP_CONFIGURE, IpcMessageType.FLAG_ACK_REQUIRED, jsonBytes)
-                .writeTo(ch, deadline);
-            IpcFrame ack = IpcFrame.readFrom(ch, deadline);
-            if (ack.type() != IpcMessageType.STREAM_ACK) {
-                throw new IOException("Unexpected STREAM_UDP_CONFIGURE ack type=" + ack.type());
-            }
-            return new LinkedHashMap<>(Json.parseObject(new String(ack.payload(), StandardCharsets.UTF_8)));
+        IpcFrame ack = exchangeFrame(
+            new IpcFrame(IpcMessageType.STREAM_UDP_CONFIGURE, IpcMessageType.FLAG_ACK_REQUIRED, jsonBytes),
+            HANDSHAKE_TIMEOUT_MS
+        );
+        if (ack.type() != IpcMessageType.STREAM_ACK) {
+            throw new IOException("Unexpected STREAM_UDP_CONFIGURE ack type=" + ack.type());
         }
+        return new LinkedHashMap<>(Json.parseObject(new String(ack.payload(), StandardCharsets.UTF_8)));
     }
 
     public Map<String, Object> sendStreamFrame(int streamKind, int flags, byte[] payload) throws IOException {
@@ -438,53 +442,44 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         frameBytes[1] = (byte) flags;
         System.arraycopy(payload, 0, frameBytes, 2, payload.length);
 
-        synchronized (ioLock) {
-            SocketChannel ch = requireReadyChannel();
-            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HANDSHAKE_TIMEOUT_MS);
-            new IpcFrame(IpcMessageType.STREAM_SEND_FRAME, IpcMessageType.FLAG_ACK_REQUIRED, frameBytes)
-                .writeTo(ch, deadline);
-            IpcFrame ack = IpcFrame.readFrom(ch, deadline);
-            if (ack.type() != IpcMessageType.STREAM_ACK) {
-                throw new IOException("Unexpected STREAM_SEND_FRAME ack type=" + ack.type());
-            }
-            return new LinkedHashMap<>(Json.parseObject(new String(ack.payload(), StandardCharsets.UTF_8)));
+        IpcFrame ack = exchangeFrame(
+            new IpcFrame(IpcMessageType.STREAM_SEND_FRAME, IpcMessageType.FLAG_ACK_REQUIRED, frameBytes),
+            HANDSHAKE_TIMEOUT_MS
+        );
+        if (ack.type() != IpcMessageType.STREAM_ACK) {
+            throw new IOException("Unexpected STREAM_SEND_FRAME ack type=" + ack.type());
         }
+        return new LinkedHashMap<>(Json.parseObject(new String(ack.payload(), StandardCharsets.UTF_8)));
     }
 
     public Map<String, Object> getStreamStats(long timeoutMs) throws IOException {
         if (timeoutMs <= 0L) {
             throw new IllegalArgumentException("timeoutMs must be positive");
         }
-        synchronized (ioLock) {
-            SocketChannel ch = requireReadyChannel();
-            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
-            new IpcFrame(IpcMessageType.STREAM_STATS_REQ, IpcMessageType.FLAG_ACK_REQUIRED, new byte[0])
-                .writeTo(ch, deadline);
-            IpcFrame resp = IpcFrame.readFrom(ch, deadline);
-            if (resp.type() != IpcMessageType.STREAM_STATS_RESP) {
-                throw new IOException("Unexpected STREAM_STATS_RESP type=" + resp.type());
-            }
-            Map<String, Object> parsed = Json.parseObject(new String(resp.payload(), StandardCharsets.UTF_8));
-            return new LinkedHashMap<>(parsed);
+        IpcFrame resp = exchangeFrame(
+            new IpcFrame(IpcMessageType.STREAM_STATS_REQ, IpcMessageType.FLAG_ACK_REQUIRED, new byte[0]),
+            timeoutMs
+        );
+        if (resp.type() != IpcMessageType.STREAM_STATS_RESP) {
+            throw new IOException("Unexpected STREAM_STATS_RESP type=" + resp.type());
         }
+        Map<String, Object> parsed = Json.parseObject(new String(resp.payload(), StandardCharsets.UTF_8));
+        return new LinkedHashMap<>(parsed);
     }
 
     public Map<String, Object> getStreamCapabilities(long timeoutMs) throws IOException {
         if (timeoutMs <= 0L) {
             throw new IllegalArgumentException("timeoutMs must be positive");
         }
-        synchronized (ioLock) {
-            SocketChannel ch = requireReadyChannel();
-            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
-            new IpcFrame(IpcMessageType.STREAM_CAPABILITIES_REQ, IpcMessageType.FLAG_ACK_REQUIRED, new byte[0])
-                .writeTo(ch, deadline);
-            IpcFrame resp = IpcFrame.readFrom(ch, deadline);
-            if (resp.type() != IpcMessageType.STREAM_CAPABILITIES_RESP) {
-                throw new IOException("Unexpected STREAM_CAPABILITIES_RESP type=" + resp.type());
-            }
-            Map<String, Object> parsed = Json.parseObject(new String(resp.payload(), StandardCharsets.UTF_8));
-            return new LinkedHashMap<>(parsed);
+        IpcFrame resp = exchangeFrame(
+            new IpcFrame(IpcMessageType.STREAM_CAPABILITIES_REQ, IpcMessageType.FLAG_ACK_REQUIRED, new byte[0]),
+            timeoutMs
+        );
+        if (resp.type() != IpcMessageType.STREAM_CAPABILITIES_RESP) {
+            throw new IOException("Unexpected STREAM_CAPABILITIES_RESP type=" + resp.type());
         }
+        Map<String, Object> parsed = Json.parseObject(new String(resp.payload(), StandardCharsets.UTF_8));
+        return new LinkedHashMap<>(parsed);
     }
 
     public Map<String, Object> startStreamPipeline(
@@ -496,6 +491,20 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         int bitrateKbps,
         int displayIndex,
         boolean dryRun
+    ) throws IOException {
+        return startStreamPipeline(role, codec, width, height, fps, bitrateKbps, displayIndex, dryRun, 0L);
+    }
+
+    public Map<String, Object> startStreamPipeline(
+        String role,
+        String codec,
+        int width,
+        int height,
+        int fps,
+        int bitrateKbps,
+        int displayIndex,
+        boolean dryRun,
+        long targetWindowHandle
     ) throws IOException {
         Objects.requireNonNull(role, "role");
         Objects.requireNonNull(codec, "codec");
@@ -532,31 +541,28 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         body.put("bitrate_kbps", bitrateKbps);
         body.put("display_index", displayIndex);
         body.put("dry_run", dryRun);
+        if (targetWindowHandle != 0L) {
+            body.put("target_window_handle", targetWindowHandle);
+        }
         byte[] jsonBytes = Json.stringify(body).getBytes(StandardCharsets.UTF_8);
 
-        synchronized (ioLock) {
-            SocketChannel ch = requireReadyChannel();
-            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(5000L);
-            new IpcFrame(IpcMessageType.STREAM_PIPELINE_START, IpcMessageType.FLAG_ACK_REQUIRED, jsonBytes)
-                .writeTo(ch, deadline);
-            IpcFrame ack = IpcFrame.readFrom(ch, deadline);
-            if (ack.type() != IpcMessageType.STREAM_ACK) {
-                throw new IOException("Unexpected STREAM_PIPELINE_START ack type=" + ack.type());
-            }
-            return new LinkedHashMap<>(Json.parseObject(new String(ack.payload(), StandardCharsets.UTF_8)));
+        IpcFrame ack = exchangeFrame(
+            new IpcFrame(IpcMessageType.STREAM_PIPELINE_START, IpcMessageType.FLAG_ACK_REQUIRED, jsonBytes),
+            5000L
+        );
+        if (ack.type() != IpcMessageType.STREAM_ACK) {
+            throw new IOException("Unexpected STREAM_PIPELINE_START ack type=" + ack.type());
         }
+        return new LinkedHashMap<>(Json.parseObject(new String(ack.payload(), StandardCharsets.UTF_8)));
     }
 
     public void stopStreamPipeline() throws IOException {
-        synchronized (ioLock) {
-            SocketChannel ch = requireReadyChannel();
-            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HANDSHAKE_TIMEOUT_MS);
-            new IpcFrame(IpcMessageType.STREAM_PIPELINE_STOP, IpcMessageType.FLAG_ACK_REQUIRED, new byte[0])
-                .writeTo(ch, deadline);
-            IpcFrame ack = IpcFrame.readFrom(ch, deadline);
-            if (ack.type() != IpcMessageType.STREAM_ACK) {
-                throw new IOException("Unexpected STREAM_PIPELINE_STOP ack type=" + ack.type());
-            }
+        IpcFrame ack = exchangeFrame(
+            new IpcFrame(IpcMessageType.STREAM_PIPELINE_STOP, IpcMessageType.FLAG_ACK_REQUIRED, new byte[0]),
+            HANDSHAKE_TIMEOUT_MS
+        );
+        if (ack.type() != IpcMessageType.STREAM_ACK) {
+            throw new IOException("Unexpected STREAM_PIPELINE_STOP ack type=" + ack.type());
         }
     }
 
@@ -602,29 +608,23 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         body.put("dry_run", dryRun);
         byte[] jsonBytes = Json.stringify(body).getBytes(StandardCharsets.UTF_8);
 
-        synchronized (ioLock) {
-            SocketChannel ch = requireReadyChannel();
-            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(5000L);
-            new IpcFrame(IpcMessageType.AUDIO_PIPELINE_START, IpcMessageType.FLAG_ACK_REQUIRED, jsonBytes)
-                .writeTo(ch, deadline);
-            IpcFrame ack = IpcFrame.readFrom(ch, deadline);
-            if (ack.type() != IpcMessageType.STREAM_ACK) {
-                throw new IOException("Unexpected AUDIO_PIPELINE_START ack type=" + ack.type());
-            }
-            return new LinkedHashMap<>(Json.parseObject(new String(ack.payload(), StandardCharsets.UTF_8)));
+        IpcFrame ack = exchangeFrame(
+            new IpcFrame(IpcMessageType.AUDIO_PIPELINE_START, IpcMessageType.FLAG_ACK_REQUIRED, jsonBytes),
+            5000L
+        );
+        if (ack.type() != IpcMessageType.STREAM_ACK) {
+            throw new IOException("Unexpected AUDIO_PIPELINE_START ack type=" + ack.type());
         }
+        return new LinkedHashMap<>(Json.parseObject(new String(ack.payload(), StandardCharsets.UTF_8)));
     }
 
     public void stopAudioPipeline() throws IOException {
-        synchronized (ioLock) {
-            SocketChannel ch = requireReadyChannel();
-            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HANDSHAKE_TIMEOUT_MS);
-            new IpcFrame(IpcMessageType.AUDIO_PIPELINE_STOP, IpcMessageType.FLAG_ACK_REQUIRED, new byte[0])
-                .writeTo(ch, deadline);
-            IpcFrame ack = IpcFrame.readFrom(ch, deadline);
-            if (ack.type() != IpcMessageType.STREAM_ACK) {
-                throw new IOException("Unexpected AUDIO_PIPELINE_STOP ack type=" + ack.type());
-            }
+        IpcFrame ack = exchangeFrame(
+            new IpcFrame(IpcMessageType.AUDIO_PIPELINE_STOP, IpcMessageType.FLAG_ACK_REQUIRED, new byte[0]),
+            HANDSHAKE_TIMEOUT_MS
+        );
+        if (ack.type() != IpcMessageType.STREAM_ACK) {
+            throw new IOException("Unexpected AUDIO_PIPELINE_STOP ack type=" + ack.type());
         }
     }
 
@@ -648,17 +648,14 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         body.put("muted", muted);
         byte[] jsonBytes = Json.stringify(body).getBytes(StandardCharsets.UTF_8);
 
-        synchronized (ioLock) {
-            SocketChannel ch = requireReadyChannel();
-            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HANDSHAKE_TIMEOUT_MS);
-            new IpcFrame(IpcMessageType.AUDIO_ROUTE_SET, IpcMessageType.FLAG_ACK_REQUIRED, jsonBytes)
-                .writeTo(ch, deadline);
-            IpcFrame ack = IpcFrame.readFrom(ch, deadline);
-            if (ack.type() != IpcMessageType.STREAM_ACK) {
-                throw new IOException("Unexpected AUDIO_ROUTE_SET ack type=" + ack.type());
-            }
-            return new LinkedHashMap<>(Json.parseObject(new String(ack.payload(), StandardCharsets.UTF_8)));
+        IpcFrame ack = exchangeFrame(
+            new IpcFrame(IpcMessageType.AUDIO_ROUTE_SET, IpcMessageType.FLAG_ACK_REQUIRED, jsonBytes),
+            HANDSHAKE_TIMEOUT_MS
+        );
+        if (ack.type() != IpcMessageType.STREAM_ACK) {
+            throw new IOException("Unexpected AUDIO_ROUTE_SET ack type=" + ack.type());
         }
+        return new LinkedHashMap<>(Json.parseObject(new String(ack.payload(), StandardCharsets.UTF_8)));
     }
 
     public Map<String, Object> createVirtualDisplay(
@@ -1129,19 +1126,17 @@ public final class NativeEngineSupervisor implements AutoCloseable {
     ) throws IOException {
         long clampedTimeout = Math.max(100L, timeoutMs);
         byte[] jsonBytes = Json.stringify(body).getBytes(StandardCharsets.UTF_8);
-        synchronized (ioLock) {
-            SocketChannel ch = requireReadyChannel();
-            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(clampedTimeout);
-            new IpcFrame(msgType, IpcMessageType.FLAG_ACK_REQUIRED, jsonBytes).writeTo(ch, deadline);
-            IpcFrame resp = IpcFrame.readFrom(ch, deadline);
-            if (resp.type() == IpcMessageType.ERROR) {
-                throw new IOException("Engine proxy error: " + new String(resp.payload(), StandardCharsets.UTF_8));
-            }
-            if (resp.type() != expectedRespType) {
-                throw new IOException("Unexpected proxy response type=" + resp.type());
-            }
-            return new LinkedHashMap<>(Json.parseObject(new String(resp.payload(), StandardCharsets.UTF_8)));
+        IpcFrame resp = exchangeFrame(
+            new IpcFrame(msgType, IpcMessageType.FLAG_ACK_REQUIRED, jsonBytes),
+            clampedTimeout
+        );
+        if (resp.type() == IpcMessageType.ERROR) {
+            throw new IOException("Engine proxy error: " + new String(resp.payload(), StandardCharsets.UTF_8));
         }
+        if (resp.type() != expectedRespType) {
+            throw new IOException("Unexpected proxy response type=" + resp.type());
+        }
+        return new LinkedHashMap<>(Json.parseObject(new String(resp.payload(), StandardCharsets.UTF_8)));
     }
 
     private Map<String, Object> sendProxyEmptyExpectType(
@@ -1150,18 +1145,166 @@ public final class NativeEngineSupervisor implements AutoCloseable {
         long timeoutMs
     ) throws IOException {
         long clampedTimeout = Math.max(100L, timeoutMs);
+        IpcFrame resp = exchangeFrame(new IpcFrame(reqType, 0, new byte[0]), clampedTimeout);
+        if (resp.type() == IpcMessageType.ERROR) {
+            throw new IOException("Engine proxy error: " + new String(resp.payload(), StandardCharsets.UTF_8));
+        }
+        if (resp.type() != expectedRespType) {
+            throw new IOException("Unexpected proxy response type=" + resp.type());
+        }
+        return new LinkedHashMap<>(Json.parseObject(new String(resp.payload(), StandardCharsets.UTF_8)));
+    }
+
+    private void sendFrameNoAck(IpcFrame request, long timeoutMs) throws IOException {
         synchronized (ioLock) {
             SocketChannel ch = requireReadyChannel();
-            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(clampedTimeout);
-            new IpcFrame(reqType, 0, new byte[0]).writeTo(ch, deadline);
-            IpcFrame resp = IpcFrame.readFrom(ch, deadline);
-            if (resp.type() == IpcMessageType.ERROR) {
-                throw new IOException("Engine proxy error: " + new String(resp.payload(), StandardCharsets.UTF_8));
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(1L, timeoutMs));
+            synchronized (writeLock) {
+                request.writeTo(ch, deadline);
             }
-            if (resp.type() != expectedRespType) {
-                throw new IOException("Unexpected proxy response type=" + resp.type());
+        }
+    }
+
+    private IpcFrame exchangeFrame(IpcFrame request, long timeoutMs) throws IOException {
+        synchronized (ioLock) {
+            SocketChannel ch = requireReadyChannel();
+            CompletableFuture<IpcFrame> future = new CompletableFuture<>();
+            pendingRpcResponse.set(future);
+            try {
+                long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(1L, timeoutMs));
+                synchronized (writeLock) {
+                    request.writeTo(ch, deadline);
+                }
+                long remainingNanos = deadline - System.nanoTime();
+                if (remainingNanos <= 0L) {
+                    throw new SocketTimeoutException("Timed out waiting for IPC response");
+                }
+                return future.get(remainingNanos, TimeUnit.NANOSECONDS);
+            } catch (TimeoutException e) {
+                throw new SocketTimeoutException("Timed out waiting for IPC response");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted waiting for IPC response", e);
+            } catch (ExecutionException e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof IOException ioe) {
+                    throw ioe;
+                }
+                throw new IOException("IPC request failed", cause);
+            } finally {
+                pendingRpcResponse.compareAndSet(future, null);
             }
-            return new LinkedHashMap<>(Json.parseObject(new String(resp.payload(), StandardCharsets.UTF_8)));
+        }
+    }
+
+    private void startReaderLoop(SocketChannel ch) {
+        ExecutorService exec = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "hive-engine-ipc-events");
+            t.setDaemon(true);
+            return t;
+        });
+        this.eventExecutor = exec;
+        Thread rt = new Thread(() -> runReaderLoop(ch, exec), "hive-engine-ipc-reader");
+        rt.setDaemon(true);
+        this.readerThread = rt;
+        rt.start();
+    }
+
+    private void runReaderLoop(SocketChannel ch, ExecutorService exec) {
+        try (Selector selector = Selector.open()) {
+            ch.register(selector, SelectionKey.OP_READ);
+            while (!stopping && ch.isOpen() && clientChannel.get() == ch) {
+                int ready = selector.select(250L);
+                if (stopping || !ch.isOpen() || clientChannel.get() != ch) {
+                    break;
+                }
+                if (ready == 0) {
+                    continue;
+                }
+                selector.selectedKeys().clear();
+                while (!stopping && ch.isOpen() && clientChannel.get() == ch) {
+                    IpcFrame frame = readNextFrameOrNull(ch, selector);
+                    if (frame == null) {
+                        break;
+                    }
+                    if ((frame.flags() & IpcMessageType.FLAG_EVENT) != 0) {
+                        exec.submit(() -> {
+                            for (Consumer<IpcFrame> listener : eventListeners) {
+                                try {
+                                    listener.accept(frame);
+                                } catch (RuntimeException ignored) {
+                                    /* isolate listener failures from IPC reader */
+                                }
+                            }
+                        });
+                    } else {
+                        CompletableFuture<IpcFrame> pending = pendingRpcResponse.getAndSet(null);
+                        if (pending != null) {
+                            pending.complete(frame);
+                        }
+                    }
+                }
+            }
+        } catch (IOException e) {
+            CompletableFuture<IpcFrame> pending = pendingRpcResponse.getAndSet(null);
+            if (pending != null) {
+                pending.completeExceptionally(e);
+            }
+        }
+    }
+
+    private static IpcFrame readNextFrameOrNull(SocketChannel ch, Selector selector) throws IOException {
+        ByteBuffer headerBuf = ByteBuffer.allocate(IpcFrame.HEADER_LEN).order(ByteOrder.BIG_ENDIAN);
+        int first = ch.read(headerBuf);
+        if (first < 0) {
+            throw new EOFException("IPC channel closed by peer");
+        }
+        if (first == 0) {
+            return null;
+        }
+        long frameDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+        readRemainingWithSelector(ch, selector, headerBuf, frameDeadline);
+        headerBuf.flip();
+        int magic = headerBuf.getInt();
+        if (magic != IpcFrame.MAGIC) {
+            throw new IOException("Invalid IPC magic: 0x" + Integer.toHexString(magic));
+        }
+        int type = headerBuf.getShort() & 0xFFFF;
+        int flags = headerBuf.getShort() & 0xFFFF;
+        int length = headerBuf.getInt();
+        if (length < 0 || length > IpcFrame.MAX_PAYLOAD_BYTES) {
+            throw new IOException("Invalid IPC payload length: " + length);
+        }
+        byte[] payload = new byte[length];
+        if (length > 0) {
+            readRemainingWithSelector(ch, selector, ByteBuffer.wrap(payload), frameDeadline);
+        }
+        return new IpcFrame(type, flags, payload);
+    }
+
+    private static void readRemainingWithSelector(
+        SocketChannel ch,
+        Selector selector,
+        ByteBuffer dst,
+        long deadlineNanos
+    ) throws IOException {
+        while (dst.hasRemaining()) {
+            int n = ch.read(dst);
+            if (n < 0) {
+                throw new EOFException("IPC channel closed by peer");
+            }
+            if (!dst.hasRemaining()) {
+                return;
+            }
+            long remNanos = deadlineNanos - System.nanoTime();
+            if (remNanos <= 0L) {
+                throw new SocketTimeoutException("Timed out reading IPC frame");
+            }
+            long waitMs = Math.max(1L, (remNanos + 999_999L) / 1_000_000L);
+            int ready = selector.select(waitMs);
+            if (ready > 0) {
+                selector.selectedKeys().clear();
+            }
         }
     }
 
@@ -1248,6 +1391,7 @@ public final class NativeEngineSupervisor implements AutoCloseable {
                 this.serverChannel = server;
                 this.clientChannel.set(client);
                 this.childProcess = proc;
+                startReaderLoop(client);
             }
         } catch (IOException | RuntimeException e) {
             closeQuietly(client);
@@ -1351,7 +1495,26 @@ public final class NativeEngineSupervisor implements AutoCloseable {
     }
 
     private void cleanupActiveResources() {
+        CompletableFuture<IpcFrame> pending = this.pendingRpcResponse.getAndSet(null);
+        if (pending != null) {
+            pending.completeExceptionally(new IOException("IPC channel closed"));
+        }
         closeQuietly(this.clientChannel.getAndSet(null));
+        Thread rt = this.readerThread;
+        this.readerThread = null;
+        if (rt != null && rt != Thread.currentThread()) {
+            rt.interrupt();
+            try {
+                rt.join(1000L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        ExecutorService exec = this.eventExecutor;
+        this.eventExecutor = null;
+        if (exec != null) {
+            exec.shutdownNow();
+        }
         closeQuietly(this.serverChannel);
         this.serverChannel = null;
         if (this.childProcess != null) {

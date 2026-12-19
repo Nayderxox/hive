@@ -7,7 +7,10 @@
 #include <unordered_map>
 
 #import <AppKit/AppKit.h>
+#import <AVFoundation/AVFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
@@ -15,6 +18,8 @@
 #include <algorithm>
 
 @interface HiveBorderlessProxyWindow : NSWindow
+@property (nonatomic, copy) NSString* hiveWindowId;
+@property (nonatomic, copy) NSString* hiveOwnerNodeId;
 @end
 
 @implementation HiveBorderlessProxyWindow
@@ -23,6 +28,60 @@
 }
 - (BOOL)canBecomeMainWindow {
     return YES;
+}
+- (void)emitMouseKind:(NSString*)kind button:(uint32_t)btn pressed:(BOOL)pressed event:(NSEvent*)event {
+    hive::proxy::ProxyInputEvent ev;
+    ev.window_id = self.hiveWindowId ? [self.hiveWindowId UTF8String] : "";
+    ev.owner_node_id = self.hiveOwnerNodeId ? [self.hiveOwnerNodeId UTF8String] : "";
+    ev.kind = [kind UTF8String];
+    NSPoint loc = [event locationInWindow];
+    ev.x = static_cast<int32_t>(loc.x);
+    ev.y = static_cast<int32_t>(self.frame.size.height - loc.y);
+    ev.button = btn;
+    ev.pressed = (pressed == YES);
+    hive::proxy::emit_proxy_event(ev);
+}
+- (void)mouseMoved:(NSEvent*)event { [self emitMouseKind:@"mouse_move" button:0 pressed:NO event:event]; }
+- (void)mouseDragged:(NSEvent*)event { [self emitMouseKind:@"mouse_move" button:0 pressed:NO event:event]; }
+- (void)mouseDown:(NSEvent*)event { [self emitMouseKind:@"mouse_button" button:1 pressed:YES event:event]; }
+- (void)mouseUp:(NSEvent*)event { [self emitMouseKind:@"mouse_button" button:1 pressed:NO event:event]; }
+- (void)rightMouseDown:(NSEvent*)event { [self emitMouseKind:@"mouse_button" button:2 pressed:YES event:event]; }
+- (void)rightMouseUp:(NSEvent*)event { [self emitMouseKind:@"mouse_button" button:2 pressed:NO event:event]; }
+- (void)otherMouseDown:(NSEvent*)event { [self emitMouseKind:@"mouse_button" button:3 pressed:YES event:event]; }
+- (void)otherMouseUp:(NSEvent*)event { [self emitMouseKind:@"mouse_button" button:3 pressed:NO event:event]; }
+- (void)scrollWheel:(NSEvent*)event {
+    hive::proxy::ProxyInputEvent ev;
+    ev.window_id = self.hiveWindowId ? [self.hiveWindowId UTF8String] : "";
+    ev.owner_node_id = self.hiveOwnerNodeId ? [self.hiveOwnerNodeId UTF8String] : "";
+    ev.kind = "mouse_wheel";
+    ev.wheel_delta = static_cast<int32_t>([event scrollingDeltaY] * 120.0);
+    hive::proxy::emit_proxy_event(ev);
+}
+- (void)keyDown:(NSEvent*)event {
+    hive::proxy::ProxyInputEvent ev;
+    ev.window_id = self.hiveWindowId ? [self.hiveWindowId UTF8String] : "";
+    ev.owner_node_id = self.hiveOwnerNodeId ? [self.hiveOwnerNodeId UTF8String] : "";
+    ev.kind = "key";
+    ev.key_code = static_cast<uint32_t>([event keyCode]);
+    ev.pressed = true;
+    hive::proxy::emit_proxy_event(ev);
+}
+- (void)keyUp:(NSEvent*)event {
+    hive::proxy::ProxyInputEvent ev;
+    ev.window_id = self.hiveWindowId ? [self.hiveWindowId UTF8String] : "";
+    ev.owner_node_id = self.hiveOwnerNodeId ? [self.hiveOwnerNodeId UTF8String] : "";
+    ev.kind = "key";
+    ev.key_code = static_cast<uint32_t>([event keyCode]);
+    ev.pressed = false;
+    hive::proxy::emit_proxy_event(ev);
+}
+- (void)performClose:(id)sender {
+    (void)sender;
+    hive::proxy::ProxyInputEvent ev;
+    ev.window_id = self.hiveWindowId ? [self.hiveWindowId UTF8String] : "";
+    ev.owner_node_id = self.hiveOwnerNodeId ? [self.hiveOwnerNodeId UTF8String] : "";
+    ev.kind = "close";
+    hive::proxy::emit_proxy_event(ev);
 }
 @end
 
@@ -35,6 +94,7 @@ constexpr uint64_t kMacLiveBaseHandle = 0x4D508001ULL;
 
 struct MacWindowEntry {
     NSWindow* window = nil;
+    AVSampleBufferDisplayLayer* display_layer = nil;
     CGFloat dpi_scale = 1.0;
 };
 
@@ -146,6 +206,9 @@ public:
                     local_err = "Failed to allocate borderless NSWindow";
                     return;
                 }
+                win.hiveWindowId = [NSString stringWithUTF8String:spec.window_id.c_str()];
+                win.hiveOwnerNodeId = [NSString stringWithUTF8String:spec.owner_node_id.c_str()];
+                [win setAcceptsMouseMovedEvents:YES];
 
                 [win setReleasedWhenClosed:NO];
                 [win setOpaque:NO];
@@ -165,6 +228,11 @@ public:
                     static_cast<CGFloat>(spec.height)
                 );
                 [content_view setLayer:metal_layer];
+                AVSampleBufferDisplayLayer* sbdl = [AVSampleBufferDisplayLayer layer];
+                sbdl.frame = content_view.bounds;
+                sbdl.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+                sbdl.videoGravity = AVLayerVideoGravityResizeAspectFill;
+                [metal_layer addSublayer:sbdl];
 
                 if (spec.visible) {
                     if (spec.focused) {
@@ -187,7 +255,16 @@ public:
         }
 
         const uint64_t handle = kMacLiveBaseHandle + live_seq_++;
-        active_windows_[handle] = MacWindowEntry{created_win, scale};
+        __block AVSampleBufferDisplayLayer* attached_layer = nil;
+        run_on_main_sync([&]() {
+            @autoreleasepool {
+                NSArray<CALayer*>* sublayers = created_win.contentView.layer.sublayers;
+                if (sublayers.count > 0 && [sublayers.firstObject isKindOfClass:[AVSampleBufferDisplayLayer class]]) {
+                    attached_layer = static_cast<AVSampleBufferDisplayLayer*>(sublayers.firstObject);
+                }
+            }
+        });
+        active_windows_[handle] = MacWindowEntry{created_win, attached_layer, scale};
         out_handle_id = handle;
         out_backend = "metal-cametallayer";
         return true;
@@ -242,6 +319,56 @@ public:
             }
         });
 
+        return true;
+    }
+
+    bool present_surface(
+        uint64_t native_handle_id,
+        uintptr_t native_surface,
+        uint32_t /*width*/,
+        uint32_t /*height*/
+    ) override {
+        auto it = active_windows_.find(native_handle_id);
+        if (it == active_windows_.end() || native_surface == 0 || it->second.display_layer == nil) {
+            return false;
+        }
+        CVPixelBufferRef pixel_buf = reinterpret_cast<CVPixelBufferRef>(native_surface);
+        CMVideoFormatDescriptionRef fmt = nullptr;
+        if (CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pixel_buf, &fmt) != noErr || fmt == nullptr) {
+            return false;
+        }
+        CMSampleTimingInfo timing{};
+        timing.duration = kCMTimeInvalid;
+        timing.presentationTimeStamp = CMTimeMakeWithSeconds(CACurrentMediaTime(), 1000000);
+        timing.decodeTimeStamp = kCMTimeInvalid;
+        CMSampleBufferRef sample_buf = nullptr;
+        const OSStatus st = CMSampleBufferCreateReadyWithImageBuffer(
+            kCFAllocatorDefault,
+            pixel_buf,
+            fmt,
+            &timing,
+            &sample_buf
+        );
+        CFRelease(fmt);
+        if (st != noErr || sample_buf == nullptr) {
+            return false;
+        }
+        CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample_buf, YES);
+        if (attachments != nullptr && CFArrayGetCount(attachments) > 0) {
+            CFMutableDictionaryRef dict =
+                (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
+            CFDictionarySetValue(dict, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
+        }
+        AVSampleBufferDisplayLayer* layer = it->second.display_layer;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (layer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+                [layer flush];
+            }
+            if ([layer isReadyForMoreMediaData]) {
+                [layer enqueueSampleBuffer:sample_buf];
+            }
+            CFRelease(sample_buf);
+        });
         return true;
     }
 

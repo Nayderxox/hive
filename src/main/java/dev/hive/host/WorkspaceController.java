@@ -1,6 +1,7 @@
 package dev.hive.host;
 
 import dev.hive.config.HiveConfig;
+import dev.hive.config.KvmTransport;
 import dev.hive.config.WorkspaceMode;
 import dev.hive.drivers.Drivers;
 import dev.hive.security.SecureFiles;
@@ -26,6 +27,7 @@ import java.util.function.Supplier;
  */
 public final class WorkspaceController {
     private static final int DESKFLOW_PORT = 24800;
+    private static final int WIN_ERROR_ACCESS_DENIED = 5;
     private static final int WIN_ERROR_SERVICE_ALREADY_RUNNING = 1056;
     private static final int DEFAULT_APOLLO_VERIFY_ATTEMPTS = 5;
     private static final long DEFAULT_APOLLO_VERIFY_DELAY_MS = 400L;
@@ -70,8 +72,19 @@ public final class WorkspaceController {
     private final long apolloVerifyDelayMs;
 
     private volatile WorkspaceStatusSnapshot statusSnapshot = WorkspaceStatusSnapshot.idle();
+    /** Bridge to native encrypted UDP KVM lifecycle without exposing mutable runtime state. */
+    public interface NativeKvmBridge {
+        boolean isReady();
+
+        Map<String, Object> startUdpKvm(String peerIp, int peerRpcPort, String peerNodeId) throws IOException;
+
+        void disengageUdpKvm();
+    }
+
     private volatile Process deskflowProc;
     private volatile Process kvmTunnelProc;
+    private volatile NativeKvmBridge nativeKvmBridge;
+    private volatile String activeKvmTransport = "none";
 
     public WorkspaceController(
         Supplier<HiveConfig> configSupplier,
@@ -164,12 +177,27 @@ public final class WorkspaceController {
         return getStatusSnapshot().transitionState();
     }
 
+    public void setNativeKvmBridge(NativeKvmBridge bridge) {
+        this.nativeKvmBridge = bridge;
+    }
+
+    public String getActiveKvmTransport() {
+        return activeKvmTransport;
+    }
+
     public boolean isKvmRunning() {
+        if ("native_udp".equals(activeKvmTransport)) {
+            NativeKvmBridge bridge = this.nativeKvmBridge;
+            return bridge != null && bridge.isReady();
+        }
         Process p = deskflowProc;
         return p != null && p.isAlive();
     }
 
     public boolean isKvmTunnelRunning() {
+        if ("native_udp".equals(activeKvmTransport)) {
+            return true;
+        }
         Process p = kvmTunnelProc;
         return p != null && p.isAlive();
     }
@@ -365,6 +393,9 @@ public final class WorkspaceController {
             }
             if (startRes.exitCode() != 0 && startRes.exitCode() != WIN_ERROR_SERVICE_ALREADY_RUNNING) {
                 String err = !startRes.stderr().isBlank() ? startRes.stderr().trim() : startRes.stdout().trim();
+                if (err.isEmpty() && startRes.exitCode() == WIN_ERROR_ACCESS_DENIED) {
+                    err = "Access denied (Apollo service is stopped and the background Hive daemon is not elevated)";
+                }
                 throw new IllegalStateException(
                     "Failed to start Apollo service '" + svcName + "' (exit " + startRes.exitCode() + "): " + err
                 );
@@ -425,6 +456,38 @@ public final class WorkspaceController {
 
     private Map<String, Object> startKvmLocked() throws IOException {
         HiveConfig cfg = configSupplier.get();
+        String targetIp = requirePeerIp();
+        PeerState.PeerSnapshot snap = peerSupplier.get();
+        KvmTransport mode = cfg.getKvmTransport();
+
+        if (mode == KvmTransport.NATIVE_UDP || mode == KvmTransport.AUTO) {
+            NativeKvmBridge bridge = this.nativeKvmBridge;
+            if (bridge != null && bridge.isReady()) {
+                String peerNodeId = Json.asString(snap.satelliteInfo().get("node_id"), "");
+                if (peerNodeId.isEmpty()) {
+                    peerNodeId = !snap.nodeName().isEmpty() ? snap.nodeName() : "satellite-1";
+                }
+                int peerRpcPort = snap.rpcPort() > 0 ? snap.rpcPort() : cfg.getRpcPort();
+                try {
+                    cleanupLocalKvmProcessesLocked();
+                    Map<String, Object> out = new LinkedHashMap<>(bridge.startUdpKvm(targetIp, peerRpcPort, peerNodeId));
+                    activeKvmTransport = "native_udp";
+                    logger.accept(
+                        "Workspace mode -> Native Encrypted UDP KVM ('" + peerNodeId + "' on " + targetIp + ":47824)"
+                    );
+                    return out;
+                } catch (IOException | RuntimeException e) {
+                    if (mode == KvmTransport.NATIVE_UDP) {
+                        throw new IllegalStateException("Native UDP KVM failed: " + e.getMessage(), e);
+                    }
+                    logger.accept("Native UDP KVM unavailable in AUTO mode, falling back to Deskflow+SSH: "
+                        + e.getMessage());
+                }
+            } else if (mode == KvmTransport.NATIVE_UDP) {
+                throw new IllegalStateException("Fail-closed: native_udp selected but hive-engine is not ready");
+            }
+        }
+
         if (cfg.getMacSshUser() == null || cfg.getMacSshUser().isBlank()) {
             throw new IllegalStateException(
                 "Fail-closed: set your macOS SSH username before starting SSH-tunneled KVM "
@@ -432,7 +495,6 @@ public final class WorkspaceController {
             );
         }
         String sshUser = Security.validateSshUser(cfg.getMacSshUser(), false);
-        String targetIp = requirePeerIp();
 
         String exe = deskflowFinder.get();
         if (exe == null) {
@@ -441,7 +503,6 @@ public final class WorkspaceController {
 
         cleanupLocalKvmProcessesLocked();
 
-        PeerState.PeerSnapshot snap = peerSupplier.get();
         String rawMacName = !snap.nodeName().isEmpty()
             ? snap.nodeName()
             : Json.asString(snap.satelliteInfo().get("node_name"), "MacBook");
@@ -453,11 +514,23 @@ public final class WorkspaceController {
         Path settingsPath = configDir.resolve("deskflow-host-settings.conf");
         SecureFiles.writeOwnerOnlyAtomic(
             layoutPath,
-            Drivers.generateDeskflowConf(hostName, macName, cfg.getMacScreenEdge())
+            Drivers.generateDeskflowConf(
+                hostName,
+                macName,
+                cfg.getMacScreenEdge(),
+                cfg.isDeskflowClipboardSync(),
+                cfg.getDeskflowSwitchDelayMs()
+            )
         );
         SecureFiles.writeOwnerOnlyAtomic(
             settingsPath,
-            Drivers.generateDeskflowServerSettings(hostName, macName, layoutPath.toString(), DESKFLOW_PORT)
+            Drivers.generateDeskflowServerSettings(
+                hostName,
+                macName,
+                layoutPath.toString(),
+                DESKFLOW_PORT,
+                cfg.isDeskflowClipboardSync()
+            )
         );
 
         Path exeFileName = Path.of(exe).getFileName();
@@ -489,6 +562,8 @@ public final class WorkspaceController {
                     "-o", "IdentitiesOnly=yes",
                     "-o", "ServerAliveInterval=15",
                     "-o", "ExitOnForwardFailure=yes",
+                    "-o", "IPQoS=lowdelay",
+                    "-o", "Compression=no",
                     "-N",
                     "-R", "127.0.0.1:" + DESKFLOW_PORT + ":127.0.0.1:" + DESKFLOW_PORT,
                     "--",
@@ -526,8 +601,9 @@ public final class WorkspaceController {
                 "Workspace mode -> Mouse & Keyboard KVM ('" + macName + "' on "
                     + cfg.getMacScreenEdge().wireValue() + ", SSH tunnel 127.0.0.1)"
             );
+            activeKvmTransport = "deskflow_ssh";
             Map<String, Object> out = new LinkedHashMap<>();
-            out.put("transport", "ssh-tunnel");
+            out.put("transport", "deskflow_ssh");
             out.put("bind_interface", "127.0.0.1");
             out.put("sat_target", "127.0.0.1");
             out.put("satellite", satRes);
@@ -539,6 +615,11 @@ public final class WorkspaceController {
     }
 
     private void stopKvmLocked() {
+        NativeKvmBridge bridge = this.nativeKvmBridge;
+        if (bridge != null) {
+            bridge.disengageUdpKvm();
+        }
+        activeKvmTransport = "none";
         cleanupLocalKvmProcessesLocked();
         String anyIp = resolveOptionalPeerIp();
         if (!anyIp.isEmpty()) {

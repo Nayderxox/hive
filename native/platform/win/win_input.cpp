@@ -98,17 +98,217 @@ GameGuardStatus probe_platform_game_guard() {
 struct PlatformInputCapture::Impl {
     std::atomic<bool> running{false};
     std::atomic<bool> swap_cmd_ctrl{false};
+    std::atomic<bool> suppress_local{false};
+    std::atomic<uint32_t> edge_dwell_ms{80};
     std::atomic<DWORD> thread_id{0};
     std::atomic<HWND> hwnd{nullptr};
     std::mutex cb_mutex;
     EventCallback callback;
+    EdgeCallback edge_callback;
+    EscapeCallback escape_callback;
     std::thread worker;
+    HHOOK mouse_hook = nullptr;
+    HHOOK kbd_hook = nullptr;
 
-    void emit(const InputEvent& ev) {
+    std::mutex coalesce_mutex;
+    int32_t pending_dx = 0;
+    int32_t pending_dy = 0;
+    uint64_t last_move_flush_us = 0;
+
+    std::string active_edge;
+    uint64_t edge_enter_us = 0;
+    bool edge_fired = false;
+
+    static Impl*& active_hook_instance() {
+        static thread_local Impl* instance = nullptr;
+        return instance;
+    }
+
+    void emit_raw(const InputEvent& ev) {
         std::lock_guard<std::mutex> lock(cb_mutex);
         if (callback) {
             callback(ev);
         }
+    }
+
+    void flush_pending_move(uint64_t ts) {
+        int32_t dx = 0;
+        int32_t dy = 0;
+        {
+            std::lock_guard<std::mutex> lock(coalesce_mutex);
+            if (pending_dx == 0 && pending_dy == 0) {
+                return;
+            }
+            dx = pending_dx;
+            dy = pending_dy;
+            pending_dx = 0;
+            pending_dy = 0;
+            last_move_flush_us = ts;
+        }
+        InputEvent ev;
+        ev.type = InputEventType::kMouseMoveRel;
+        ev.timestamp_us = ts;
+        ev.dx = dx;
+        ev.dy = dy;
+        emit_raw(ev);
+    }
+
+    static constexpr UINT_PTR kEdgeDwellTimerId = 1;
+    static constexpr UINT_PTR kCoalesceFlushTimerId = 2;
+
+    void emit(const InputEvent& ev) {
+        if (ev.type == InputEventType::kMouseMoveRel) {
+            int32_t flush_dx = 0;
+            int32_t flush_dy = 0;
+            bool flushed_now = false;
+            bool should_flush = false;
+            {
+                std::lock_guard<std::mutex> lock(coalesce_mutex);
+                pending_dx += ev.dx;
+                pending_dy += ev.dy;
+                if (last_move_flush_us == 0 || (ev.timestamp_us - last_move_flush_us) >= 4000ULL) {
+                    flush_dx = pending_dx;
+                    flush_dy = pending_dy;
+                    pending_dx = 0;
+                    pending_dy = 0;
+                    last_move_flush_us = ev.timestamp_us;
+                    flushed_now = true;
+                    should_flush = (flush_dx != 0 || flush_dy != 0);
+                }
+            }
+            HWND w = hwnd.load();
+            if (flushed_now) {
+                if (w != nullptr) {
+                    KillTimer(w, kCoalesceFlushTimerId);
+                }
+                if (should_flush) {
+                    InputEvent out = ev;
+                    out.dx = flush_dx;
+                    out.dy = flush_dy;
+                    emit_raw(out);
+                }
+            } else if (w != nullptr) {
+                SetTimer(w, kCoalesceFlushTimerId, 4, nullptr);
+            }
+            return;
+        }
+        flush_pending_move(ev.timestamp_us);
+        emit_raw(ev);
+    }
+
+    void check_screen_edge(uint64_t ts) {
+        HWND w = hwnd.load();
+        if (suppress_local.load()) {
+            active_edge.clear();
+            edge_fired = false;
+            if (w != nullptr) {
+                KillTimer(w, kEdgeDwellTimerId);
+            }
+            return;
+        }
+        POINT pt{};
+        if (!GetCursorPos(&pt)) {
+            return;
+        }
+        const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if (vw <= 2 || vh <= 2) {
+            return;
+        }
+        std::string hit;
+        double norm = 0.5;
+        if (pt.x <= vx + 1) {
+            hit = "left";
+            norm = static_cast<double>(pt.y - vy) / static_cast<double>(vh - 1);
+        } else if (pt.x >= vx + vw - 2) {
+            hit = "right";
+            norm = static_cast<double>(pt.y - vy) / static_cast<double>(vh - 1);
+        } else if (pt.y <= vy + 1) {
+            hit = "top";
+            norm = static_cast<double>(pt.x - vx) / static_cast<double>(vw - 1);
+        } else if (pt.y >= vy + vh - 2) {
+            hit = "bottom";
+            norm = static_cast<double>(pt.x - vx) / static_cast<double>(vw - 1);
+        }
+        if (hit.empty()) {
+            active_edge.clear();
+            edge_fired = false;
+            if (w != nullptr) {
+                KillTimer(w, kEdgeDwellTimerId);
+            }
+            return;
+        }
+        if (hit != active_edge) {
+            active_edge = hit;
+            edge_enter_us = ts;
+            edge_fired = false;
+            if (w != nullptr) {
+                SetTimer(w, kEdgeDwellTimerId, 20, nullptr);
+            }
+            return;
+        }
+        const uint64_t dwell_us = static_cast<uint64_t>(edge_dwell_ms.load()) * 1000ULL;
+        if (!edge_fired && (ts - edge_enter_us) >= dwell_us) {
+            edge_fired = true;
+            if (w != nullptr) {
+                KillTimer(w, kEdgeDwellTimerId);
+            }
+            EdgeCallback cb;
+            {
+                std::lock_guard<std::mutex> lock(cb_mutex);
+                cb = edge_callback;
+            }
+            if (cb) {
+                cb(hit, norm);
+            }
+        }
+    }
+
+    void trigger_escape() {
+        suppress_local.store(false);
+        EscapeCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(cb_mutex);
+            cb = escape_callback;
+        }
+        if (cb) {
+            cb();
+        }
+    }
+
+    static LRESULT CALLBACK low_level_mouse_proc(int nCode, WPARAM wp, LPARAM lp) {
+        Impl* self = active_hook_instance();
+        if (nCode >= 0 && self != nullptr && self->suppress_local.load()) {
+            const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
+            if (ms != nullptr && (ms->flags & LLMHF_INJECTED) == 0) {
+                (void)wp;
+                return 1;
+            }
+        }
+        return CallNextHookEx(nullptr, nCode, wp, lp);
+    }
+
+    static LRESULT CALLBACK low_level_kbd_proc(int nCode, WPARAM wp, LPARAM lp) {
+        Impl* self = active_hook_instance();
+        if (nCode >= 0 && self != nullptr && self->suppress_local.load()) {
+            const auto* ks = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
+            if (ks != nullptr && (ks->flags & LLKHF_INJECTED) == 0) {
+                const bool is_down = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
+                if (is_down && ks->vkCode == VK_ESCAPE) {
+                    const bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                    const bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+                    const bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                    if (ctrl && alt && shift) {
+                        self->trigger_escape();
+                        return 1;
+                    }
+                }
+                return 1;
+            }
+        }
+        return CallNextHookEx(nullptr, nCode, wp, lp);
     }
 
     void handle_raw_input(HRAWINPUT raw_handle) {
@@ -132,6 +332,7 @@ struct PlatformInputCapture::Impl {
                 ev.dx = static_cast<int32_t>(m.lLastX);
                 ev.dy = static_cast<int32_t>(m.lLastY);
                 emit(ev);
+                check_screen_edge(ts);
             }
             struct BtnPair {
                 USHORT down_flag;
@@ -201,6 +402,18 @@ struct PlatformInputCapture::Impl {
         if (msg == WM_INPUT && self != nullptr) {
             self->handle_raw_input(reinterpret_cast<HRAWINPUT>(lp));
             return 0;
+        }
+        if (msg == WM_TIMER && self != nullptr) {
+            const uint64_t ts = current_timestamp_us();
+            if (wp == kEdgeDwellTimerId) {
+                self->check_screen_edge(ts);
+                return 0;
+            }
+            if (wp == kCoalesceFlushTimerId) {
+                self->flush_pending_move(ts);
+                KillTimer(wnd, kCoalesceFlushTimerId);
+                return 0;
+            }
         }
         if (msg == WM_CLOSE) {
             DestroyWindow(wnd);
@@ -277,6 +490,9 @@ bool PlatformInputCapture::start(bool swap_cmd_ctrl, EventCallback cb) {
 
         impl_->hwnd.store(wnd);
         impl_->thread_id.store(GetCurrentThreadId());
+        Impl::active_hook_instance() = impl_.get();
+        impl_->mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, &Impl::low_level_mouse_proc, hinst, 0);
+        impl_->kbd_hook = SetWindowsHookExW(WH_KEYBOARD_LL, &Impl::low_level_kbd_proc, hinst, 0);
         impl_->running.store(true);
         init_ok.store(true);
         init_done.store(true);
@@ -286,6 +502,16 @@ bool PlatformInputCapture::start(bool swap_cmd_ctrl, EventCallback cb) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+
+        if (impl_->mouse_hook != nullptr) {
+            UnhookWindowsHookEx(impl_->mouse_hook);
+            impl_->mouse_hook = nullptr;
+        }
+        if (impl_->kbd_hook != nullptr) {
+            UnhookWindowsHookEx(impl_->kbd_hook);
+            impl_->kbd_hook = nullptr;
+        }
+        Impl::active_hook_instance() = nullptr;
 
         RAWINPUTDEVICE remove_devices[2]{};
         remove_devices[0].usUsagePage = 0x01;
@@ -339,6 +565,24 @@ bool PlatformInputCapture::is_running() const {
 
 void PlatformInputCapture::set_swap_cmd_ctrl(bool enabled) {
     impl_->swap_cmd_ctrl.store(enabled);
+}
+
+void PlatformInputCapture::set_suppress_local(bool suppress) {
+    impl_->suppress_local.store(suppress);
+}
+
+void PlatformInputCapture::set_edge_dwell_ms(uint32_t dwell_ms) {
+    impl_->edge_dwell_ms.store(dwell_ms > 0 ? dwell_ms : 80U);
+}
+
+void PlatformInputCapture::set_edge_callback(EdgeCallback cb) {
+    std::lock_guard<std::mutex> lock(impl_->cb_mutex);
+    impl_->edge_callback = std::move(cb);
+}
+
+void PlatformInputCapture::set_escape_callback(EscapeCallback cb) {
+    std::lock_guard<std::mutex> lock(impl_->cb_mutex);
+    impl_->escape_callback = std::move(cb);
 }
 
 }  // namespace hive::input

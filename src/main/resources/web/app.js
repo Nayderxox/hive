@@ -265,6 +265,20 @@ function render(s) {
   document.getElementById("trustedAutoBoot").checked = Boolean(s.config.trusted_auto_boot);
   document.getElementById("trustedAutoMic").checked = Boolean(s.config.trusted_auto_connect_mic);
   document.getElementById("trustedAutoKvm").checked = Boolean(s.config.trusted_auto_connect_kvm);
+  const kvmSel = document.getElementById("kvmTransport");
+  if (kvmSel && s.config.kvm_transport) {
+    kvmSel.value = s.config.kvm_transport;
+  }
+  const kvmPill = document.getElementById("kvmTransportPill");
+  if (kvmPill) {
+    const activeTr = (s.modules && s.modules.kvm_transport) || "none";
+    const rtt = s.peer && s.peer.rtt_ms != null ? ` | ${s.peer.rtt_ms}ms` : "";
+    kvmPill.textContent = `${activeTr}${rtt}`;
+  }
+  const tilerChk = document.getElementById("tilerEnabled");
+  if (tilerChk && s.modules) {
+    tilerChk.checked = Boolean(s.modules.tiler_enabled);
+  }
   document.getElementById("peerIp").placeholder = s.config.peer_ip_configured ? "macOS LAN IP (saved)" : "macOS LAN IP (auto)";
   document.getElementById("sshUser").placeholder = s.config.mac_ssh_user_configured ? "macOS SSH user (saved)" : "macOS SSH user (for KVM tunnel)";
   if (!isPrivate()) {
@@ -340,6 +354,7 @@ async function refresh(force = false) {
       render(status);
     }
     await refreshTopology();
+    await refreshTilerState();
     await refreshNotifications();
   } catch (e) {
     if (!daemonStopped) {
@@ -386,6 +401,48 @@ document.getElementById("btnRefresh").addEventListener("click", () => refresh(tr
 document.getElementById("trustedAutoBoot").addEventListener("change", (e) => saveCfg({ trusted_auto_boot: e.target.checked }));
 document.getElementById("trustedAutoMic").addEventListener("change", (e) => saveCfg({ trusted_auto_connect_mic: e.target.checked }));
 document.getElementById("trustedAutoKvm").addEventListener("change", (e) => saveCfg({ trusted_auto_connect_kvm: e.target.checked }));
+const kvmTransportEl = document.getElementById("kvmTransport");
+if (kvmTransportEl) {
+  kvmTransportEl.addEventListener("change", (e) => saveCfg({ kvm_transport: e.target.value }));
+}
+const tilerEnabledEl = document.getElementById("tilerEnabled");
+if (tilerEnabledEl) {
+  tilerEnabledEl.addEventListener("change", async (e) => {
+    try {
+      await api("/api/layout/enable", "POST", { enabled: e.target.checked });
+      toast(`Live tiler ${e.target.checked ? "enabled" : "disabled"}`);
+      await refreshTilerState();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+}
+const btnLoadHiveConf = document.getElementById("btnLoadHiveConf");
+if (btnLoadHiveConf) {
+  btnLoadHiveConf.addEventListener("click", async () => {
+    try {
+      const res = await api("/api/layout/config");
+      const ed = document.getElementById("hiveConfEditor");
+      if (ed) ed.value = res.config || "";
+      toast("Loaded hive.conf");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+}
+const btnSaveHiveConf = document.getElementById("btnSaveHiveConf");
+if (btnSaveHiveConf) {
+  btnSaveHiveConf.addEventListener("click", async () => {
+    try {
+      const ed = document.getElementById("hiveConfEditor");
+      await api("/api/layout/config", "POST", { config: ed ? ed.value : "" });
+      toast("Saved & applied hive.conf");
+      await refreshTilerState();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+}
 document.getElementById("micBackend").addEventListener("change", (e) => saveCfg({ mic_backend: e.target.value }));
 document.getElementById("btnMicConnect").addEventListener("click", () => post("/api/mic/connect"));
 document.getElementById("btnMicReconnect").addEventListener("click", () => post("/api/mic/reconnect"));
@@ -410,6 +467,14 @@ document.getElementById("btnSetIp").addEventListener("click", () => saveProtecte
 document.getElementById("btnTopoRefresh").addEventListener("click", () => refreshTopology());
 document.getElementById("btnTopoSave").addEventListener("click", () => saveTopologyLayout());
 document.getElementById("btnSinkToggle").addEventListener("click", () => toggleSinkMode());
+document.getElementById("btnWs1").addEventListener("click", () => dispatchTiler("workspace", "1"));
+document.getElementById("btnWs2").addEventListener("click", () => dispatchTiler("workspace", "2"));
+document.getElementById("btnWs3").addEventListener("click", () => dispatchTiler("workspace", "3"));
+document.getElementById("btnWs4").addEventListener("click", () => dispatchTiler("workspace", "4"));
+document.getElementById("btnFocusLeft").addEventListener("click", () => dispatchTiler("movefocus", "l"));
+document.getElementById("btnFocusRight").addEventListener("click", () => dispatchTiler("movefocus", "r"));
+document.getElementById("btnToggleFloat").addEventListener("click", () => dispatchTiler("togglefloating", ""));
+document.getElementById("btnTilerSync").addEventListener("click", () => syncTilerMonitors());
 
 let topoRects = [];
 let topoRouter = {};
@@ -460,6 +525,7 @@ async function saveTopologyLayout() {
     }
     toast("Topology layout saved", false, true);
     await refreshTopology();
+    await refreshTilerState();
   } catch (e) {
     toast(e.message, true);
   }
@@ -480,6 +546,88 @@ async function toggleSinkMode() {
     });
     toast(`Input router set to ${nextMode}`, false, true);
     await refreshTopology();
+    await refreshTilerState();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function refreshTilerState() {
+  const pill = document.getElementById("tilerStatePill");
+  const summary = document.getElementById("tilerSummary");
+  const listEl = document.getElementById("tilerWindowList");
+  if (!pill || !summary) {
+    return;
+  }
+  try {
+    const st = await api("/api/layout/state");
+    pill.textContent = st.ready ? "ready" : "standby";
+    const ws = st.active_workspace || 1;
+    const placements = Array.isArray(st.placements)
+      ? st.placements
+      : (Array.isArray(st.windows) ? st.windows : []);
+    summary.textContent = `Workspace: ${ws} | Tracked windows: ${placements.length}`;
+    if (listEl) {
+      listEl.innerHTML = "";
+      for (const p of placements) {
+        const wid = p.window_id || "";
+        if (!wid) continue;
+        const row = document.createElement("div");
+        row.className = "row";
+        row.style.marginTop = "4px";
+        const label = document.createElement("span");
+        label.textContent = `${wid} (${p.title || p.app_class || "window"}) `;
+        const btnTp = document.createElement("button");
+        btnTp.className = "sec";
+        btnTp.textContent = "Teleport to Peer";
+        btnTp.onclick = () => teleportWindowAction(wid);
+        const btnRet = document.createElement("button");
+        btnRet.className = "sec";
+        btnRet.textContent = "Return Window";
+        btnRet.onclick = () => returnWindowAction(wid);
+        row.appendChild(label);
+        row.appendChild(btnTp);
+        row.appendChild(btnRet);
+        listEl.appendChild(row);
+      }
+    }
+  } catch (e) {
+    pill.textContent = "offline";
+    summary.textContent = e.message;
+  }
+}
+
+async function teleportWindowAction(windowId) {
+  try {
+    await api("/api/teleport/window", "POST", { window_id: windowId });
+    toast(`Teleported ${windowId} to peer`);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function returnWindowAction(windowId) {
+  try {
+    await api("/api/teleport/return", "POST", { window_id: windowId });
+    toast(`Returned ${windowId}`);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function dispatchTiler(dispatcher, arg) {
+  try {
+    await api("/api/layout/dispatch", "POST", { dispatcher, arg: arg || "" });
+    await refreshTilerState();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function syncTilerMonitors() {
+  try {
+    await api("/api/layout/sync", "POST", {});
+    await refreshTilerState();
   } catch (e) {
     toast(e.message, true);
   }

@@ -375,10 +375,21 @@ public final class Drivers {
     }
 
     public static String generateDeskflowConf(String hostName, String macName, ScreenEdge macEdge) {
+        return generateDeskflowConf(hostName, macName, macEdge, false, 80);
+    }
+
+    public static String generateDeskflowConf(
+        String hostName,
+        String macName,
+        ScreenEdge macEdge,
+        boolean clipboardSharing,
+        int switchDelayMs
+    ) {
         String safeHost = Security.validateNodeName(hostName);
         String safeMac = Security.validateNodeName(macName);
         ScreenEdge edge = macEdge != null ? macEdge : ScreenEdge.LEFT;
         ScreenEdge back = edge.opposite();
+        int clampedDelay = Math.max(0, Math.min(2000, switchDelayMs));
         return "section: links\n"
             + "\t" + safeHost + ":\n"
             + "\t\t" + edge.wireValue() + " = " + safeMac + "\n"
@@ -387,7 +398,8 @@ public final class Drivers {
             + "end\n\n"
             + "section: options\n"
             + "\trelativeMouseMoves = false\n"
-            + "\tclipboardSharing = true\n"
+            + "\tclipboardSharing = " + clipboardSharing + "\n"
+            + "\tswitchDelay = " + clampedDelay + "\n"
             + "end\n";
     }
 
@@ -404,6 +416,16 @@ public final class Drivers {
         String macName,
         String layoutConfPath,
         int port
+    ) {
+        return generateDeskflowServerSettings(hostName, macName, layoutConfPath, port, false);
+    }
+
+    public static String generateDeskflowServerSettings(
+        String hostName,
+        String macName,
+        String layoutConfPath,
+        int port,
+        boolean enableClipboard
     ) {
         String safeHost = Security.validateNodeName(hostName);
         String safeMac = Security.validateNodeName(macName);
@@ -423,7 +445,7 @@ public final class Drivers {
             + "[server]\n"
             + "externalConfig=true\n"
             + "externalConfigFile=" + safePath + "\n"
-            + "enableClipboard=true\n\n"
+            + "enableClipboard=" + enableClipboard + "\n\n"
             + "[computer_" + safeHost + "]\n"
             + "name=" + safeHost + "\n\n"
             + "[computer_" + safeMac + "]\n"
@@ -465,7 +487,7 @@ public final class Drivers {
             try {
                 ProcessUtil.CommandResult proc = runner.run(List.of("sc", "query", svc), null, 3);
                 if (proc.exitCode() == 0) {
-                    boolean running = proc.stdout().toUpperCase(Locale.ROOT).contains("RUNNING");
+                    boolean running = resolveWindowsServiceRunning(svc, proc.stdout(), runner);
                     res.put("installed", true);
                     res.put("running", running);
                     res.put("service_name", svc);
@@ -481,6 +503,40 @@ public final class Drivers {
         res.put("running", false);
         res.put("service_name", null);
         return res;
+    }
+
+    /**
+     * Determines whether a Windows service is running from {@code sc query} output, falling back
+     * to PowerShell {@code Get-Service} when {@code sc.exe} produces blank or unparseable output
+     * (e.g. missing {@code sc.exe.mui} resources on Windows).
+     */
+    private static boolean resolveWindowsServiceRunning(
+        String svc,
+        String scStdout,
+        ProcessUtil.ProcessRunner runner
+    ) throws IOException, InterruptedException {
+        String upper = scStdout == null ? "" : scStdout.toUpperCase(Locale.ROOT);
+        if (upper.contains("RUNNING")) {
+            return true;
+        }
+        if (upper.contains("STOPPED") || upper.contains("PAUSED") || upper.contains("PENDING")) {
+            return false;
+        }
+        if (svc == null || svc.isEmpty() || svc.indexOf('\r') >= 0 || svc.indexOf('\n') >= 0) {
+            return false;
+        }
+        String escaped = svc.replace("'", "''");
+        ProcessUtil.CommandResult ps = runner.run(
+            List.of(
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "(Get-Service -Name '" + escaped + "' -ErrorAction SilentlyContinue).Status"
+            ),
+            null,
+            5
+        );
+        return ps.exitCode() == 0 && "RUNNING".equalsIgnoreCase(ps.stdout().trim());
     }
 
     public static List<String> listWindowsAudioDevices() {

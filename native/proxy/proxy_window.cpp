@@ -9,6 +9,10 @@ namespace hive::proxy {
 
 namespace {
 
+std::mutex g_proxy_cb_mu;
+ProxyEventCallback g_proxy_event_cb;
+UiThreadDispatcher g_win_ui_dispatcher;
+
 bool is_valid_coords(int32_t x, int32_t y) {
     return x >= kMinWindowCoord && x <= kMaxWindowCoord && y >= kMinWindowCoord && y <= kMaxWindowCoord;
 }
@@ -19,6 +23,43 @@ bool is_valid_dims(uint32_t width, uint32_t height) {
 }
 
 }  // namespace
+
+void set_proxy_event_callback(ProxyEventCallback cb) {
+    std::lock_guard<std::mutex> lock(g_proxy_cb_mu);
+    g_proxy_event_cb = std::move(cb);
+}
+
+void emit_proxy_event(const ProxyInputEvent& ev) {
+    ProxyEventCallback cb;
+    {
+        std::lock_guard<std::mutex> lock(g_proxy_cb_mu);
+        cb = g_proxy_event_cb;
+    }
+    if (cb) {
+        cb(ev);
+    }
+}
+
+void set_win_ui_dispatcher(UiThreadDispatcher dispatcher) {
+    std::lock_guard<std::mutex> lock(g_proxy_cb_mu);
+    g_win_ui_dispatcher = std::move(dispatcher);
+}
+
+void run_on_win_ui_thread(std::function<void()> fn) {
+    if (!fn) {
+        return;
+    }
+    UiThreadDispatcher dispatcher;
+    {
+        std::lock_guard<std::mutex> lock(g_proxy_cb_mu);
+        dispatcher = g_win_ui_dispatcher;
+    }
+    if (dispatcher) {
+        dispatcher(std::move(fn));
+    } else {
+        fn();
+    }
+}
 
 std::string sanitize_window_title(std::string_view title) {
     std::string out;
@@ -257,6 +298,30 @@ bool ProxyWindowManager::find(std::string_view window_id, ProxyWindowInfo& out) 
         }
     }
     return false;
+}
+
+bool ProxyWindowManager::present_surface(
+    uintptr_t native_surface,
+    uint32_t width,
+    uint32_t height,
+    uint64_t pts_us
+) {
+    if (native_surface == 0 || width == 0U || height == 0U) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    bool presented = false;
+    for (auto& w : windows_) {
+        if (!w.visible) {
+            continue;
+        }
+        if (backend_->present_surface(w.native_handle_id, native_surface, width, height)) {
+            ++w.frames_presented;
+            w.last_pts_us = pts_us;
+            presented = true;
+        }
+    }
+    return presented;
 }
 
 ProxyWindowCapabilities ProxyWindowManager::probe_capabilities() const {

@@ -26,6 +26,7 @@
 #include "virtual_file_stub.hpp"
 
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <csignal>
@@ -39,6 +40,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -46,9 +48,13 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <winsock2.h>
+#include <windows.h>
 #else
 #include <cerrno>
 #include <poll.h>
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#endif
 #endif
 
 namespace {
@@ -624,9 +630,92 @@ int main(int argc, char** argv) {
     hive::proxy::VirtualDisplayManager vdisplay_manager;
     hive::proxy::TeleportStateMachine teleport_sm;
     hive::proxy::ProxyWindowManager proxy_windows;
+    hive::proxy::set_proxy_event_callback([&client](const hive::proxy::ProxyInputEvent& ev) {
+        std::ostringstream oss;
+        oss.imbue(std::locale::classic());
+        oss << "{\"window_id\":\"" << escape_json_string(ev.window_id) << "\""
+            << ",\"owner_node_id\":\"" << escape_json_string(ev.owner_node_id) << "\"";
+        if (ev.kind == "close") {
+            oss << "}";
+            hive::ipc::IpcFrame frame;
+            frame.type = hive::ipc::kMsgProxyWindowClosed;
+            frame.flags = hive::ipc::kFlagEvent;
+            const std::string body = oss.str();
+            frame.payload.assign(body.begin(), body.end());
+            (void)client.send_frame(frame, 500);
+            return;
+        }
+        oss << ",\"kind\":\"" << escape_json_string(ev.kind) << "\""
+            << ",\"x\":" << ev.x
+            << ",\"y\":" << ev.y
+            << ",\"dx\":" << ev.dx
+            << ",\"dy\":" << ev.dy
+            << ",\"button\":" << ev.button
+            << ",\"pressed\":" << (ev.pressed ? "true" : "false")
+            << ",\"key_code\":" << ev.key_code
+            << ",\"scan_code\":" << ev.scan_code
+            << ",\"wheel_delta\":" << ev.wheel_delta
+            << "}";
+        hive::ipc::IpcFrame frame;
+        frame.type = hive::ipc::kMsgProxyInputEvent;
+        frame.flags = hive::ipc::kFlagEvent;
+        const std::string body = oss.str();
+        frame.payload.assign(body.begin(), body.end());
+        (void)client.send_frame(frame, 500);
+    });
     hive::proxy::PopupTreeManager popup_tree;
     hive::layout::LayoutEngine layout_engine;
     hive::layout::PlatformTiler platform_tiler;
+    hive::layout::set_tiler_window_event_callback([&client](const hive::layout::TilerWindowEvent& ev) {
+        std::ostringstream oss;
+        oss.imbue(std::locale::classic());
+        oss << "{\"op\":\"" << escape_json_string(ev.op) << "\""
+            << ",\"window_id\":\"" << escape_json_string(ev.window_id) << "\""
+            << ",\"native_handle\":" << ev.native_handle
+            << ",\"title\":\"" << escape_json_string(ev.title) << "\""
+            << ",\"app_class\":\"" << escape_json_string(ev.app_class) << "\""
+            << ",\"x\":" << ev.x
+            << ",\"y\":" << ev.y
+            << ",\"width\":" << ev.width
+            << ",\"height\":" << ev.height
+            << ",\"floating\":" << (ev.floating ? "true" : "false")
+            << "}";
+        const std::string body = oss.str();
+        hive::ipc::IpcFrame frame;
+        frame.type = hive::ipc::kMsgLayoutStateReq;  // 0x0074 + kFlagEvent == LAYOUT_WINDOW_EVENT
+        frame.flags = hive::ipc::kFlagEvent;
+        frame.payload.assign(body.begin(), body.end());
+        (void)client.send_frame(frame, 500);
+    });
+    hive::layout::set_tiler_drag_edge_callback([&client](const hive::layout::TilerDragEdgeEvent& ev) {
+        std::ostringstream oss;
+        oss.imbue(std::locale::classic());
+        oss << std::fixed << std::setprecision(4)
+            << "{\"window_id\":\"" << escape_json_string(ev.window_id) << "\""
+            << ",\"native_handle\":" << ev.native_handle
+            << ",\"edge\":\"" << escape_json_string(ev.edge) << "\""
+            << ",\"normalized_pos\":" << ev.normalized_pos
+            << "}";
+        const std::string body = oss.str();
+        hive::ipc::IpcFrame frame;
+        frame.type = hive::ipc::kMsgWindowDragEdgeEvent;  // 0x005B + kFlagEvent == WINDOW_DRAG_EDGE_EVENT
+        frame.flags = hive::ipc::kFlagEvent;
+        frame.payload.assign(body.begin(), body.end());
+        (void)client.send_frame(frame, 500);
+    });
+    hive::layout::set_tiler_hotkey_callback([&client](const hive::layout::TilerHotkeyEvent& ev) {
+        std::ostringstream oss;
+        oss.imbue(std::locale::classic());
+        oss << "{\"action\":\"" << escape_json_string(ev.action) << "\""
+            << ",\"arg\":\"" << escape_json_string(ev.arg) << "\""
+            << "}";
+        const std::string body = oss.str();
+        hive::ipc::IpcFrame frame;
+        frame.type = hive::ipc::kMsgLayoutStateResp;  // 0x0075 + kFlagEvent == LAYOUT_HOTKEY_EVENT
+        frame.flags = hive::ipc::kFlagEvent;
+        frame.payload.assign(body.begin(), body.end());
+        (void)client.send_frame(frame, 500);
+    });
     hive::transfer::VirtualFileRegistry vfs_registry;
     hive::mobile::AndroidViewportRegistry android_viewports;
     hive::mobile::UniversalClientRegistry universal_clients;
@@ -635,7 +724,51 @@ int main(int argc, char** argv) {
     uint64_t qoi_tile_errors = 0;
     uint64_t chroma444_frames_recv = 0;
     uint64_t cursor_sprites_recv = 0;
+    std::atomic<bool> capture_active{false};
+    std::atomic<bool> left_button_held{false};
 
+    input_capture.set_edge_callback([&client, &left_button_held](std::string_view edge, double normalized_pos) {
+        std::ostringstream oss;
+        oss.imbue(std::locale::classic());
+        oss << std::fixed << std::setprecision(4)
+            << "{\"edge\":\"" << escape_json_string(edge) << "\""
+            << ",\"normalized_pos\":" << normalized_pos
+            << ",\"dragging\":" << (left_button_held.load() ? "true" : "false")
+            << ",\"escape\":false}";
+        const std::string body = oss.str();
+        hive::ipc::IpcFrame ev_frame;
+        ev_frame.type = hive::ipc::kMsgInputEdgeHit;
+        ev_frame.flags = hive::ipc::kFlagEvent;
+        ev_frame.payload.assign(body.begin(), body.end());
+        (void)client.send_frame(ev_frame, 500);
+    });
+    input_sink.set_edge_callback([&client, &left_button_held](std::string_view edge, double normalized_pos) {
+        std::ostringstream oss;
+        oss.imbue(std::locale::classic());
+        oss << std::fixed << std::setprecision(4)
+            << "{\"edge\":\"" << escape_json_string(edge) << "\""
+            << ",\"normalized_pos\":" << normalized_pos
+            << ",\"dragging\":" << (left_button_held.load() ? "true" : "false")
+            << ",\"escape\":false,\"return_edge\":true}";
+        const std::string body = oss.str();
+        hive::ipc::IpcFrame ev_frame;
+        ev_frame.type = hive::ipc::kMsgInputEdgeHit;
+        ev_frame.flags = hive::ipc::kFlagEvent;
+        ev_frame.payload.assign(body.begin(), body.end());
+        (void)client.send_frame(ev_frame, 500);
+    });
+    input_capture.set_escape_callback([&client, &input_sink, &capture_active]() {
+        capture_active.store(false);
+        input_sink.set_target("", "display-1", hive::input::InputMode::kIdle, false);
+        const std::string body = "{\"edge\":\"escape\",\"normalized_pos\":0.0,\"escape\":true}";
+        hive::ipc::IpcFrame ev_frame;
+        ev_frame.type = hive::ipc::kMsgInputEdgeHit;
+        ev_frame.flags = hive::ipc::kFlagEvent;
+        ev_frame.payload.assign(body.begin(), body.end());
+        (void)client.send_frame(ev_frame, 500);
+    });
+
+    auto run_ipc_udp_loop = [&]() {
     while (true) {
         bool ipc_ready = false;
         bool input_udp_ready = false;
@@ -794,15 +927,29 @@ int main(int argc, char** argv) {
                 continue;
             }
 
-            if (mode == hive::input::InputMode::kCapture && !dry_run) {
+            if (!dry_run && (mode == hive::input::InputMode::kCapture || mode == hive::input::InputMode::kIdle)) {
+                capture_active.store(mode == hive::input::InputMode::kCapture);
                 if (input_capture.is_running()) {
                     input_capture.set_swap_cmd_ctrl(swap_cmd_ctrl);
                 } else {
-                    input_capture.start(swap_cmd_ctrl, [&udp_channel](const hive::input::InputEvent& ev) {
-                        udp_channel.send_event(ev);
-                    });
+                    input_capture.start(
+                        swap_cmd_ctrl,
+                        [&udp_channel, &capture_active, &left_button_held](const hive::input::InputEvent& ev) {
+                            if (ev.type == hive::input::InputEventType::kMouseButtonDown && ev.code == 1U) {
+                                left_button_held.store(true);
+                            } else if (ev.type == hive::input::InputEventType::kMouseButtonUp && ev.code == 1U) {
+                                left_button_held.store(false);
+                            }
+                            if (capture_active.load()) {
+                                udp_channel.send_event(ev);
+                            }
+                        }
+                    );
                 }
+                input_capture.set_suppress_local(mode == hive::input::InputMode::kCapture);
             } else {
+                capture_active.store(false);
+                input_capture.set_suppress_local(false);
                 input_capture.stop();
             }
 
@@ -1182,6 +1329,7 @@ int main(int argc, char** argv) {
             const uint64_t fps_raw = extract_json_uint64(json, "fps", 0ULL);
             const uint64_t bitrate_raw = extract_json_uint64(json, "bitrate_kbps", 0ULL);
             const uint64_t display_raw = extract_json_uint64(json, "display_index", 0ULL);
+            const uint64_t target_win_raw = extract_json_uint64(json, "target_window_handle", 0ULL);
             const bool dry_run = extract_json_bool(json, "dry_run", true);
 
             hive::stream::StreamRole role = hive::stream::StreamRole::kIdle;
@@ -1215,6 +1363,7 @@ int main(int argc, char** argv) {
             cfg.fps = static_cast<uint32_t>(fps_raw);
             cfg.bitrate_kbps = static_cast<uint32_t>(bitrate_raw);
             cfg.display_index = static_cast<uint32_t>(display_raw);
+            cfg.target_window_handle = target_win_raw;
             cfg.dry_run = dry_run;
 
             hive::stream::PlatformVideoPipeline::EncodedCallback on_encoded;
@@ -1250,7 +1399,21 @@ int main(int argc, char** argv) {
                 };
             }
 
-            if (!video_pipeline.start(cfg, std::move(on_encoded), nullptr)) {
+            hive::stream::PlatformVideoPipeline::DecodedCallback on_decoded;
+            if (role == hive::stream::StreamRole::kReceiver || role == hive::stream::StreamRole::kLoopback) {
+                on_decoded = [&proxy_windows](const hive::stream::DecodedFrameInfo& info) {
+                    if (info.zero_copy_surface && info.native_surface != 0) {
+                        (void)proxy_windows.present_surface(
+                            info.native_surface,
+                            info.width,
+                            info.height,
+                            info.pts_us
+                        );
+                    }
+                };
+            }
+
+            if (!video_pipeline.start(cfg, std::move(on_encoded), std::move(on_decoded))) {
                 if (!send_error(client, "Failed to start video pipeline")) {
                     break;
                 }
@@ -1493,6 +1656,8 @@ int main(int argc, char** argv) {
                 + escape_json_string(caps.platform)
                 + "\",\"backend\":\"" + escape_json_string(caps.backend)
                 + "\",\"supported\":" + std::string(caps.supported ? "true" : "false")
+                + ",\"iddcx_available\":" + std::string(caps.iddcx_available ? "true" : "false")
+                + ",\"direct_wgc_capture_supported\":" + std::string(caps.direct_wgc_capture_supported ? "true" : "false")
                 + ",\"sip_safe\":" + std::string(caps.sip_safe ? "true" : "false")
                 + ",\"max_virtual_displays\":" + std::to_string(caps.max_virtual_displays)
                 + ",\"notes\":\"" + escape_json_string(caps.notes)
@@ -1964,6 +2129,7 @@ int main(int argc, char** argv) {
                 }
                 continue;
             }
+            platform_tiler.start_observer(layout_engine.config().binds, dry_run);
             std::string warnings_json = "[";
             for (size_t i = 0; i < warnings.size(); ++i) {
                 if (i > 0U) {
@@ -2158,6 +2324,7 @@ int main(int argc, char** argv) {
                 }
                 continue;
             }
+            platform_tiler.start_observer(layout_engine.config().binds, dry_run);
             const std::string body = "{\"ok\":true,\"op\":\"" + escape_json_string(op)
                 + "\",\"window_id\":\"" + escape_json_string(win.window_id)
                 + "\",\"focused_window_id\":\"" + escape_json_string(layout_engine.focused_window_id())
@@ -2928,11 +3095,83 @@ int main(int argc, char** argv) {
             break;
         }
     }
+    };
+
+#if defined(_WIN32)
+    MSG init_msg{};
+    ::PeekMessageW(&init_msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+    const DWORD ui_thread_id = ::GetCurrentThreadId();
+    static constexpr UINT kHiveUiInvokeMsg = WM_APP + 1U;
+    WNDCLASSEXW ui_wc{};
+    ui_wc.cbSize = sizeof(ui_wc);
+    ui_wc.lpfnWndProc = [](HWND hwnd, UINT umsg, WPARAM wparam, LPARAM lparam) -> LRESULT {
+        if (umsg == kHiveUiInvokeMsg && lparam != 0) {
+            auto* fn = reinterpret_cast<std::function<void()>*>(lparam);
+            if (*fn) {
+                (*fn)();
+            }
+            return 0;
+        }
+        return ::DefWindowProcW(hwnd, umsg, wparam, lparam);
+    };
+    ui_wc.hInstance = ::GetModuleHandleW(nullptr);
+    ui_wc.lpszClassName = L"HiveUiMarshalWindow";
+    ::RegisterClassExW(&ui_wc);
+    HWND ui_msg_hwnd = ::CreateWindowExW(
+        0, ui_wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, ui_wc.hInstance, nullptr);
+    hive::proxy::set_win_ui_dispatcher([ui_msg_hwnd, ui_thread_id](std::function<void()> fn) {
+        if (::GetCurrentThreadId() == ui_thread_id) {
+            fn();
+        } else if (ui_msg_hwnd != nullptr) {
+            ::SendMessageW(ui_msg_hwnd, kHiveUiInvokeMsg, 0, reinterpret_cast<LPARAM>(&fn));
+        } else {
+            fn();
+        }
+    });
+
+    std::atomic<bool> quit_requested{false};
+    std::thread ipc_udp_thread([&]() {
+        run_ipc_udp_loop();
+        quit_requested.store(true);
+        ::PostThreadMessageW(ui_thread_id, WM_QUIT, 0, 0);
+    });
+    MSG msg{};
+    while (!quit_requested.load()) {
+        const BOOL gm = ::GetMessageW(&msg, nullptr, 0, 0);
+        if (gm <= 0) {
+            break;
+        }
+        ::TranslateMessage(&msg);
+        ::DispatchMessageW(&msg);
+    }
+    ipc_udp_thread.join();
+    hive::proxy::set_win_ui_dispatcher(nullptr);
+    if (ui_msg_hwnd != nullptr) {
+        ::DestroyWindow(ui_msg_hwnd);
+    }
+#elif defined(__APPLE__)
+    CFRunLoopRef main_run_loop = CFRunLoopGetMain();
+    std::atomic<bool> quit_requested{false};
+    std::thread ipc_udp_thread([&]() {
+        run_ipc_udp_loop();
+        quit_requested.store(true);
+        if (main_run_loop != nullptr) {
+            CFRunLoopStop(main_run_loop);
+        }
+    });
+    while (!quit_requested.load()) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+    }
+    ipc_udp_thread.join();
+#else
+    run_ipc_udp_loop();
+#endif
 
     universal_clients.clear();
     android_viewports.clear();
     vfs_registry.clear();
     popup_tree.clear();
+    platform_tiler.stop_observer();
     proxy_windows.destroy_all();
     vdisplay_manager.destroy_all();
     audio_pipeline.stop();

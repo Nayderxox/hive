@@ -52,6 +52,8 @@ public final class HiveNode implements AutoCloseable {
     private final PeerRegistry peerRegistry;
     private final LeaderElection leaderElection;
     private final GlobalSceneGraph sceneGraph;
+    private final BidirectionalInputRouter inputRouter;
+    private final NativeFabricRuntime nativeFabric;
     private final LinkProber linkProber;
     private final AtomicReference<CrossOsAppIndex> appIndexRef = new AtomicReference<>(new CrossOsAppIndex());
     private final CrossOsAppIndex appIndex = appIndexRef.get();
@@ -94,6 +96,17 @@ public final class HiveNode implements AutoCloseable {
         this.peerRegistry = new PeerRegistry(this.nanoClock);
         this.leaderElection = new LeaderElection(this.config.getNodeId(), this.nanoClock);
         this.sceneGraph = new GlobalSceneGraph();
+        this.inputRouter = new BidirectionalInputRouter(this.config.getNodeId(), this.sceneGraph, false);
+        this.nativeFabric = new NativeFabricRuntime(
+            this.config.getNodeId(),
+            this.config.getNodeName(),
+            this.config.getPairToken(),
+            this.keyRing,
+            this.sceneGraph,
+            this.inputRouter,
+            allowLoopbackPeers,
+            null
+        );
         this.linkProber = new LinkProber();
         this.notificationService = new NotificationMirrorService();
         this.launcherService = new UnifiedLauncherService(
@@ -155,6 +168,13 @@ public final class HiveNode implements AutoCloseable {
 
         CountDownLatch stopLatch = new CountDownLatch(1);
         this.meshStopLatch = stopLatch;
+        if (this.sceneGraph.allMonitorsSnapshot().isEmpty()) {
+            this.sceneGraph.updateNodeMonitors(
+                this.config.getNodeId(),
+                MonitorDiscovery.discoverLocalMonitors(this.config.getNodeId(), this.config.getNodeName())
+            );
+        }
+        nativeFabric.startIfBinaryPresent();
         Thread loop = new Thread(() -> runMeshLoop(stopLatch), "hive-mesh-loop");
         loop.setDaemon(true);
         loop.start();
@@ -302,6 +322,10 @@ public final class HiveNode implements AutoCloseable {
             case "mesh_vfs_offer" -> handleMeshVfsOffer(safeParams);
             case "mesh_vfs_read_chunk" -> handleMeshVfsReadChunk(safeParams);
             case "mesh_vfs_revoke" -> handleMeshVfsRevoke(safeParams);
+            case "mesh_input_activate" -> nativeFabric.handleInputActivate(safeParams);
+            case "mesh_teleport_offer" -> nativeFabric.handleTeleportOffer(safeParams, validPeerIp);
+            case "mesh_teleport_complete" -> nativeFabric.handleTeleportComplete(safeParams);
+            case "mesh_proxy_input" -> nativeFabric.handleProxyInput(safeParams);
             case "status" -> buildStatusSnapshot();
             default -> throw new IllegalArgumentException("Unknown RPC method: " + method);
         };
@@ -684,6 +708,7 @@ public final class HiveNode implements AutoCloseable {
             benchServer.close();
             benchServer = null;
         }
+        nativeFabric.close();
     }
 
     private Map<String, Object> handleMeshHello(Map<String, Object> params, String validPeerIp) {

@@ -413,6 +413,30 @@ void test_platform_tiler_dry_run() {
     require(applied == 1U, "dry_run applied 1");
 }
 
+void test_tiler_event_callbacks() {
+    std::string got_op;
+    std::string got_win;
+    std::string got_action;
+    hive::layout::set_tiler_window_event_callback([&](const hive::layout::TilerWindowEvent& ev) {
+        got_op = ev.op;
+        got_win = ev.window_id;
+    });
+    hive::layout::set_tiler_hotkey_callback([&](const hive::layout::TilerHotkeyEvent& ev) {
+        got_action = ev.action;
+    });
+    hive::layout::TilerWindowEvent wev{};
+    wev.op = "show";
+    wev.window_id = "win-42";
+    hive::layout::emit_tiler_window_event(wev);
+    require(got_op == "show" && got_win == "win-42", "window event callback fired");
+
+    hive::layout::emit_tiler_hotkey_event({"workspace", "2"});
+    require(got_action == "workspace", "hotkey event callback fired");
+
+    hive::layout::set_tiler_window_event_callback(nullptr);
+    hive::layout::set_tiler_hotkey_callback(nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -421,6 +445,7 @@ int main() {
     test_dwindle_bsp_and_gap_safety();
     test_master_layout_and_dispatchers();
     test_platform_tiler_dry_run();
+    test_tiler_event_callbacks();
     std::cout << "hive_layout_tests: all assertions passed\n";
     return 0;
 }
